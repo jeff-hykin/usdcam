@@ -126,6 +126,7 @@ impl Lens {
 }
 
 /// Where each pixel of a distorted image is found in an ideal pinhole's image drawn at the same focal length: the pinhole to draw and a source point per pixel.
+#[derive(Debug, Clone)]
 pub struct Remap {
     pub source: Pinhole,
     width: u32,
@@ -217,6 +218,11 @@ impl Remap {
                 image[y * sw + x]
             })
             .collect()
+    }
+
+    /// Per output pixel (rows top down), its point in `source`'s pixels.
+    pub fn points(&self) -> &[[f32; 2]] {
+        &self.at
     }
 
     pub fn size(&self) -> (u32, u32) {

@@ -477,7 +477,7 @@ impl Ambient {
         }
     }
 
-    /// Record this frame's occlusion: the prepass over `draws` (vertex buffer, vertex count, body slot offset), then the
+    /// Record this frame's occlusion: the prepass over `draws` (vertex buffer, its vertices to draw, body slot offset), then the
     /// occlusion and its blur into `visible`; when off, `visible` is cleared to 1 once.
     pub fn encode<'a>(
         &mut self,
@@ -486,7 +486,7 @@ impl Ambient {
         view_proj: glam::Mat4,
         eye: glam::Vec3,
         bodies_bind: &wgpu::BindGroup,
-        draws: impl Iterator<Item = (&'a wgpu::Buffer, u32, u32)>,
+        draws: impl Iterator<Item = (&'a wgpu::Buffer, std::ops::Range<u32>, u32)>,
     ) {
         if !self.settings.on() {
             if !self.cleared {
@@ -533,10 +533,10 @@ impl Ambient {
             });
             pass.set_pipeline(&self.prepass);
             pass.set_bind_group(0, &self.prepass_bind, &[]);
-            for (buffer, count, offset) in draws {
+            for (buffer, vertices, offset) in draws {
                 pass.set_bind_group(1, bodies_bind, &[offset]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(0..count, 0..1);
+                pass.draw(vertices, 0..1);
             }
         }
         Self::fullscreen_pass(

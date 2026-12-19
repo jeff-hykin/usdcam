@@ -143,8 +143,8 @@ pub struct Camera<'s> {
     look: Look,
     renderer: render::Renderer,
     probe: Option<probe::Probe>,
-    /// The ideal pinhole drawn and how it maps to a distorted lens's pixels.
-    remap: Option<lens::Remap>,
+    /// The ideal pinhole drawn and how it maps to a distorted lens's pixels (the GPU resamples color; depth is resampled here).
+    remap: Option<std::sync::Arc<lens::Remap>>,
     poses: HashMap<usize, Mat4>,
 }
 
@@ -161,9 +161,7 @@ impl<'s> Camera<'s> {
         look: Look,
         agx: &Agx,
     ) -> Result<Camera<'s>, String> {
-        let remap = lens.distorted().then(|| lens::Remap::new(&lens));
-        let drawn = remap.as_ref().map_or(lens.pinhole, |r| r.source);
-        let options = look.options(&stage.scene, drawn, &stage.style);
+        let (remap, options) = Camera::options(stage, &lens, &look);
         let renderer = render::Renderer::new(
             &stage.scene,
             &BTreeSet::new(),
@@ -173,6 +171,33 @@ impl<'s> Camera<'s> {
         )?;
         Ok(Camera {
             stage,
+            lens,
+            look,
+            renderer,
+            probe: None,
+            remap,
+            poses: HashMap::new(),
+        })
+    }
+
+    fn options(
+        stage: &Stage,
+        lens: &Lens,
+        look: &Look,
+    ) -> (Option<std::sync::Arc<lens::Remap>>, render::Options) {
+        let remap = lens.distorted().then(|| std::sync::Arc::new(lens::Remap::new(lens)));
+        let drawn = remap.as_ref().map_or(lens.pinhole, |r| r.source);
+        let mut options = look.options(&stage.scene, drawn, &stage.style);
+        options.remap = remap.clone();
+        (remap, options)
+    }
+
+    /// Another camera on the same stage and GPU (its own lens, look and view state; the scene's buffers and textures shared), to render with this one in a `Rig`.
+    pub fn another(&self, lens: Lens, look: Look, agx: &Agx) -> Result<Camera<'s>, String> {
+        let (remap, options) = Camera::options(self.stage, &lens, &look);
+        let renderer = self.renderer.view(&self.stage.scene, agx, options)?;
+        Ok(Camera {
+            stage: self.stage,
             lens,
             look,
             renderer,
@@ -192,17 +217,23 @@ impl<'s> Camera<'s> {
     }
 
     pub fn render(&mut self, pose: &Pose) -> Result<Rgb, String> {
-        let rgb = self.renderer.render(pose.eye, pose.optical, &self.poses)?;
+        let data = self.renderer.render(pose.eye, pose.optical, &self.poses)?;
         let p = self.lens.pinhole;
-        let data = match &self.remap {
-            Some(remap) => remap.bytes(&rgb, 3),
-            None => rgb,
-        };
         Ok(Rgb {
             width: p.width,
             height: p.height,
             data,
         })
+    }
+
+    /// Streaming: start drawing `pose` and put the frame started on the call before into `rgb` (packed RGB8, reused; false and untouched on the first call). The GPU draws a frame while the caller handles the last, one frame of latency.
+    pub fn render_into(&mut self, pose: &Pose, rgb: &mut Vec<u8>) -> Result<bool, String> {
+        self.renderer.render_into(pose.eye, pose.optical, &self.poses, rgb)
+    }
+
+    /// The frame the last `render_into` started (false when none is outstanding).
+    pub fn flush_into(&mut self, rgb: &mut Vec<u8>) -> Result<bool, String> {
+        self.renderer.flush_into(rgb)
     }
 
     pub fn render_depth(&mut self, pose: &Pose) -> Result<Depth, String> {
@@ -226,5 +257,74 @@ impl<'s> Camera<'s> {
             meters,
             bodies,
         })
+    }
+}
+
+/// Several cameras on one stage drawn together: one command buffer and one submit for all of them, then each one's readback. Each camera keeps its own view state (culling, occlusion history, readback), so no view sees another's.
+pub struct Rig<'s> {
+    pub cameras: Vec<Camera<'s>>,
+    pending: Option<Vec<usize>>,
+}
+
+impl<'s> Rig<'s> {
+    /// The cameras, the first made with `Camera::new` and the rest with its `another`.
+    pub fn new(cameras: Vec<Camera<'s>>) -> Rig<'s> {
+        Rig { cameras, pending: None }
+    }
+
+    fn submit(&mut self, poses: &[Pose]) -> Result<Vec<usize>, String> {
+        let (device, queue) = {
+            let first = self.cameras.first().ok_or("a rig with no cameras")?;
+            (first.renderer.device().clone(), first.renderer.queue().clone())
+        };
+        if poses.len() != self.cameras.len() {
+            return Err(format!("{} poses for {} cameras", poses.len(), self.cameras.len()));
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let at: Vec<usize> = self
+            .cameras
+            .iter_mut()
+            .zip(poses)
+            .map(|(camera, pose)| {
+                camera.renderer.encode(&mut encoder, pose.eye, pose.optical, &camera.poses)
+            })
+            .collect();
+        let submitted = queue.submit([encoder.finish()]);
+        for (camera, &at) in self.cameras.iter_mut().zip(&at) {
+            camera.renderer.submitted(at, submitted.clone());
+            camera.renderer.map(at);
+        }
+        Ok(at)
+    }
+
+    fn collect(&mut self, at: &[usize], images: &mut [Vec<u8>]) -> Result<(), String> {
+        for ((camera, &at), rgb) in self.cameras.iter_mut().zip(at).zip(images.iter_mut()) {
+            camera.renderer.wait(at)?;
+            camera.renderer.take(at, rgb)?;
+        }
+        Ok(())
+    }
+
+    /// Each camera's image from its pose (`poses[i]` for camera i), drawn in one submit.
+    pub fn render(&mut self, poses: &[Pose]) -> Result<Vec<Rgb>, String> {
+        let at = self.submit(poses)?;
+        let mut images = vec![Vec::new(); self.cameras.len()];
+        self.collect(&at, &mut images)?;
+        Ok(self
+            .cameras
+            .iter()
+            .zip(images)
+            .map(|(camera, data)| Rgb { width: camera.lens.pinhole.width, height: camera.lens.pinhole.height, data })
+            .collect())
+    }
+
+    /// Streaming: start every camera's frame for `poses` and fill `images` (one per camera, reused) with the frames started on the call before; false on the first call.
+    pub fn render_into(&mut self, poses: &[Pose], images: &mut [Vec<u8>]) -> Result<bool, String> {
+        let at = self.submit(poses)?;
+        let Some(last) = self.pending.replace(at) else {
+            return Ok(false);
+        };
+        self.collect(&last, images)?;
+        Ok(true)
     }
 }

@@ -105,6 +105,8 @@ impl Look {
             lamps: self.scene_lamps.or(scene.scene_lamps).unwrap_or(false),
             grade: scene.grade,
             style: style.clone(),
+            cull: true,
+            remap: None,
         }
     }
 }

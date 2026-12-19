@@ -112,3 +112,33 @@ fn a_matrix_pose_is_opencv_optical() {
     assert!(pose.eye.abs_diff_eq(looked.eye, 1e-6));
     assert!(pose.optical.abs_diff_eq(looked.optical, 1e-6));
 }
+
+#[test]
+fn two_views_in_one_submit_match_their_own_renders() {
+    let stage = fixture();
+    let front_lens = Lens::from_fovy(160, 120, 50.0);
+    let side_lens = Lens {
+        pinhole: Pinhole { width: 200, height: 100, fx: 150.0, fy: 150.0, cx: 97.0, cy: 52.0 },
+        distortion: vec![-0.2, 0.05, 0.001, 0.0, 0.0],
+    };
+    let front_pose = front();
+    let side_pose = Pose::look_at([6.0, -1.0, 1.0], [0.0, 0.0, 0.4], [0.0, 0.0, 1.0]);
+    let alone_front = Camera::new(&stage, front_lens.clone(), Look::default()).unwrap().render(&front_pose).unwrap();
+    let alone_side = Camera::new(&stage, side_lens.clone(), Look::default()).unwrap().render(&side_pose).unwrap();
+    let first = Camera::new(&stage, front_lens, Look::default()).unwrap();
+    let second = first.another(side_lens, Look::default(), &usdcam::Agx::builtin()).unwrap();
+    let mut rig = usdcam::Rig::new(vec![first, second]);
+    // Several frames, alternating poses, so state one view leaves cannot reach the other.
+    for _ in 0..3 {
+        let both = rig.render(&[front_pose, side_pose]).unwrap();
+        assert!(both[0].data == alone_front.data, "the front view differs drawn beside another");
+        assert!(both[1].data == alone_side.data, "the side view differs drawn beside another");
+        let swapped = rig.render(&[side_pose, front_pose]).unwrap();
+        assert_eq!(swapped[0].data.len(), 160 * 120 * 3);
+    }
+    // Pipelined, each frame is handed back on the next call.
+    let mut images = vec![Vec::new(), Vec::new()];
+    assert!(!rig.render_into(&[front_pose, side_pose], &mut images).unwrap());
+    assert!(rig.render_into(&[front_pose, side_pose], &mut images).unwrap());
+    assert!(images[0] == alone_front.data && images[1] == alone_side.data);
+}

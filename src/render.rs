@@ -47,6 +47,10 @@ pub struct Options {
     /// The stage's grade: AgX look contrast and saturation, and a vignette.
     pub grade: crate::scene::Grade,
     pub style: Style,
+    /// Leave out what is outside the view: a static part's triangles a world cell at a time.
+    pub cull: bool,
+    /// A distorted lens: the image handed back is resampled on the GPU from `lens` (the larger pinhole drawn) through this.
+    pub remap: Option<std::sync::Arc<crate::lens::Remap>>,
 }
 
 #[repr(C)]
@@ -97,6 +101,8 @@ struct ToneUniform {
     grade: [f32; 4],
     /// The night grade: shadow tint and black point, highlight tint and shadow saturation, grain and the frame's number.
     night: [[f32; 4]; 3],
+    /// x: 1 when each shown pixel reads the drawn light through the remap (a lens's distortion).
+    remap: [f32; 4],
 }
 
 const SHADER: &str = r#"
@@ -226,7 +232,8 @@ struct Frame { view_proj: mat4x4<f32>, light_view_proj: mat4x4<f32> };
 "#;
 
 const TONE: &str = r#"
-struct Tone { egamut: mat3x3<f32>, range: vec4<f32>, grade: vec4<f32>, night: array<vec4<f32>, 3> };
+struct Tone { egamut: mat3x3<f32>, range: vec4<f32>, grade: vec4<f32>, night: array<vec4<f32>, 3>, remap: vec4<f32> };
+@group(0) @binding(4) var remap: texture_2d<f32>;
 @group(0) @binding(0) var light: texture_2d<f32>;
 @group(0) @binding(1) var lut: texture_3d<f32>;
 @group(0) @binding(2) var lut_sampler: sampler;
@@ -270,11 +277,24 @@ fn night(shown: vec3<f32>, p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
+// The drawn light a shown pixel sees: its own texel, or through a distorted lens the drawn pinhole's light at the remap's point (bilinear).
+fn drawn(p: vec2<f32>) -> vec3<f32> {
+    if (tone.remap.x < 0.5) { return textureLoad(light, vec2<i32>(p), 0).rgb; }
+    let limit = vec2<i32>(textureDimensions(light)) - vec2<i32>(1);
+    let at = textureLoad(remap, vec2<i32>(p), 0).xy;
+    let low = clamp(vec2<i32>(floor(at)), vec2<i32>(0), limit);
+    let high = min(low + vec2<i32>(1), limit);
+    let f = clamp(at - floor(at), vec2<f32>(0.0), vec2<f32>(1.0));
+    let top = mix(textureLoad(light, low, 0).rgb, textureLoad(light, vec2<i32>(high.x, low.y), 0).rgb, f.x);
+    let bottom = mix(textureLoad(light, vec2<i32>(low.x, high.y), 0).rgb, textureLoad(light, high, 0).rgb, f.x);
+    return mix(top, bottom, f.y);
+}
+
 @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     // A vignette: the light falls off as the squared distance from the middle, by `grade.z` at the corners.
     let size = vec2<f32>(textureDimensions(light));
     let off = (p.xy - 0.5 * size) / (0.5 * size);
-    let c = textureLoad(light, vec2<i32>(p.xy), 0).rgb * (1.0 - tone.grade.z * 0.5 * dot(off, off));
+    let c = drawn(p.xy) * (1.0 - tone.grade.z * 0.5 * dot(off, off));
     let curve = tone.range.z;
     // No curve: the light clipped at 1, as MuJoCo writes it.
     if (curve < 0.5) { return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
@@ -315,12 +335,73 @@ struct Sky {
     uniform: SkyUniform,
 }
 
+#[derive(Clone)]
 struct Draw {
     buffer: wgpu::Buffer,
     count: u32,
     material: usize,
     /// Its body's slot in the bodies' uniform buffer, 0 for the world's own.
     slot: u32,
+    /// Its triangles a cell of the world at a time (first vertex, vertex count, bounds), for culling; one covering everything for a moving body's.
+    chunks: Vec<Chunk>,
+}
+
+#[derive(Clone)]
+struct Chunk {
+    vertices: std::ops::Range<u32>,
+    low: Vec3,
+    high: Vec3,
+}
+
+/// The edge of a world cell a static part's triangles are culled by, meters.
+const CELL: f32 = 16.0;
+
+/// `vertices` (whole triangles) reordered a cell at a time by each triangle's center, and each cell's run and bounds.
+fn chunked(vertices: &[Vertex]) -> (Vec<Vertex>, Vec<Chunk>) {
+    let cell = |t: &[Vertex]| {
+        let center = t.iter().fold(Vec3::ZERO, |sum, v| sum + Vec3::from(v.position)) / 3.0;
+        (center / CELL).floor().as_ivec3().to_array()
+    };
+    let mut triangles: Vec<&[Vertex]> = vertices.chunks_exact(3).collect();
+    triangles.sort_by_key(|t| cell(t));
+    let mut ordered = Vec::with_capacity(vertices.len());
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut last = None;
+    for t in triangles {
+        let key = cell(t);
+        if last != Some(key) {
+            last = Some(key);
+            let at = ordered.len() as u32;
+            chunks.push(Chunk { vertices: at..at, low: Vec3::splat(f32::MAX), high: Vec3::splat(f32::MIN) });
+        }
+        if let Some(chunk) = chunks.last_mut() {
+            for v in t {
+                chunk.low = chunk.low.min(Vec3::from(v.position));
+                chunk.high = chunk.high.max(Vec3::from(v.position));
+            }
+            chunk.vertices.end += 3;
+        }
+        ordered.extend_from_slice(t);
+    }
+    (ordered, chunks)
+}
+
+/// The four side planes of a view-projection's frustum (a point p is inside where plane . (p, 1) >= 0 for each).
+fn frustum(view_proj: Mat4) -> [glam::Vec4; 4] {
+    let rows = view_proj.transpose();
+    [rows.w_axis + rows.x_axis, rows.w_axis - rows.x_axis, rows.w_axis + rows.y_axis, rows.w_axis - rows.y_axis]
+}
+
+/// Whether a box is at least partly inside the planes.
+fn seen(planes: &[glam::Vec4; 4], low: Vec3, high: Vec3) -> bool {
+    planes.iter().all(|p| {
+        let far = Vec3::new(
+            if p.x >= 0.0 { high.x } else { low.x },
+            if p.y >= 0.0 { high.y } else { low.y },
+            if p.z >= 0.0 { high.z } else { low.z },
+        );
+        p.truncate().dot(far) + p.w >= 0.0
+    })
 }
 
 pub struct Renderer {
@@ -360,7 +441,15 @@ pub struct Renderer {
     depth: wgpu::TextureView,
     shown: wgpu::Texture,
     shown_view: wgpu::TextureView,
-    readback: wgpu::Buffer,
+    /// Two readback buffers, so one frame is drawn while the last is read; `next` is the one the next frame takes.
+    readback: Vec<wgpu::Buffer>,
+    ready: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    submissions: Vec<Option<wgpu::SubmissionIndex>>,
+    next: usize,
+    /// The readback buffer of the frame `render_into` started last.
+    pending: Option<usize>,
+    /// The image it hands back, the lens's (the drawn pinhole is larger when a distortion is resampled from it).
+    output: (u32, u32),
     row: u32,
     sky: Vec3,
     /// The dome's texture, drawn over `sky` when it has one.
@@ -581,6 +670,16 @@ impl Renderer {
         agx: &Agx,
         options: Options,
     ) -> Result<Renderer, String> {
+        Renderer::build(scene, moving, hidden, agx, options, None)
+    }
+
+    /// Another view of the same scene on the same GPU: its own lens, targets, culling, occlusion and readback; the scene's buffers, textures and materials shared with this one.
+    pub fn view(&self, scene: &Scene, agx: &Agx, options: Options) -> Result<Renderer, String> {
+        Renderer::build(scene, &BTreeSet::new(), &BTreeSet::new(), agx, options, Some(self))
+    }
+
+    /// The GPU device every view of a scene shares.
+    fn gpu() -> Result<(wgpu::AdapterInfo, wgpu::Device, wgpu::Queue), String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
             ..Default::default()
@@ -595,7 +694,6 @@ impl Renderer {
                 "no GPU adapter (a software one, lavapipe or llvmpipe, does without a GPU): {e}"
             )
         })?;
-        let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("usdcam"),
             required_features: wgpu::Features::empty(),
@@ -604,6 +702,21 @@ impl Renderer {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| e.to_string())?;
+        Ok((adapter.get_info(), device, queue))
+    }
+
+    fn build(
+        scene: &Scene,
+        moving: &BTreeSet<usize>,
+        hidden: &BTreeSet<usize>,
+        agx: &Agx,
+        options: Options,
+        shared: Option<&Renderer>,
+    ) -> Result<Renderer, String> {
+        let (info, device, queue) = match shared {
+            Some(r) => (r.adapter.clone(), r.device.clone(), r.queue.clone()),
+            None => Renderer::gpu()?,
+        };
         let samples = if options.samples > 1 { 4 } else { 1 };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shade"),
@@ -730,24 +843,30 @@ impl Renderer {
         // Slot 0 is the world's own frame; each moving body that is drawn has the next.
         let slot = u64::from(device.limits().min_uniform_buffer_offset_alignment)
             .max(std::mem::size_of::<Mat4>() as u64);
-        let slots: Vec<usize> = moving
+        let slots: Vec<usize> = match shared {
+            Some(r) => r.slots.clone(),
+            None => moving
             .iter()
             .copied()
             .filter(|body| {
                 !hidden.contains(body) && scene.parts.iter().any(|p| p.body == Some(*body))
             })
-            .collect();
+            .collect(),
+        };
         let slot_of: HashMap<usize, u32> = slots
             .iter()
             .enumerate()
             .map(|(i, &body)| (body, i as u32 + 1))
             .collect();
-        let bodies_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bodies"),
-            size: slot * (slots.len() as u64 + 1),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let bodies_buffer = match shared {
+            Some(r) => r.bodies_buffer.clone(),
+            None => device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bodies"),
+                size: slot * (slots.len() as u64 + 1),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
         queue.write_buffer(
             &bodies_buffer,
             0,
@@ -811,6 +930,9 @@ impl Renderer {
                 &[255, 255, 255, 255],
             )
             .create_view(&Default::default());
+        let materials = match shared {
+            Some(r) => r.materials.clone(),
+            None => {
         let mut wanted: Vec<(String, bool)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for file in scene.materials.iter().filter_map(|m| m.texture.as_ref()) {
@@ -869,7 +991,13 @@ impl Renderer {
             });
             materials.push((bind, material.opacity < 1.0));
         }
+        materials
+            }
+        };
 
+        let (statics, moved) = match shared {
+            Some(r) => (r.statics.clone(), r.moving.clone()),
+            None => {
         let (mut statics, mut moved) = (Vec::new(), Vec::new());
         for part in &scene.parts {
             let shown = part.body.is_none_or(|body| !hidden.contains(&body));
@@ -884,15 +1012,23 @@ impl Renderer {
                 .body
                 .and_then(|body| slot_of.get(&body).copied())
                 .unwrap_or(0);
+            let count = part.vertices.len() as u32;
+            let (ordered, chunks) = if slot == 0 && options.cull {
+                chunked(&part.vertices)
+            } else {
+                let everywhere = Chunk { vertices: 0..count, low: Vec3::splat(f32::MIN), high: Vec3::splat(f32::MAX) };
+                (part.vertices.clone(), vec![everywhere])
+            };
             let draw = Draw {
                 buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("part"),
-                    contents: bytemuck::cast_slice(&part.vertices),
+                    contents: bytemuck::cast_slice(&ordered),
                     usage: wgpu::BufferUsages::VERTEX,
                 }),
-                count: part.vertices.len() as u32,
+                count,
                 material: part.material,
                 slot,
+                chunks,
             };
             if slot == 0 {
                 statics.push(draw)
@@ -900,6 +1036,9 @@ impl Renderer {
                 moved.push(draw)
             }
         }
+        (statics, moved)
+            }
+        };
 
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -1078,6 +1217,7 @@ impl Renderer {
                 options.grade.highlight_tint.extend(options.grade.shadow_saturation).to_array(),
                 [options.grade.grain, 0.0, 0.0, 0.0],
             ],
+            remap: [if options.remap.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         };
         let tone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tone"),
@@ -1099,6 +1239,11 @@ impl Renderer {
                 ),
                 sampler_entry(2, wgpu::SamplerBindingType::Filtering),
                 uniform_entry(3, wgpu::ShaderStages::FRAGMENT, false),
+                texture_entry(
+                    4,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                    wgpu::TextureViewDimension::D2,
+                ),
             ],
         });
         let tone_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1157,20 +1302,56 @@ impl Renderer {
         .create_view(&Default::default());
         let depth = target(DEPTH, samples, wgpu::TextureUsages::RENDER_ATTACHMENT)
             .create_view(&Default::default());
-        let shown = target(
-            SHOWN,
-            1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let shown_view = shown.create_view(&Default::default());
-        let row = (options.lens.width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: u64::from(row) * u64::from(options.lens.height),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let output = options
+            .remap
+            .as_ref()
+            .map_or((options.lens.width, options.lens.height), |r| r.size());
+        let shown = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shown"),
+            size: wgpu::Extent3d { width: output.0, height: output.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHOWN,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
         });
+        // Where each shown pixel reads the drawn light: the lens's distortion, or a 1x1 stand-in when there is none.
+        let (remap_size, remap_data): ((u32, u32), Vec<[f32; 2]>) = match &options.remap {
+            Some(r) => (r.size(), r.points().to_vec()),
+            None => ((1, 1), vec![[0.0, 0.0]]),
+        };
+        let remap_view = device
+            .create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("remap"),
+                    size: wgpu::Extent3d { width: remap_size.0, height: remap_size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rg32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                bytemuck::cast_slice(&remap_data),
+            )
+            .create_view(&Default::default());
+        let shown_view = shown.create_view(&Default::default());
+        let row = (output.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback: Vec<wgpu::Buffer> = (0..2)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("readback"),
+                    size: u64::from(row) * u64::from(output.1),
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let ready = (0..2).map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).collect();
         let lut_view = lut.create_view(&Default::default());
         let tone_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tone"),
@@ -1191,6 +1372,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: tone_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&remap_view),
                 },
             ],
         });
@@ -1285,6 +1470,11 @@ impl Renderer {
             shown,
             shown_view,
             readback,
+            ready,
+            submissions: vec![None, None],
+            next: 0,
+            pending: None,
+            output,
             row,
             // MuJoCo's skybox shows the dome; without one, black.
             sky: dome_light,
@@ -1440,6 +1630,115 @@ impl Renderer {
         optical: glam::Mat3,
         poses: &HashMap<usize, Mat4>,
     ) -> Result<Vec<u8>, String> {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let at = self.encode(&mut encoder, eye, optical, poses);
+        let index = self.queue.submit([encoder.finish()]);
+        self.submitted(at, index);
+        self.map(at);
+        self.wait(at)?;
+        let mut rgb = Vec::new();
+        self.take(at, &mut rgb)?;
+        Ok(rgb)
+    }
+
+    /// Streaming: draw this pose and hand back the frame drawn on the call before (false on the first call, `rgb` untouched), so the GPU draws one frame while the caller handles the last. `rgb` is reused.
+    pub fn render_into(
+        &mut self,
+        eye: Vec3,
+        optical: glam::Mat3,
+        poses: &HashMap<usize, Mat4>,
+        rgb: &mut Vec<u8>,
+    ) -> Result<bool, String> {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let at = self.encode(&mut encoder, eye, optical, poses);
+        let index = self.queue.submit([encoder.finish()]);
+        self.submitted(at, index);
+        self.map(at);
+        let Some(last) = self.pending.replace(at) else {
+            return Ok(false);
+        };
+        self.wait(last)?;
+        self.take(last, rgb)?;
+        Ok(true)
+    }
+
+    /// The last frame `render_into` started, waited for (true when there was one).
+    pub fn flush_into(&mut self, rgb: &mut Vec<u8>) -> Result<bool, String> {
+        let Some(last) = self.pending.take() else {
+            return Ok(false);
+        };
+        self.wait(last)?;
+        self.take(last, rgb)?;
+        Ok(true)
+    }
+
+    /// Ask for readback buffer `at` to be mapped once the GPU is done with it.
+    pub(crate) fn map(&self, at: usize) {
+        let ready = std::sync::Arc::clone(&self.ready[at]);
+        ready.store(false, std::sync::atomic::Ordering::Release);
+        self.readback[at]
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |_| ready.store(true, std::sync::atomic::Ordering::Release));
+    }
+
+    /// The submission readback buffer `at`'s frame went out in.
+    pub(crate) fn submitted(&mut self, at: usize, index: wgpu::SubmissionIndex) {
+        self.submissions[at] = Some(index);
+    }
+
+    /// Wait for readback buffer `at`'s frame alone (not frames submitted after it), until it is mapped.
+    pub(crate) fn wait(&self, at: usize) -> Result<(), String> {
+        if let Some(index) = &self.submissions[at] {
+            self.device
+                .poll(wgpu::PollType::WaitForSubmissionIndex(index.clone()))
+                .map_err(|e| e.to_string())?;
+        }
+        while !self.ready[at].load(std::sync::atomic::Ordering::Acquire) {
+            self.device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// The mapped readback buffer `at` as packed RGB into `rgb` (resized, reused), and unmapped.
+    pub(crate) fn take(&mut self, at: usize, rgb: &mut Vec<u8>) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let (width, height) = self.output;
+        rgb.resize((width * height * 3) as usize, 0);
+        {
+            let data = self.readback[at].slice(..).get_mapped_range();
+            for (line, out) in data
+                .chunks_exact(self.row as usize)
+                .take(height as usize)
+                .zip(rgb.chunks_exact_mut((width * 3) as usize))
+            {
+                for (pixel, to) in line.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<3>().0) {
+                    *to = [pixel[0], pixel[1], pixel[2]];
+                }
+            }
+        }
+        self.readback[at].unmap();
+        if std::env::var_os("USDCAM_PROFILE").is_some() {
+            eprintln!("PROFILE convert {:.2}", started.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(())
+    }
+
+    /// Record one frame from `eye` into `encoder`, ending with its copy into a readback buffer, whose index it returns.
+    pub(crate) fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        eye: Vec3,
+        optical: glam::Mat3,
+        poses: &HashMap<usize, Mat4>,
+    ) -> usize {
         let options = &self.options;
         // The optical frame's y is down and z forward; a GL camera's y is up and it looks down -z.
         let camera = Mat4::from_cols(
@@ -1474,12 +1773,12 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.tone_buffer, 0, bytemuck::bytes_of(&self.tone));
         }
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let encoder = &mut *encoder;
         let size = self.shadow.size();
         if let Some(static_shadow) = &self.static_shadow {
             if !self.shadow_drawn {
                 let view = static_shadow.create_view(&Default::default());
-                self.draw_shadows(&mut encoder, &view, true, &self.statics);
+                self.draw_shadows(encoder, &view, true, &self.statics);
                 self.shadow_drawn = true;
             }
             encoder.copy_texture_to_texture(
@@ -1487,16 +1786,17 @@ impl Renderer {
                 self.shadow.as_image_copy(),
                 size,
             );
-            self.draw_shadows(&mut encoder, &self.shadow_view, false, &self.moving);
+            self.draw_shadows(encoder, &self.shadow_view, false, &self.moving);
         } else if !self.shadow_drawn {
-            self.draw_shadows(&mut encoder, &self.shadow_view, true, &self.statics);
+            self.draw_shadows(encoder, &self.shadow_view, true, &self.statics);
             self.shadow_drawn = true;
         }
         let materials = &self.materials;
         let slot = self.slot as u32;
+        let planes = frustum(projection * camera.inverse());
         self.ambient.encode(
             &self.queue,
-            &mut encoder,
+            encoder,
             projection * camera.inverse(),
             eye,
             &self.bodies_bind,
@@ -1504,7 +1804,12 @@ impl Renderer {
                 .iter()
                 .chain(&self.moving)
                 .filter(|d| materials.get(d.material).is_some_and(|m| !m.1))
-                .map(|d| (&d.buffer, d.count, d.slot * slot)),
+                .flat_map(|d| {
+                    d.chunks
+                        .iter()
+                        .filter(|c| seen(&planes, c.low, c.high))
+                        .map(move |c| (&d.buffer, c.vertices.clone(), d.slot * slot))
+                }),
         );
         {
             let (view, resolve) = match &self.multisampled {
@@ -1554,13 +1859,15 @@ impl Renderer {
                     let Some((material, translucent)) = self.materials.get(draw.material) else {
                         continue;
                     };
-                    if *translucent != blend {
+                    if *translucent != blend || !draw.chunks.iter().any(|c| seen(&planes, c.low, c.high)) {
                         continue;
                     }
                     pass.set_bind_group(1, material, &[]);
                     pass.set_bind_group(2, &self.bodies_bind, &[draw.slot * self.slot as u32]);
                     pass.set_vertex_buffer(0, draw.buffer.slice(..));
-                    pass.draw(0..draw.count, 0..1);
+                    for chunk in draw.chunks.iter().filter(|c| seen(&planes, c.low, c.high)) {
+                        pass.draw(chunk.vertices.clone(), 0..1);
+                    }
                 }
             }
         }
@@ -1583,11 +1890,13 @@ impl Renderer {
             pass.set_bind_group(0, &self.tone_bind, &[]);
             pass.draw(0..3, 0..1);
         }
-        let (width, height) = (self.options.lens.width, self.options.lens.height);
+        let (width, height) = self.output;
+        let at = self.next;
+        self.next = (self.next + 1) % self.readback.len();
         encoder.copy_texture_to_buffer(
             self.shown.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &self.readback,
+                buffer: &self.readback[at],
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.row),
@@ -1600,23 +1909,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit([encoder.finish()]);
-        let slice = self.readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device
-            .poll(wgpu::PollType::Wait)
-            .map_err(|e| e.to_string())?;
-        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
-        {
-            let data = slice.get_mapped_range();
-            for line in data.chunks_exact(self.row as usize).take(height as usize) {
-                for [r, g, b, _] in line.as_chunks::<4>().0.iter().take(width as usize) {
-                    rgb.extend_from_slice(&[*r, *g, *b]);
-                }
-            }
-        }
-        self.readback.unmap();
-        Ok(rgb)
+        at
     }
 }
 

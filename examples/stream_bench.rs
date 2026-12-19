@@ -1,0 +1,85 @@
+//! A camera rig streaming a stage at 1920x1080 through sim_live's distorted lens (scaled): `stream_bench <stage.usda> <poses.jsonl> [frames] [cameras] [sync|pipelined]`. Poses are T_world_cam lines; camera i looks the opposite way of camera 0 when i is odd (a rear camera).
+
+use std::io::BufRead;
+use std::time::Instant;
+
+use usdcam::{Agx, Camera, Lens, Look, Pinhole, Pose, Rig, Stage};
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let frames: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(300);
+    let cameras: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+    let pipelined = args.get(5).is_none_or(|m| m != "sync");
+    let poses: Vec<Pose> = std::io::BufReader::new(std::fs::File::open(&args[2]).map_err(|e| e.to_string())?)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|l| {
+            let v: serde_json::Value = serde_json::from_str(&l).ok()?;
+            let m: [[f32; 4]; 4] = serde_json::from_value(v["T_world_cam"].clone()).ok()?;
+            Some(Pose::from_matrix(m))
+        })
+        .collect();
+    let mut look = Look::default();
+    if let Ok(samples) = std::env::var("SAMPLES") {
+        look.samples = samples.parse().map_err(|_| "SAMPLES")?;
+    }
+    let stage = Stage::open(&args[1], &look, &Default::default())?;
+    let mut lens = Lens {
+        pinhole: Pinhole { width: 1920, height: 1080, fx: 919.2276, fy: 919.1364, cx: 969.6527, cy: 549.2398 },
+        distortion: vec![-0.032877057790756226, 0.035838861018419266, 0.00036155316047370434, 0.0004377869772724807, -0.012687630951404572],
+    };
+    if std::env::var("PINHOLE").is_ok_and(|v| !v.is_empty()) {
+        lens.distortion.clear();
+    }
+    let agx = Agx::builtin();
+    let first = Camera::with_agx(&stage, lens.clone(), look.clone(), &agx)?;
+    let mut all = vec![];
+    for _ in 1..cameras {
+        all.push(first.another(lens.clone(), look.clone(), &agx)?);
+    }
+    all.insert(0, first);
+    let mut rig = Rig::new(all);
+    let mut images = vec![Vec::new(); cameras];
+    let mut times = Vec::new();
+    let started = Instant::now();
+    for i in 0..frames {
+        let t = i as f32 / frames as f32 * (poses.len() - 1) as f32;
+        let (a, b) = (poses[t as usize], poses[(t as usize + 1).min(poses.len() - 1)]);
+        let f = t.fract();
+        let ahead = Pose { eye: a.eye.lerp(b.eye, f), optical: if f < 0.5 { a.optical } else { b.optical } };
+        let behind = Pose {
+            eye: ahead.eye,
+            optical: usdcam::glam::Mat3::from_cols(-ahead.optical.x_axis, ahead.optical.y_axis, -ahead.optical.z_axis),
+        };
+        let views: Vec<Pose> = (0..cameras).map(|c| if c % 2 == 0 { ahead } else { behind }).collect();
+        let begun = Instant::now();
+        if pipelined {
+            rig.render_into(&views, &mut images)?;
+        } else {
+            for (rgb, image) in rig.render(&views)?.into_iter().zip(images.iter_mut()) {
+                *image = rgb.data;
+            }
+        }
+        std::hint::black_box(&images);
+        times.push(begun.elapsed().as_secs_f64() * 1000.0);
+    }
+    let wall = started.elapsed().as_secs_f64();
+    let mut warm = times[10..].to_vec();
+    warm.sort_by(f64::total_cmp);
+    println!(
+        "{} camera(s) 1920x1080 {} {} samples={}: {:.1} fps per camera, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
+        cameras,
+        if lens.distorted() { "distorted" } else { "pinhole" },
+        if pipelined { "pipelined" } else { "sync" },
+        look.samples,
+        frames as f64 / wall,
+        percentile(&warm, 0.5),
+        percentile(&warm, 0.99),
+        warm[warm.len() - 1]
+    );
+    Ok(())
+}
