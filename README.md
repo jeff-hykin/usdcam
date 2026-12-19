@@ -1,0 +1,90 @@
+# usdcam
+
+Render a USD stage from a camera pose, offscreen, with [wgpu](https://wgpu.rs) (Metal on macOS, Vulkan or GL on Linux, Mesa's lavapipe when there is no GPU). You get RGB, depth and per-pixel body ids, through a pinhole or an OpenCV-distorted lens. Use it to see what a scene looks like from one spot without running a simulator.
+
+It reads USD with the pure-Rust [openusd](https://crates.io/crates/openusd) crate, so you don't need Pixar's USD, Python or a display.
+
+## Install
+
+```sh
+cargo install usdcam            # the CLI
+cargo add usdcam --no-default-features   # the library alone (no clap)
+```
+
+## CLI
+
+```sh
+# One image, looking from an eye at a target (z up by default)
+usdcam render scene.usda --eye 4,-4,2 --target 0,0,0.5 -o out.png --depth depth.png
+
+# A world-from-camera matrix (row-major, OpenCV optical axes: x right, y down, z forward)
+usdcam render scene.usda --matrix '[[1,0,0,0],[0,0,1,-6],[0,-1,0,0.6],[0,0,0,1]]'
+
+# A real camera's lens: intrinsics and distortion, or a ROS CameraInfo as JSON
+usdcam render scene.usda --width 1280 --height 800 \
+    --intrinsics 612.8,612.8,646.4,406.8 --distortion -0.0329,0.0358,0.0004,0.0004,-0.0127 ...
+usdcam render scene.usda --camera-info camera.json ...
+
+# Many poses, one JSON object per stdin line, loading the stage once
+#   {"name": "a", "T_world_cam": [[...4x4...]]}
+#   {"eye": [x,y,z], "optical": [[x axis], [y axis], [z axis]]}
+#   {"eye": [x,y,z], "target": [x,y,z], "up": [0,0,1]}
+usdcam poses scene.usda --out-dir renders --depth < poses.jsonl
+usdcam poses scene.usda < poses.jsonl > frames.rgb   # raw RGB8 per pose on stdout, no --out-dir
+```
+
+`--look` and `--style` take JSON (inline or a file) for any field of `Look` and `Style`. `--agx-lut` loads Blender's own AgX tables (an `.npz` of `lut`, `rec709_to_egamut`, `log2_range`) in place of the built-in fit.
+
+## Library
+
+```rust
+use usdcam::{Camera, Lens, Look, Pose, Stage};
+
+let stage = Stage::open("scene.usda", &Look::default(), &Default::default())?;
+let mut camera = Camera::new(&stage, Lens::from_fovy(640, 480, 60.0), Look::default())?;
+let pose = Pose::look_at([4.0, -4.0, 2.0], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0]);
+camera.render(&pose)?.save_png("out.png")?;      // Rgb { width, height, data: Vec<u8> }
+let depth = camera.render_depth(&pose)?;         // meters along the optical axis, 0 = nothing
+# Ok::<(), String>(())
+```
+
+Lower down, `scene::load` takes a `body_of` callback that groups gprims into bodies, and `render::Renderer::render` poses each moving body per frame. A simulator uses this to draw its bodies where its physics puts them.
+
+## Speed
+
+Loading composes the stage once. The result (triangles, materials, lights) is cached on disk, and reused while every layer file keeps its size and modification time. Textures are decoded and mipmapped on every core. On a city-block scene (560 layers, 6,180 materials, 1,069 textures), an M5 Max took 4.5 s to the first frame on a warm cache, and 0.08 s per 1280x800 frame after that. Set `USDCAM_CACHE=off` to turn the cache off, or set `USDCAM_CACHE=<dir>` to move it. The default location is `$XDG_CACHE_HOME/usdcam` or `~/.cache/usdcam`.
+
+## What it renders
+
+- **Composition** (through openusd): sublayers, references, payloads, inherits, variant selections (such as `lod`), instanceable prims (drawn through their instance proxies), `.usda`, `.usdc` and `.usdz`.
+- **Gprims**: `Mesh` (polygons as fans, `leftHanded` orientation, `normals` with vertex, faceVarying or uniform interpolation, `primvars:st` with or without indices), `Cube`, `Sphere`, `Cylinder`, `Capsule` and `Plane` (with `axis`). Every face is drawn double-sided.
+- **Hidden**: `purpose` guide or proxy, `visibility` invisible (inherited), `primvars:displayOpacity` 0 (for example, colliders), and `mjc:group` outside `Style::drawn_groups`.
+- **Materials**: `UsdPreviewSurface` diffuseColor as a value or as a `UsdUVTexture` file (sRGB, or raw when `sourceColorSpace = "raw"`), roughness, opacity (blended below 1), emissiveColor, and a `UsdPrimvarReader_*` feeding diffuseColor or a texture's scale. A reader can read an instance's own `primvars:<name>_color`, inherited from an ancestor. Without a material, it uses `displayColor` and `displayOpacity`.
+- **Lights** (UsdLux): `DistantLight` is the sun, and casts a shadow map. `DomeLight` / `DomeLight_1` give ambient light and the sky, with a latlong HDR texture and `poleAxis`. `RectLight`, `DiskLight` and `SphereLight` are point lamps with no shadows, with `shaping:cone:angle` and `softness`. All of them use intensity, exposure, color, `normalize` and diffuse. If the stage has no lights, a headlight lights it.
+- **RenderSettings**: the camera's exposure (`exposure`, `exposure:time`, `exposure:iso`, `exposure:fStop`, `exposure:responsivity`). The tone map comes from `omni:rtx:post:tonemap:op` or `dimos:look:toneMap` (agx, neutral, filmic, linear, none). The look comes from `dimos:look:agxContrast`, `dimos:look:agxSaturation` and `dimos:look:vignette`. `dimos:look:sceneLamps` says whether lamps light the stage.
+- **Output**: 4x MSAA, AgX (Blender's "AgX Base sRGB") or Khronos PBR Neutral tone mapping to 8-bit sRGB, depth along the optical axis (f32 meters, or a 16-bit millimeter PNG), and per-pixel body ids.
+- **Lenses**: pinhole intrinsics (fx, fy, cx, cy) and OpenCV distortion (k1, k2, p1, p2, k3, k4, k5, k6), so `plumb_bob` and `rational_polynomial` both work.
+
+## What it doesn't render (yet)
+
+- `PointInstancer`, `BasisCurves`, `Points`, `Cone`, `NurbsPatch`, subdivision surfaces (drawn as their control mesh), `GeomSubset` materials, skinning (UsdSkel), and time samples (only the default time is drawn).
+- In UsdPreviewSurface: normal maps, metallic, specular workflows, clearcoat, opacityThreshold, displacement, `UsdTransform2d` texture transforms, and texture wrap modes (it always repeats). It also ignores a texture on any input other than diffuseColor.
+- Shadows from anything but the sun, light color temperature, `CylinderLight`, `PortalLight`, IES profiles, area-light shape (lamps are points), reflections, global illumination and transparency sorting.
+- `UsdGeomCamera` prims as the view. You give the camera pose yourself.
+- MDL, MaterialX and other non-preview materials (such a gprim gets its displayColor).
+
+## Example scene
+
+[tests/fixtures/scene.usda](tests/fixtures/scene.usda) is a small stage with a ground, a red box, a blue ball, a guide collider that is never drawn, an instanced post tinted through a primvar reader, a sun, a dome and RenderSettings. Try:
+
+```sh
+usdcam render tests/fixtures/scene.usda --eye 0,-6,1.5 --target 0,0,0.5 -o fixture.png
+```
+
+## Platforms
+
+macOS (Metal) and Linux (Vulkan, or GL). On a Linux machine with no GPU, install Mesa's lavapipe (`mesa-vulkan-drivers`), and wgpu draws on the CPU.
+
+## License
+
+Apache-2.0. This code was first written for [dimos](https://github.com/dimensionalOS/dimos)'s simulated cameras, Copyright 2026 Dimensional Inc.

@@ -1,0 +1,134 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    def Mesh "Ground"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-10, -10, 0), (10, -10, 0), (10, 10, 0), (-10, 10, 0)]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (interpolation = "vertex")
+        color3f[] primvars:displayColor = [(0.5, 0.5, 0.5)]
+    }
+
+    def Cube "RedBox" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double size = 1
+        double3 xformOp:translate = (0, 0, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Red>
+    }
+
+    def Sphere "BlueBall"
+    {
+        double radius = 0.4
+        color3f[] primvars:displayColor = [(0.1, 0.2, 0.9)]
+        double3 xformOp:translate = (1.5, 0, 0.4)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Collider" (
+        doc = "A guide-purpose collider: never drawn."
+    )
+    {
+        uniform token purpose = "guide"
+        double size = 3
+        double3 xformOp:translate = (0, 0, 1.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Xform "TintedPost" (
+        instanceable = true
+        prepend references = </Prototypes/Post>
+    )
+    {
+        color3f primvars:post_color = (0.1, 0.8, 0.1)
+        double3 xformOp:translate = (-1.5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Red"
+        {
+            token outputs:surface.connect = </World/Looks/Red/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.9, 0.1, 0.1)
+                float inputs:roughness = 0.6
+                token outputs:surface
+            }
+        }
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:intensity = 3
+        float inputs:angle = 0.53
+        bool inputs:normalize = true
+        float3 xformOp:rotateXYZ = (40, 0, 30)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def DomeLight "Sky"
+    {
+        color3f inputs:color = (0.6, 0.7, 0.9)
+        float inputs:intensity = 0.5
+    }
+}
+
+class "Prototypes"
+{
+    def Xform "Post" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </Prototypes/Post/Look>
+
+        def Cylinder "Pole"
+        {
+            double radius = 0.15
+            double height = 1.6
+            uniform token axis = "Z"
+            double3 xformOp:translate = (0, 0, 0.8)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Material "Look"
+        {
+            token outputs:surface.connect = </Prototypes/Post/Look/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </Prototypes/Post/Look/Tint.outputs:result>
+                token outputs:surface
+            }
+
+            def Shader "Tint"
+            {
+                uniform token info:id = "UsdPrimvarReader_float3"
+                string inputs:varname = "post_color"
+                float3 inputs:fallback = (1, 0, 1)
+                float3 outputs:result
+            }
+        }
+    }
+}
+
+def "Render"
+{
+    def RenderSettings "Settings"
+    {
+        token dimos:look:toneMap = "agx"
+    }
+}

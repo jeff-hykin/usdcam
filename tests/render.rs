@@ -1,0 +1,114 @@
+//! The fixture stage (tests/fixtures/scene.usda) loaded and drawn: what is drawn, what is hidden, colors where they should be, depth, and a distorted lens.
+
+use usdcam::{Camera, Lens, Look, Pinhole, Pose, Stage};
+
+fn fixture() -> Stage {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/scene.usda");
+    Stage::open(path, &Look::default(), &Default::default()).unwrap()
+}
+
+/// From in front of the scene (-y), level, looking +y at the props.
+fn front() -> Pose {
+    Pose::look_at([0.0, -6.0, 0.6], [0.0, 0.0, 0.6], [0.0, 0.0, 1.0])
+}
+
+fn pixel(image: &usdcam::Rgb, x: u32, y: u32) -> [u8; 3] {
+    let at = ((y * image.width + x) * 3) as usize;
+    [image.data[at], image.data[at + 1], image.data[at + 2]]
+}
+
+/// The pixel a world point projects to through an undistorted lens.
+fn project(lens: &Pinhole, pose: &Pose, point: [f32; 3]) -> (u32, u32) {
+    let local = pose.optical.transpose() * (usdcam::glam::Vec3::from(point) - pose.eye);
+    let u = lens.cx + lens.fx * local.x / local.z;
+    let v = lens.cy + lens.fy * local.y / local.z;
+    (u.round() as u32, v.round() as u32)
+}
+
+#[test]
+fn loads_what_is_drawn() {
+    let stage = fixture();
+    let scene = &stage.scene;
+    // Ground, box, ball and the instanced post; the guide collider is not drawn.
+    assert_eq!(scene.parts.len(), 4, "{} parts", scene.parts.len());
+    assert!(scene.sun.is_some());
+    assert!(scene.dome.is_some());
+    assert_eq!(scene.tone_map.as_deref(), Some("agx"));
+    // The collider is 3 m tall at 1.5 m: drawn, it would reach 3 m up.
+    assert!(scene.bounds.1.z < 2.0, "bounds {:?}", scene.bounds);
+    // The post's material reads its instance's primvars:post_color, not the reader's magenta fallback.
+    assert!(scene
+        .materials
+        .iter()
+        .any(|m| (m.color[1] - 0.8).abs() < 1e-3 && m.color[0] < 0.2));
+}
+
+#[test]
+fn draws_colors_where_they_are() {
+    let stage = fixture();
+    let lens = Lens::from_fovy(320, 240, 50.0);
+    let mut camera = Camera::new(&stage, lens.clone(), Look::default()).unwrap();
+    let pose = front();
+    let image = camera.render(&pose).unwrap();
+    assert_eq!(image.data.len(), 320 * 240 * 3);
+    let red = pixel(&image, project(&lens.pinhole, &pose, [0.0, -0.5, 0.5]).0, project(&lens.pinhole, &pose, [0.0, -0.5, 0.5]).1);
+    assert!(red[0] > 2 * red[1] && red[0] > 2 * red[2], "box {red:?}");
+    let (bx, by) = project(&lens.pinhole, &pose, [1.5, -0.39, 0.4]);
+    let blue = pixel(&image, bx, by);
+    assert!(blue[2] > blue[0] && blue[2] > blue[1], "ball {blue:?}");
+    let (gx, gy) = project(&lens.pinhole, &pose, [-1.5, -0.15, 0.8]);
+    let green = pixel(&image, gx, gy);
+    assert!(green[1] > green[0] && green[1] > green[2], "post {green:?}");
+    // The sky above the props is the dome's blue-ish color.
+    let sky = pixel(&image, 160, 5);
+    assert!(sky[2] > sky[0], "sky {sky:?}");
+}
+
+#[test]
+fn depth_is_distance_along_the_axis() {
+    let stage = fixture();
+    let mut camera = Camera::new(&stage, Lens::from_fovy(160, 120, 50.0), Look::default()).unwrap();
+    let pose = Pose::look_at([0.0, -6.0, 0.5], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0]);
+    let depth = camera.render_depth(&pose).unwrap();
+    // The box's front face is at y = -0.5, 5.5 m from the eye.
+    let middle = depth.meters[(60 * 160 + 80) as usize];
+    assert!((middle - 5.5).abs() < 0.01, "depth {middle}");
+    // The sky is nothing.
+    assert_eq!(depth.meters[3], 0.0);
+}
+
+#[test]
+fn a_distorted_lens_bends_straight_lines() {
+    let stage = fixture();
+    let pinhole = Pinhole::from_fovy(200, 150, 60.0);
+    let straight = Lens::pinhole(pinhole);
+    let barrel = Lens {
+        pinhole,
+        distortion: vec![-0.3, 0.08, 0.0, 0.0, 0.0],
+    };
+    let pose = front();
+    let plain = Camera::new(&stage, straight, Look::default()).unwrap().render_depth(&pose).unwrap();
+    let bent = Camera::new(&stage, barrel.clone(), Look::default()).unwrap().render_depth(&pose).unwrap();
+    // The middle pixel sees the same ray either way.
+    let middle = (75 * 200 + 100) as usize;
+    assert!((plain.meters[middle] - bent.meters[middle]).abs() < 0.02);
+    // Barrel distortion pulls the edges in: a corner pixel sees farther out than the pinhole's corner.
+    let (x, _) = barrel.undistort(0.0, 0.0);
+    let (x0, _) = straight.undistort(0.0, 0.0);
+    assert!(x < x0);
+    assert_ne!(plain.meters, bent.meters);
+}
+
+#[test]
+fn a_matrix_pose_is_opencv_optical() {
+    // Camera at (0, -6, 0.6) looking +y: optical x = +x, y = -z, z = +y.
+    let pose = Pose::from_matrix([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, -6.0],
+        [0.0, -1.0, 0.0, 0.6],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    let looked = front();
+    assert!(pose.eye.abs_diff_eq(looked.eye, 1e-6));
+    assert!(pose.optical.abs_diff_eq(looked.optical, 1e-6));
+}
