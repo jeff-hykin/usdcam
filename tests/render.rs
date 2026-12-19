@@ -142,3 +142,50 @@ fn two_views_in_one_submit_match_their_own_renders() {
     assert!(rig.render_into(&[front_pose, side_pose], &mut images).unwrap());
     assert!(images[0] == alone_front.data && images[1] == alone_side.data);
 }
+
+#[test]
+fn yuv_on_the_gpu_matches_the_rgb_it_converts() {
+    let stage = fixture();
+    let lens = Lens::from_fovy(160, 120, 50.0);
+    let pose = front();
+    let rgb = Camera::new(&stage, lens.clone(), Look::default()).unwrap().render(&pose).unwrap().data;
+    let agx = usdcam::Agx::builtin();
+    let mut i420 = Vec::new();
+    let mut camera = Camera::with_format(&stage, lens.clone(), Look::default(), &agx, usdcam::Format::I420).unwrap();
+    camera.render_into(&pose, &mut i420).unwrap();
+    camera.flush_into(&mut i420).unwrap();
+    let (w, h) = (160usize, 120usize);
+    assert_eq!(i420.len(), w * h * 3 / 2);
+    // BT.601 limited range with openh264's coefficients, chroma from each 2x2 block's mean.
+    let px = |x: usize, y: usize| {
+        let at = (y * w + x) * 3;
+        [rgb[at] as f32, rgb[at + 1] as f32, rgb[at + 2] as f32]
+    };
+    let mut worst = 0i32;
+    for y in 0..h {
+        for x in 0..w {
+            let [r, g, b] = px(x, y);
+            let want = (0.2578125 * r + 0.50390625 * g + 0.09765625 * b + 16.0) as i32;
+            worst = worst.max((want - i420[y * w + x] as i32).abs());
+        }
+    }
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let c: Vec<f32> = (0..3)
+                .map(|k| [px(2 * x, 2 * y), px(2 * x + 1, 2 * y), px(2 * x, 2 * y + 1), px(2 * x + 1, 2 * y + 1)].iter().map(|p| p[k]).sum::<f32>() / 4.0)
+                .collect();
+            let u = (-0.1484375 * c[0] - 0.2890625 * c[1] + 0.4375 * c[2] + 128.0) as i32;
+            let v = (0.4375 * c[0] - 0.3671875 * c[1] - 0.0703125 * c[2] + 128.0) as i32;
+            worst = worst.max((u - i420[w * h + y * w / 2 + x] as i32).abs());
+            worst = worst.max((v - i420[w * h + w * h / 4 + y * w / 2 + x] as i32).abs());
+        }
+    }
+    assert!(worst <= 1, "the GPU's YUV is {worst} off the CPU conversion");
+    let mut nv12 = Vec::new();
+    let mut camera = Camera::with_format(&stage, lens, Look::default(), &agx, usdcam::Format::Nv12).unwrap();
+    camera.render_into(&pose, &mut nv12).unwrap();
+    camera.flush_into(&mut nv12).unwrap();
+    assert_eq!(&nv12[..w * h], &i420[..w * h]);
+    assert_eq!(nv12[w * h], i420[w * h]);
+    assert_eq!(nv12[w * h + 1], i420[w * h + w * h / 4]);
+}

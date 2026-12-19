@@ -106,6 +106,7 @@ impl Look {
             grade: scene.grade,
             style: style.clone(),
             cull: true,
+            format: crate::render::Format::Rgb,
             remap: None,
         }
     }

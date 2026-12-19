@@ -49,6 +49,8 @@ pub struct Options {
     pub style: Style,
     /// Leave out what is outside the view: a static part's triangles a world cell at a time.
     pub cull: bool,
+    /// The image handed back: packed RGB, or YUV 4:2:0 converted on the GPU for a video encoder.
+    pub format: Format,
     /// A distorted lens: the image handed back is resampled on the GPU from `lens` (the larger pinhole drawn) through this.
     pub remap: Option<std::sync::Arc<crate::lens::Remap>>,
 }
@@ -230,6 +232,61 @@ struct Frame { view_proj: mat4x4<f32>, light_view_proj: mat4x4<f32> };
     return frame.light_view_proj * model * vec4<f32>(position, 1.0);
 }
 "#;
+
+/// The shown image as 4:2:0 YUV: luma at full size, and each 2x2 block's averaged chroma (BT.601 limited range, the coefficients and truncation openh264's RGB conversion uses).
+const YUV: &str = r#"
+@group(0) @binding(0) var shown: texture_2d<f32>;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let xy = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn rgb(at: vec2<i32>) -> vec3<f32> {
+    return floor(textureLoad(shown, at, 0).rgb * 255.0 + 0.5);
+}
+
+@fragment fn luma(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = rgb(vec2<i32>(p.xy));
+    let y = floor(0.2578125 * c.r + 0.50390625 * c.g + 0.09765625 * c.b + 16.0);
+    return vec4<f32>(y / 255.0, 0.0, 0.0, 1.0);
+}
+
+@fragment fn chroma(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(p.xy) * 2;
+    let c = (rgb(at) + rgb(at + vec2<i32>(1, 0)) + rgb(at + vec2<i32>(0, 1)) + rgb(at + vec2<i32>(1, 1))) / 4.0;
+    let u = floor(-0.1484375 * c.r - 0.2890625 * c.g + 0.4375 * c.b + 128.0);
+    let v = floor(0.4375 * c.r - 0.3671875 * c.g - 0.0703125 * c.b + 128.0);
+    return vec4<f32>(u / 255.0, v / 255.0, 0.0, 1.0);
+}
+"#;
+
+/// The image a renderer hands back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Format {
+    /// Packed 8-bit sRGB, 3 bytes a pixel.
+    #[default]
+    Rgb,
+    /// Planar 4:2:0 YUV (I420: Y, then U, then V), BT.601 limited range, converted on the GPU; even width and height.
+    I420,
+    /// 4:2:0 YUV with interleaved chroma (NV12: Y, then UV pairs), as hardware video encoders take it.
+    Nv12,
+}
+
+/// The YUV conversion's targets and passes.
+struct Yuv {
+    luma: wgpu::Texture,
+    chroma: wgpu::Texture,
+    luma_view: wgpu::TextureView,
+    chroma_view: wgpu::TextureView,
+    luma_pipeline: wgpu::RenderPipeline,
+    chroma_pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    /// Bytes a row of each plane takes in the readback buffer, and where the chroma plane starts.
+    luma_row: u32,
+    chroma_row: u32,
+    chroma_at: u64,
+}
 
 const TONE: &str = r#"
 struct Tone { egamut: mat3x3<f32>, range: vec4<f32>, grade: vec4<f32>, night: array<vec4<f32>, 3>, remap: vec4<f32> };
@@ -450,6 +507,9 @@ pub struct Renderer {
     pending: Option<usize>,
     /// The image it hands back, the lens's (the drawn pinhole is larger when a distortion is resampled from it).
     output: (u32, u32),
+    /// Its format, and the YUV conversion when it is one.
+    format: Format,
+    yuv: Option<Yuv>,
     row: u32,
     sky: Vec3,
     /// The dome's texture, drawn over `sky` when it has one.
@@ -1313,9 +1373,15 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: SHOWN,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        let output_format = options.format;
+        if options.format != Format::Rgb && (output.0 % 2 != 0 || output.1 % 2 != 0) {
+            return Err(format!("a YUV 4:2:0 image is an even size, not {}x{}", output.0, output.1));
+        }
         // Where each shown pixel reads the drawn light: the lens's distortion, or a 1x1 stand-in when there is none.
         let (remap_size, remap_data): ((u32, u32), Vec<[f32; 2]>) = match &options.remap {
             Some(r) => (r.size(), r.points().to_vec()),
@@ -1339,13 +1405,97 @@ impl Renderer {
             )
             .create_view(&Default::default());
         let shown_view = shown.create_view(&Default::default());
-        let row = (output.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let aligned = |bytes: u32| {
+            bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+        };
+        let row = aligned(output.0 * 4);
+        let yuv = (options.format != Format::Rgb).then(|| {
+            let plane = |label, format, size: (u32, u32)| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+            };
+            let luma = plane("luma", wgpu::TextureFormat::R8Unorm, output);
+            let chroma = plane("chroma", wgpu::TextureFormat::Rg8Unorm, (output.0 / 2, output.1 / 2));
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("yuv"),
+                source: wgpu::ShaderSource::Wgsl(YUV.into()),
+            });
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("yuv"),
+                entries: &[texture_entry(
+                    0,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                    wgpu::TextureViewDimension::D2,
+                )],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("yuv"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+            let pipeline = |entry, format: wgpu::TextureFormat| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(format.into())],
+                    }),
+                    multiview: None,
+                    cache: None,
+                })
+            };
+            let shown_view = shown.create_view(&Default::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("yuv"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&shown_view),
+                }],
+            });
+            let (luma_row, chroma_row) = (aligned(output.0), aligned(output.0));
+            Yuv {
+                luma_view: luma.create_view(&Default::default()),
+                chroma_view: chroma.create_view(&Default::default()),
+                luma,
+                chroma,
+                luma_pipeline: pipeline("luma", wgpu::TextureFormat::R8Unorm),
+                chroma_pipeline: pipeline("chroma", wgpu::TextureFormat::Rg8Unorm),
+                bind,
+                luma_row,
+                chroma_row,
+                chroma_at: u64::from(luma_row) * u64::from(output.1),
+            }
+        });
+        let readback_size = match &yuv {
+            Some(y) => y.chroma_at + u64::from(y.chroma_row) * u64::from(output.1 / 2),
+            None => u64::from(row) * u64::from(output.1),
+        };
         let readback: Vec<wgpu::Buffer> = (0..2)
             .map(|_| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("readback"),
-                    size: u64::from(row) * u64::from(output.1),
+                    size: readback_size,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })
@@ -1475,6 +1625,8 @@ impl Renderer {
             next: 0,
             pending: None,
             output,
+            format: output_format,
+            yuv,
             row,
             // MuJoCo's skybox shows the dome; without one, black.
             sky: dome_light,
@@ -1710,6 +1862,46 @@ impl Renderer {
     /// The mapped readback buffer `at` as packed RGB into `rgb` (resized, reused), and unmapped.
     pub(crate) fn take(&mut self, at: usize, rgb: &mut Vec<u8>) -> Result<(), String> {
         let (width, height) = self.output;
+        if let Some(yuv) = &self.yuv {
+            let (w, h) = (width as usize, height as usize);
+            let (half_w, half_h) = (w / 2, h / 2);
+            rgb.resize(w * h + 2 * half_w * half_h, 0);
+            {
+                let data = self.readback[at].slice(..).get_mapped_range();
+                let (luma_plane, chroma_out) = rgb.split_at_mut(w * h);
+                for (line, out) in data.chunks(yuv.luma_row as usize).take(h).zip(luma_plane.chunks_exact_mut(w)) {
+                    out.copy_from_slice(&line[..w]);
+                }
+                let chroma = &data[yuv.chroma_at as usize..];
+                match self.format {
+                    Format::Nv12 => {
+                        for (line, out) in chroma
+                            .chunks(yuv.chroma_row as usize)
+                            .take(half_h)
+                            .zip(chroma_out.chunks_exact_mut(2 * half_w))
+                        {
+                            out.copy_from_slice(&line[..2 * half_w]);
+                        }
+                    }
+                    _ => {
+                        let (u_plane, v_plane) = chroma_out.split_at_mut(half_w * half_h);
+                        for ((line, u), v) in chroma
+                            .chunks(yuv.chroma_row as usize)
+                            .take(half_h)
+                            .zip(u_plane.chunks_exact_mut(half_w))
+                            .zip(v_plane.chunks_exact_mut(half_w))
+                        {
+                            for ((pair, u), v) in line.as_chunks::<2>().0.iter().zip(u.iter_mut()).zip(v.iter_mut()) {
+                                *u = pair[0];
+                                *v = pair[1];
+                            }
+                        }
+                    }
+                }
+            }
+            self.readback[at].unmap();
+            return Ok(());
+        }
         rgb.resize((width * height * 3) as usize, 0);
         {
             let data = self.readback[at].slice(..).get_mapped_range();
@@ -1889,6 +2081,45 @@ impl Renderer {
         let (width, height) = self.output;
         let at = self.next;
         self.next = (self.next + 1) % self.readback.len();
+        if let Some(yuv) = &self.yuv {
+            for (view, pipeline) in [(&yuv.luma_view, &yuv.luma_pipeline), (&yuv.chroma_view, &yuv.chroma_pipeline)] {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("yuv"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &yuv.bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            for (texture, offset, row, size) in [
+                (&yuv.luma, 0, yuv.luma_row, (width, height)),
+                (&yuv.chroma, yuv.chroma_at, yuv.chroma_row, (width / 2, height / 2)),
+            ] {
+                encoder.copy_texture_to_buffer(
+                    texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.readback[at],
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset,
+                            bytes_per_row: Some(row),
+                            rows_per_image: Some(size.1),
+                        },
+                    },
+                    wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                );
+            }
+            return at;
+        }
         encoder.copy_texture_to_buffer(
             self.shown.as_image_copy(),
             wgpu::TexelCopyBufferInfo {

@@ -39,6 +39,7 @@ pub mod scene;
 pub use lens::{Lens, Pinhole};
 pub use look::{Headlight, Look, ToneMap};
 pub use lut::Agx;
+pub use render::Format;
 pub use scene::{Scene, Style};
 
 use glam::{Mat3, Mat4, Vec3};
@@ -161,7 +162,19 @@ impl<'s> Camera<'s> {
         look: Look,
         agx: &Agx,
     ) -> Result<Camera<'s>, String> {
-        let (remap, options) = Camera::options(stage, &lens, &look);
+        Camera::with_format(stage, lens, look, agx, Format::Rgb)
+    }
+
+    /// A camera whose `render_into` hands back `format`: packed RGB, or YUV 4:2:0 (I420 or NV12) converted on the GPU, ready for a video encoder.
+    pub fn with_format(
+        stage: &'s Stage,
+        lens: Lens,
+        look: Look,
+        agx: &Agx,
+        format: Format,
+    ) -> Result<Camera<'s>, String> {
+        let (remap, mut options) = Camera::options(stage, &lens, &look);
+        options.format = format;
         let renderer = render::Renderer::new(
             &stage.scene,
             &BTreeSet::new(),

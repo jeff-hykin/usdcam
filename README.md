@@ -58,6 +58,8 @@ Loading composes the stage once. The result (triangles, materials, lights) is ca
 
 `Camera::render_into(&pose, &mut rgb)` starts drawing a pose and hands back the frame started on the call before (one frame of latency, no allocation per frame). The GPU draws one frame while you handle the last. `camera.another(lens, look, &agx)` makes a second camera on the same stage and GPU, sharing the scene's buffers and textures. `Rig::new(vec![front, rear])` draws them all in one submit, each with its own culling, occlusion and readback. At 1920x1080 through a distorted lens on the city-block scene, an M5 Max draws one camera at about 58 fps (p50 13.6 ms) and two at about 35 fps each.
 
+For a video encoder, `Camera::with_format(.., Format::Nv12)` (or `Format::I420`) hands back 4:2:0 YUV converted on the GPU (BT.601 limited range), so no CPU color conversion is needed.
+
 ## What it renders
 
 - **Composition** (through openusd): sublayers, references, payloads, inherits, variant selections (such as `lod`), instanceable prims (drawn through their instance proxies), `.usda`, `.usdc` and `.usdz`.
