@@ -52,7 +52,7 @@ Lower down, `scene::load` takes a `body_of` callback that groups gprims into bod
 
 ## Speed
 
-Loading composes the stage once. The result (triangles, materials, lights) is cached on disk, and reused while every layer file keeps its size and modification time. Textures are decoded and mipmapped on every core. On a city-block scene (560 layers, 6,180 materials, 1,069 textures), an M5 Max took 4.5 s to the first frame on a warm cache, and 0.08 s per 1280x800 frame after that. Set `USDCAM_CACHE=off` to turn the cache off, or set `USDCAM_CACHE=<dir>` to move it. The default location is `$XDG_CACHE_HOME/usdcam` or `~/.cache/usdcam`.
+Loading composes the stage once. The result (triangles, materials, lights) is cached on disk, and reused while every layer file keeps its size and modification time. Textures are decoded and mipmapped on every core. On a city-block scene (560 layers, 6,180 materials, 1,069 textures), an M5 Max takes about 2.5 s from start to the first frame on a warm cache (14 s cold), then about 0.045 s per 1280x800 frame. Set `USDCAM_CACHE=off` to turn the cache off, or set `USDCAM_CACHE=<dir>` to move it. The default location is `$XDG_CACHE_HOME/usdcam` or `~/.cache/usdcam`.
 
 ## What it renders
 

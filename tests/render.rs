@@ -87,7 +87,7 @@ fn a_distorted_lens_bends_straight_lines() {
         distortion: vec![-0.3, 0.08, 0.0, 0.0, 0.0],
     };
     let pose = front();
-    let plain = Camera::new(&stage, straight, Look::default()).unwrap().render_depth(&pose).unwrap();
+    let plain = Camera::new(&stage, straight.clone(), Look::default()).unwrap().render_depth(&pose).unwrap();
     let bent = Camera::new(&stage, barrel.clone(), Look::default()).unwrap().render_depth(&pose).unwrap();
     // The middle pixel sees the same ray either way.
     let middle = (75 * 200 + 100) as usize;
