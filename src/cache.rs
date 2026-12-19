@@ -1,6 +1,8 @@
 //! A loaded scene kept on disk, so the next load of an unchanged stage reads its triangles back instead of composing the USD again.
 //!
 //! One file per stage and load settings, in `$USDCAM_CACHE` (`off` turns it off), else `$XDG_CACHE_HOME/usdcam` or `~/.cache/usdcam`. It is used only while every layer the stage composed has the size and modification time it had when the file was written.
+//!
+//! A part's triangles are stored indexed (each distinct vertex once), and the directory is kept under `$USDCAM_CACHE_MAX_GB` (3 GB by default) by deleting the least recently used files.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -12,7 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{self, BodyOf, Grade, Material, Part, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM02";
+const MAGIC: &[u8; 8] = b"USDCAM03";
+
+/// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another.
+const DEFAULT_MAX_BYTES: u64 = 3_000_000_000;
 
 /// Where cached scenes go, None when caching is off.
 pub fn directory() -> Option<PathBuf> {
@@ -29,7 +34,12 @@ pub fn directory() -> Option<PathBuf> {
 /// A file's size and modification time (ns), what says it changed.
 fn stamp(path: &str) -> Option<(u64, u128)> {
     let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
     Some((meta.len(), modified))
 }
 
@@ -37,7 +47,8 @@ fn stamp(path: &str) -> Option<(u64, u128)> {
 struct Header {
     layers: Vec<(String, u64, u128)>,
     materials: Vec<Material>,
-    parts: Vec<(Option<usize>, usize, usize)>,
+    /// Per part: its body, material, distinct vertices and triangle corners.
+    parts: Vec<(Option<usize>, usize, usize, usize)>,
     sun: Option<scene::Sun>,
     dome: Option<scene::Dome>,
     lamps: Vec<scene::Lamp>,
@@ -66,7 +77,10 @@ fn file_for(
         bodies_key,
     )
         .hash(&mut hasher);
-    let name = absolute.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = absolute
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     Some(directory()?.join(format!("{name}-{:016x}.scene", hasher.finish())))
 }
 
@@ -84,14 +98,24 @@ fn read(file: &Path) -> Option<Scene> {
     }
     let width = std::mem::size_of::<Vertex>();
     let mut parts = Vec::with_capacity(header.parts.len());
-    for &(body, material, count) in &header.parts {
-        let (these, after) = vertices.split_at_checked(count * width)?;
+    for &(body, material, unique, count) in &header.parts {
+        let (these, after) = vertices.split_at_checked(unique * width)?;
+        let (indices, after) = after.split_at_checked(count * 4)?;
         vertices = after;
+        let distinct: Vec<Vertex> = bytemuck::pod_collect_to_vec(these);
+        let indices: Vec<u32> = bytemuck::pod_collect_to_vec(indices);
         parts.push(Part {
             body,
             material,
-            vertices: bytemuck::pod_collect_to_vec(these),
+            vertices: indices
+                .iter()
+                .map(|&i| distinct.get(i as usize).copied())
+                .collect::<Option<_>>()?,
         });
+    }
+    // Used: it is the last its eviction removes.
+    if let Ok(handle) = std::fs::File::options().append(true).open(file) {
+        let _ = handle.set_modified(std::time::SystemTime::now());
     }
     Some(Scene {
         materials: header.materials,
@@ -106,7 +130,26 @@ fn read(file: &Path) -> Option<Scene> {
     })
 }
 
+/// A part's corners as its distinct vertices (bit for bit) and an index per corner.
+fn indexed(vertices: &[Vertex]) -> (Vec<Vertex>, Vec<u32>) {
+    let mut at: std::collections::HashMap<[u32; 8], u32> = std::collections::HashMap::new();
+    let mut distinct = Vec::new();
+    let indices = vertices
+        .iter()
+        .map(|v| {
+            let key: [u32; 8] = bytemuck::cast(*v);
+            *at.entry(key).or_insert_with(|| {
+                distinct.push(*v);
+                distinct.len() as u32 - 1
+            })
+        })
+        .collect();
+    (distinct, indices)
+}
+
 fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
+    let indexed: Vec<(Vec<Vertex>, Vec<u32>)> =
+        scene.parts.iter().map(|p| indexed(&p.vertices)).collect();
     let header = Header {
         layers: layers
             .iter()
@@ -114,10 +157,10 @@ fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
             .collect::<Option<_>>()
             .ok_or("a layer has no file to stamp")?,
         materials: scene.materials.clone(),
-        parts: scene
-            .parts
+        parts: indexed
             .iter()
-            .map(|p| (p.body, p.material, p.vertices.len()))
+            .zip(&scene.parts)
+            .map(|((distinct, indices), p)| (p.body, p.material, distinct.len(), indices.len()))
             .collect(),
         sun: scene.sun.clone(),
         dome: scene.dome.clone(),
@@ -132,17 +175,54 @@ fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // Written aside and moved in, so a reader never sees half a file.
     let partial = file.with_extension(format!("{}.partial", std::process::id()));
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&partial).map_err(|e| e.to_string())?);
+    let mut out =
+        std::io::BufWriter::new(std::fs::File::create(&partial).map_err(|e| e.to_string())?);
     let mut put = |bytes: &[u8]| out.write_all(bytes).map_err(|e| e.to_string());
     put(MAGIC)?;
     put(&(header.len() as u64).to_le_bytes())?;
     put(&header)?;
-    for part in &scene.parts {
-        put(bytemuck::cast_slice(&part.vertices))?;
+    for (distinct, indices) in &indexed {
+        put(bytemuck::cast_slice(distinct))?;
+        put(bytemuck::cast_slice(indices))?;
     }
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
-    std::fs::rename(&partial, file).map_err(|e| e.to_string())
+    std::fs::rename(&partial, file).map_err(|e| e.to_string())?;
+    evict(dir, file);
+    Ok(())
+}
+
+/// The cap on the cache's total size, bytes.
+fn max_bytes() -> u64 {
+    std::env::var("USDCAM_CACHE_MAX_GB")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map_or(DEFAULT_MAX_BYTES, |gb| (gb * 1e9) as u64)
+}
+
+/// Delete the least recently used scenes until the directory is under the cap, never `keep` (the one just written).
+fn evict(dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "scene"))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort();
+    for (_, size, path) in files {
+        if total <= max_bytes() {
+            break;
+        }
+        if path != keep && std::fs::remove_file(&path).is_ok() {
+            total -= size;
+        }
+    }
 }
 
 /// `scene::load`, from the cache when the stage is unchanged since it was cached. `bodies_key` names what `body_of` answers (two callers whose `body_of` differ must give different keys); "" when it answers None for every path.

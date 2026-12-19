@@ -1,6 +1,6 @@
 [package]
 name = "usdcam"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Render a USD stage from a camera pose with wgpu, offscreen: RGB and depth through a pinhole or OpenCV-distorted lens, UsdPreviewSurface materials, UsdLux lights, AgX tone mapping"
