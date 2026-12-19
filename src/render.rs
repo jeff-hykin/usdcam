@@ -1709,7 +1709,6 @@ impl Renderer {
 
     /// The mapped readback buffer `at` as packed RGB into `rgb` (resized, reused), and unmapped.
     pub(crate) fn take(&mut self, at: usize, rgb: &mut Vec<u8>) -> Result<(), String> {
-        let started = std::time::Instant::now();
         let (width, height) = self.output;
         rgb.resize((width * height * 3) as usize, 0);
         {
@@ -1725,9 +1724,6 @@ impl Renderer {
             }
         }
         self.readback[at].unmap();
-        if std::env::var_os("USDCAM_PROFILE").is_some() {
-            eprintln!("PROFILE convert {:.2}", started.elapsed().as_secs_f64() * 1e3);
-        }
         Ok(())
     }
 
