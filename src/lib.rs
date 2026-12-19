@@ -27,6 +27,7 @@ use std::path::Path;
 
 pub use glam;
 
+pub mod ao;
 pub mod cache;
 pub mod lens;
 pub mod look;

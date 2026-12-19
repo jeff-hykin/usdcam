@@ -108,6 +108,7 @@ pub struct Dome {
 
 /// The look a stage's RenderSettings grade it with: an AgX look's contrast (about middle grey) and saturation, a vignette's darkening at the corners, and a night grade on the shown image (shadows and highlights tinted, the darks desaturated, a black point, grain).
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Grade {
     pub contrast: f32,
     pub saturation: f32,
@@ -117,6 +118,8 @@ pub struct Grade {
     pub shadow_saturation: f32,
     pub black_point: f32,
     pub grain: f32,
+    /// Ambient occlusion and contact shadows (`dimos:look:ao`, `aoRadius`, `contactShadow`, `contactDistance`).
+    pub occlusion: crate::ao::Occlusion,
 }
 
 impl Default for Grade {
@@ -130,6 +133,7 @@ impl Default for Grade {
             shadow_saturation: 1.0,
             black_point: 0.0,
             grain: 0.0,
+            occlusion: crate::ao::Occlusion::default(),
         }
     }
 }
@@ -1062,6 +1066,12 @@ pub fn load_with_layers(
         shadow_saturation: graded("dimos:look:shadowSaturation", 1.0),
         black_point: graded("dimos:look:blackPoint", 0.0),
         grain: graded("dimos:look:grain", 0.0),
+        occlusion: crate::ao::Occlusion {
+            strength: graded("dimos:look:ao", 0.0),
+            radius: graded("dimos:look:aoRadius", 1.0),
+            contact: graded("dimos:look:contactShadow", 0.0),
+            contact_distance: graded("dimos:look:contactDistance", 1.5),
+        },
     };
     // The camera's exposure scales every light it sees.
     if let Some(sun) = &mut sun {

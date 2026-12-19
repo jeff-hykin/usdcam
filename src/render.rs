@@ -107,6 +107,7 @@ struct Mat { color: vec4<f32>, emission: vec4<f32>, params: vec4<f32> };
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var<storage, read> lamps: array<Lamp>;
+@group(0) @binding(4) var ambient_visible: texture_2d<f32>;
 @group(1) @binding(0) var<uniform> mat: Mat;
 @group(1) @binding(1) var albedo: texture_2d<f32>;
 @group(1) @binding(2) var albedo_sampler: sampler;
@@ -157,7 +158,9 @@ fn shade(v: VOut, front: bool) -> vec4<f32> {
     var n = normalize(v.normal);
     if (!front) { n = -n; }
     let view = normalize(frame.eye.xyz - v.world);
-    var light = base * frame.ambient.rgb + mat.emission.rgb;
+    // Ambient occlusion and contact shadows (ao.rs) take ambient light away where something is near or above.
+    let visible = textureLoad(ambient_visible, vec2<i32>(v.clip.xy), 0).r;
+    var light = base * frame.ambient.rgb * visible + mat.emission.rgb;
     if (frame.sun.w > 0.5) {
         light += frame.sun.rgb * phong(n, frame.to_sun.xyz, view, base) * sunlit(v.world, n);
     }
@@ -327,6 +330,8 @@ pub struct Renderer {
     options: Options,
     frame_buffer: wgpu::Buffer,
     frame_bind: wgpu::BindGroup,
+    /// Ambient occlusion and contact shadows, multiplied into the shade pass's ambient.
+    ambient: crate::ao::Ambient,
     shadow_bind: wgpu::BindGroup,
     bodies_buffer: wgpu::Buffer,
     bodies_bind: wgpu::BindGroup,
@@ -706,28 +711,7 @@ impl Renderer {
                     },
                     count: None,
                 },
-            ],
-        });
-        let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("frame"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: lamp_buffer.as_entire_binding(),
-                },
+                texture_entry(4, wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2),
             ],
         });
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -922,6 +906,41 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
         };
+        let occlusion = crate::ao::Ambient::new(
+            &device,
+            options.grade.occlusion,
+            (options.lens.width, options.lens.height),
+            &frame_buffer,
+            &model_layout,
+            &vertex_layout,
+            DEPTH,
+        );
+        let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame"),
+            layout: &frame_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: lamp_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&occlusion.visible),
+                },
+            ],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shade"),
             bind_group_layouts: &[&frame_layout, &material_layout, &model_layout],
@@ -1240,6 +1259,7 @@ impl Renderer {
             options,
             frame_buffer,
             frame_bind,
+            ambient: occlusion,
             shadow_bind,
             bodies_buffer,
             bodies_bind,
@@ -1472,6 +1492,20 @@ impl Renderer {
             self.draw_shadows(&mut encoder, &self.shadow_view, true, &self.statics);
             self.shadow_drawn = true;
         }
+        let materials = &self.materials;
+        let slot = self.slot as u32;
+        self.ambient.encode(
+            &self.queue,
+            &mut encoder,
+            projection * camera.inverse(),
+            eye,
+            &self.bodies_bind,
+            self.statics
+                .iter()
+                .chain(&self.moving)
+                .filter(|d| materials.get(d.material).is_some_and(|m| !m.1))
+                .map(|d| (&d.buffer, d.count, d.slot * slot)),
+        );
         {
             let (view, resolve) = match &self.multisampled {
                 Some(multisampled) => (multisampled, Some(&self.light)),
