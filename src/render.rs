@@ -95,6 +95,8 @@ struct ToneUniform {
     range: [f32; 4],
     /// AgX look contrast and saturation, the vignette's darkening at the corners.
     grade: [f32; 4],
+    /// The night grade: shadow tint and black point, highlight tint and shadow saturation, grain and the frame's number.
+    night: [[f32; 4]; 3],
 }
 
 const SHADER: &str = r#"
@@ -221,7 +223,7 @@ struct Frame { view_proj: mat4x4<f32>, light_view_proj: mat4x4<f32> };
 "#;
 
 const TONE: &str = r#"
-struct Tone { egamut: mat3x3<f32>, range: vec4<f32>, grade: vec4<f32> };
+struct Tone { egamut: mat3x3<f32>, range: vec4<f32>, grade: vec4<f32>, night: array<vec4<f32>, 3> };
 @group(0) @binding(0) var light: texture_2d<f32>;
 @group(0) @binding(1) var lut: texture_3d<f32>;
 @group(0) @binding(2) var lut_sampler: sampler;
@@ -254,6 +256,17 @@ fn neutral(color: vec3<f32>) -> vec3<f32> {
     return mix(c, vec3<f32>(new_peak), g);
 }
 
+// The night grade on the shown image: the darks desaturated and tinted toward the shadow tint, the lights toward the highlight tint, a black point, and grain that changes every frame.
+fn night(shown: vec3<f32>, p: vec2<f32>) -> vec4<f32> {
+    let luma = dot(shown, vec3<f32>(0.2126, 0.7152, 0.0722));
+    var o = vec3<f32>(luma) + mix(tone.night[1].w, 1.0, smoothstep(0.0, 0.5, luma)) * (shown - vec3<f32>(luma));
+    o *= mix(tone.night[0].rgb, tone.night[1].rgb, smoothstep(0.1, 0.9, luma));
+    o = max(o - vec3<f32>(tone.night[0].w), vec3<f32>(0.0)) / (1.0 - tone.night[0].w);
+    let seed = dot(p + vec2<f32>(tone.night[2].y * 37.0, tone.night[2].y * 17.0), vec2<f32>(12.9898, 78.233));
+    o += vec3<f32>(tone.night[2].x * (fract(sin(seed) * 43758.5453) - 0.5));
+    return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
 @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     // A vignette: the light falls off as the squared distance from the middle, by `grade.z` at the corners.
     let size = vec2<f32>(textureDimensions(light));
@@ -262,8 +275,8 @@ fn neutral(color: vec3<f32>) -> vec3<f32> {
     let curve = tone.range.z;
     // No curve: the light clipped at 1, as MuJoCo writes it.
     if (curve < 0.5) { return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
-    if (curve < 1.5) { return vec4<f32>(srgb(c), 1.0); }
-    if (curve > 2.5) { return vec4<f32>(srgb(neutral(c)), 1.0); }
+    if (curve < 1.5) { return night(srgb(c), p.xy); }
+    if (curve > 2.5) { return night(srgb(neutral(c)), p.xy); }
     // AgX: Linear Rec.709 -> E-Gamut, the lg2 allocation, the LUT, then Rec.1886's 2.4 power to sRGB.
     let low = tone.range.x;
     let high = tone.range.y;
@@ -278,7 +291,7 @@ fn neutral(color: vec3<f32>) -> vec3<f32> {
     let at = (encoded * (n - 1.0) + 0.5) / n;
     // The LUT's red runs slowest, so it is the texture's depth.
     let code = textureSampleLevel(lut, lut_sampler, vec3<f32>(at.b, at.g, at.r), 0.0).rgb;
-    return vec4<f32>(srgb(pow(clamp(code, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4))), 1.0);
+    return night(srgb(pow(clamp(code, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4))), p.xy);
 }
 "#;
 
@@ -323,6 +336,9 @@ pub struct Renderer {
     shadow_pipeline: wgpu::RenderPipeline,
     tone_pipeline: wgpu::RenderPipeline,
     tone_bind: wgpu::BindGroup,
+    /// The tone pass's uniform, its grain reseeded each frame.
+    tone_buffer: wgpu::Buffer,
+    tone: ToneUniform,
     statics: Vec<Draw>,
     moving: Vec<Draw>,
     /// A model matrix's slot in the bodies' uniform buffer: the device's dynamic-offset alignment.
@@ -1038,11 +1054,16 @@ impl Renderer {
                 options.grade.vignette,
                 0.0,
             ],
+            night: [
+                options.grade.shadow_tint.extend(options.grade.black_point).to_array(),
+                options.grade.highlight_tint.extend(options.grade.shadow_saturation).to_array(),
+                [options.grade.grain, 0.0, 0.0, 0.0],
+            ],
         };
         let tone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tone"),
             contents: bytemuck::bytes_of(&tone),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let tone_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tone"),
@@ -1228,6 +1249,8 @@ impl Renderer {
             shadow_pipeline,
             tone_pipeline,
             tone_bind,
+            tone_buffer,
+            tone,
             statics,
             slot,
             moving: moved,
@@ -1425,6 +1448,11 @@ impl Renderer {
                 self.slot * (index as u64 + 1),
                 bytemuck::bytes_of(&pose.to_cols_array()),
             );
+        }
+        if self.tone.night[2][0] > 0.0 {
+            self.tone.night[2][1] = (self.tone.night[2][1] + 1.0) % 1024.0;
+            self.queue
+                .write_buffer(&self.tone_buffer, 0, bytemuck::bytes_of(&self.tone));
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let size = self.shadow.size();

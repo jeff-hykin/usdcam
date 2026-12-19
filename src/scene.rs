@@ -106,12 +106,17 @@ pub struct Dome {
     pub texture: Option<(String, Mat3)>,
 }
 
-/// The look a stage's RenderSettings grade it with: an AgX look's contrast (about middle grey) and saturation, and a vignette's darkening at the corners.
+/// The look a stage's RenderSettings grade it with: an AgX look's contrast (about middle grey) and saturation, a vignette's darkening at the corners, and a night grade on the shown image (shadows and highlights tinted, the darks desaturated, a black point, grain).
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Grade {
     pub contrast: f32,
     pub saturation: f32,
     pub vignette: f32,
+    pub shadow_tint: Vec3,
+    pub highlight_tint: Vec3,
+    pub shadow_saturation: f32,
+    pub black_point: f32,
+    pub grain: f32,
 }
 
 impl Default for Grade {
@@ -120,6 +125,11 @@ impl Default for Grade {
             contrast: 1.0,
             saturation: 1.0,
             vignette: 0.0,
+            shadow_tint: Vec3::ONE,
+            highlight_tint: Vec3::ONE,
+            shadow_saturation: 1.0,
+            black_point: 0.0,
+            grain: 0.0,
         }
     }
 }
@@ -1041,6 +1051,17 @@ pub fn load_with_layers(
         contrast: graded("dimos:look:agxContrast", 1.0),
         saturation: graded("dimos:look:agxSaturation", 1.0),
         vignette: graded("dimos:look:vignette", 0.0),
+        shadow_tint: settings
+            .as_ref()
+            .and_then(|s| color(s, "dimos:look:shadowTint"))
+            .unwrap_or(Vec3::ONE),
+        highlight_tint: settings
+            .as_ref()
+            .and_then(|s| color(s, "dimos:look:highlightTint"))
+            .unwrap_or(Vec3::ONE),
+        shadow_saturation: graded("dimos:look:shadowSaturation", 1.0),
+        black_point: graded("dimos:look:blackPoint", 0.0),
+        grain: graded("dimos:look:grain", 0.0),
     };
     // The camera's exposure scales every light it sees.
     if let Some(sun) = &mut sun {
