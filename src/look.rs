@@ -61,6 +61,10 @@ pub struct Look {
     pub sun_strength: f32,
     /// The stage's lamps (Rect/Disk/SphereLight) light it; None: as its RenderSettings say (`dimos:look:sceneLamps`), else off.
     pub scene_lamps: Option<bool>,
+    /// A prim with a `lod` variant set is drawn a variant coarser each time its size on screen halves below this many pixels (0: always the most detailed).
+    pub lod_pixels: f32,
+    /// How far past a threshold, as a share of it, a prim's size must go before its variant changes.
+    pub lod_hysteresis: f32,
 }
 
 impl Default for Look {
@@ -75,6 +79,8 @@ impl Default for Look {
             near: 0.01,
             sun_strength: 4.0,
             scene_lamps: None,
+            lod_pixels: 60.0,
+            lod_hysteresis: 0.15,
         }
     }
 }
@@ -107,6 +113,8 @@ impl Look {
             style: style.clone(),
             cull: true,
             format: crate::render::Format::Rgb,
+            lod_pixels: self.lod_pixels,
+            lod_hysteresis: self.lod_hysteresis,
             remap: None,
         }
     }

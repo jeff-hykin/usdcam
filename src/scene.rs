@@ -69,6 +69,34 @@ pub struct Material {
     pub emission: [f32; 3],
 }
 
+/// One mesh's triangles in its own frame, shared by every gprim that draws the same authored geometry (a library model placed many times).
+#[derive(Clone, Debug)]
+pub struct Mesh {
+    pub vertices: Vec<Vertex>,
+    pub low: Vec3,
+    pub high: Vec3,
+}
+
+/// A shared mesh placed once: its material, the body carrying it, and its frame in that body's (the world's when none).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Placement {
+    pub mesh: usize,
+    pub material: usize,
+    pub body: Option<usize>,
+    pub transform: glam::Mat4,
+    /// Its level of detail: the group (a prim with a `lod` variant set) and the level, 0 the most detailed.
+    pub lod: Option<(u32, u8)>,
+}
+
+/// A prim with a `lod` variant set: each of its variants is a level, drawn by how large the prim looks.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LodGroup {
+    /// The bounding sphere of its most detailed level, in the world.
+    pub center: Vec3,
+    pub radius: f32,
+    pub levels: u8,
+}
+
 /// Triangles of one material, in the frame of the body that carries them (the world's when none moves them).
 pub struct Part {
     /// The body (by the caller's index) the gprims ride, None for the world's own.
@@ -140,7 +168,12 @@ impl Default for Grade {
 
 pub struct Scene {
     pub materials: Vec<Material>,
+    /// Geometry drawn once, baked into its body's frame.
     pub parts: Vec<Part>,
+    /// Geometry drawn more than once, or with levels of detail: each mesh once, placed by `placements`.
+    pub meshes: Vec<Mesh>,
+    pub placements: Vec<Placement>,
+    pub lods: Vec<LodGroup>,
     pub sun: Option<Sun>,
     /// The dome: the ambient light on every surface and the sky behind them.
     pub dome: Option<Dome>,
@@ -530,7 +563,12 @@ fn inherited_color(prim: &usd::Prim, name: &str) -> Option<Vec3> {
 }
 
 /// The color a UsdPrimvarReader feeding diffuseColor (directly or as its UsdUVTexture's scale) reads for `gprim`.
-fn primvar_tint(stage: &usd::Stage, shader: &usd::Prim, gprim: &usd::Prim) -> Option<Vec3> {
+fn primvar_tint(
+    stage: &usd::Stage,
+    shader: &usd::Prim,
+    gprim: &usd::Prim,
+    outer: Option<&usd::Prim>,
+) -> Option<Vec3> {
     let source = |prim: &usd::Prim, input: &str| {
         let target = prim
             .attribute(input)
@@ -548,12 +586,18 @@ fn primvar_tint(stage: &usd::Stage, shader: &usd::Prim, gprim: &usd::Prim) -> Op
         return None;
     }
     let varname = token(&reader, "inputs:varname")?;
-    inherited_color(gprim, &format!("primvars:{varname}"))
+    let name = format!("primvars:{varname}");
+    inherited_color(gprim, &name)
+        .or_else(|| outer.and_then(|o| inherited_color(o, &name)))
         .or_else(|| color(&reader, "inputs:fallback"))
 }
 
 struct Materials<'a> {
     stage: &'a usd::Stage,
+    /// A prim of another stage a primvar reader also looks up to (a model read in a stage of its own, placed under it).
+    outer: Option<usd::Prim>,
+    /// What keys this stage's materials apart from another stage's with the same paths.
+    prefix: String,
     textures: bool,
     known: HashMap<String, usize>,
     list: Vec<Material>,
@@ -562,6 +606,7 @@ struct Materials<'a> {
 }
 
 impl Materials<'_> {
+
     fn surface(&mut self, material: &sdf::Path) -> Option<ReadPreviewSurface> {
         let stage = self.stage;
         self.surfaces
@@ -592,8 +637,8 @@ impl Materials<'_> {
             .and_then(|surface| self.stage.prim(surface.shader.clone()).ok());
         let tint = surface_shader
             .as_ref()
-            .and_then(|shader| primvar_tint(self.stage, shader, prim));
-        let key = match &bound {
+            .and_then(|shader| primvar_tint(self.stage, shader, prim, self.outer.as_ref()));
+        let key = self.prefix.clone() + &match &bound {
             Some(material) => format!("{} {tint:?}", material.path()),
             None => format!("{shown:?} {opacity}"),
         };
@@ -803,6 +848,353 @@ impl ar::Resolver for Memo {
     }
 }
 
+
+/// A prim's `lod` variant set when it has two or more variants: the selected one and all their names.
+fn lod_variants(prim: &usd::Prim) -> Option<(String, Vec<String>)> {
+    let sets = prim.variant_sets();
+    if !sets.contains("lod").ok()? {
+        return None;
+    }
+    let set = sets.get("lod");
+    let names = set.names().ok()?;
+    let selected = set.selection().ok()??;
+    (names.len() > 1 && names.contains(&selected)).then_some((selected, names))
+}
+
+/// What a gprim's geometry is read from: the layer and spec of each attribute that shapes it, or its implicit shape's sizes. Two gprims with one key draw the same triangles in their own frames.
+fn mesh_key(prim: &usd::Prim, kind: &str) -> String {
+    if kind != "Mesh" {
+        let size = |name: &str| number(prim, name).map_or(String::new(), |v| v.to_string());
+        return format!(
+            "{kind} {} {} {} {} {} {:?}",
+            size("size"),
+            size("radius"),
+            size("height"),
+            size("width"),
+            size("length"),
+            token(prim, "axis")
+        );
+    }
+    let mut key = String::from("Mesh");
+    for name in [
+        "points",
+        "faceVertexCounts",
+        "faceVertexIndices",
+        "normals",
+        "primvars:st",
+        "primvars:st:indices",
+        "orientation",
+    ] {
+        match prim.attribute(name).resolve_info() {
+            Ok(info) => match info.spec_site() {
+                Some(site) => {
+                    key.push_str(&format!(" {}@{}", site.layer.identifier(), site.path));
+                }
+                None => key.push_str(" -"),
+            },
+            // Unknown: this gprim's own.
+            Err(_) => return format!("Mesh {}", prim.path()),
+        }
+    }
+    key
+}
+
+/// A model (the asset a lod group's prim references) composed alone with one of its `lod` variants selected: its root and every gprim under it.
+struct Model {
+    stage: usd::Stage,
+    root: usd::Prim,
+    gprims: Vec<usd::Prim>,
+}
+
+impl Model {
+    fn open(layer: &str, spec: &str, variant: &str) -> Result<Model, String> {
+        let stage = usd::Stage::builder()
+            .schema_registry(openusd_schemas::schema_registry())
+            .open(layer)
+            .map_err(usd_error)?;
+        let path = sdf::Path::new(spec).map_err(usd_error)?;
+        let root = stage.prim(path).map_err(usd_error)?;
+        root.variant_sets()
+            .get("lod")
+            .set_selection(variant)
+            .map_err(usd_error)?;
+        let mut paths = Vec::new();
+        stage
+            .traverse(usd::PrimPredicate::DEFAULT_PROXIES, |p| paths.push(p.clone()))
+            .map_err(usd_error)?;
+        let under = format!("{spec}/");
+        let gprims: Vec<usd::Prim> = paths
+            .into_iter()
+            .filter(|p| p.to_string().starts_with(&under))
+            .filter_map(|p| stage.prim(p).ok())
+            .collect();
+        Ok(Model { stage, root, gprims })
+    }
+}
+
+/// The model a lod group's prim references: the layer and root spec in its stack that declares the `lod` variant set (the referenced asset's default prim).
+fn model_of(prim: &usd::Prim) -> Option<(String, String)> {
+    let stack = prim.prim_stack().ok()?;
+    stack
+        .iter()
+        .filter(|site| site.path.to_string().matches('/').count() == 1)
+        .find(|site| {
+            site.layer
+                .prim(site.path.clone())
+                .ok()
+                .flatten()
+                .and_then(|spec| spec.variant_set_names().ok().flatten())
+                .is_some_and(|names| names.iter().any(|n| n == "lod"))
+        })
+        .and_then(|site| {
+            let layer = site.layer.resolved_path().map(str::to_string)?;
+            Some((layer, site.path.to_string()))
+        })
+}
+
+/// What reading a gprim needs from the load around it.
+struct Context<'a, 'w> {
+    style: &'a Style,
+    body_of: &'a BodyOf<'a>,
+    world: &'w dyn Fn(&usd::Prim) -> Result<DMat4, String>,
+    materials: &'a mut Materials<'w>,
+    bodies: &'a mut HashMap<String, Option<(usize, bool, DMat4)>>,
+    hidden: &'a mut HashMap<sdf::Path, bool>,
+}
+
+/// The gprims read so far: each distinct geometry once, and where each gprim places it.
+#[derive(Default)]
+struct Gather {
+    keys: HashMap<String, Option<usize>>,
+    meshes: Vec<Mesh>,
+    placements: Vec<Placement>,
+}
+
+impl Gather {
+    fn gprim(
+        &mut self,
+        prim: &usd::Prim,
+        kind: &str,
+        lod: Option<(u32, u8)>,
+        cx: &mut Context,
+    ) -> Result<(), String> {
+        self.gprim_carried(prim, kind, lod, None, cx)
+    }
+
+    /// `gprim`, carried by `carrier` (the body and its rest frame) when given rather than the body its prim's path names, and drawn with `material` when given.
+    fn gprim_carried(
+        &mut self,
+        prim: &usd::Prim,
+        kind: &str,
+        lod: Option<(u32, u8)>,
+        carrier: Option<Option<(usize, bool, DMat4)>>,
+        cx: &mut Context,
+    ) -> Result<(), String> {
+        self.gprim_full(prim, kind, lod, carrier, None, cx)
+    }
+
+    fn gprim_full(
+        &mut self,
+        prim: &usd::Prim,
+        kind: &str,
+        lod: Option<(u32, u8)>,
+        carrier: Option<Option<(usize, bool, DMat4)>>,
+        material: Option<usize>,
+        cx: &mut Context,
+    ) -> Result<(), String> {
+        if !matches!(kind, "Mesh" | "Cube" | "Cylinder" | "Capsule" | "Sphere" | "Plane") {
+            return Ok(());
+        }
+        if undrawn(prim, cx.style, cx.hidden) {
+            return Ok(());
+        }
+        let key = mesh_key(prim, kind);
+        let mesh = match self.keys.get(&key) {
+            Some(known) => *known,
+            None => {
+                let mesh = shape(prim, kind, cx.style).filter(|v| !v.is_empty()).map(|vertices| {
+                    let (low, high) = vertices.iter().fold(
+                        (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+                        |(l, h), v| (l.min(Vec3::from(v.position)), h.max(Vec3::from(v.position))),
+                    );
+                    self.meshes.push(Mesh { vertices, low, high });
+                    self.meshes.len() - 1
+                });
+                self.keys.insert(key, mesh);
+                mesh
+            }
+        };
+        let Some(mesh) = mesh else {
+            return Ok(());
+        };
+        // The nearest prim, itself or above, that is a body of the world.
+        let given = carrier.is_some();
+        let mut carrier = carrier.flatten();
+        let mut at = (!given).then(|| prim.clone());
+        while let Some(here) = at {
+            let key = here.path().to_string();
+            if !cx.bodies.contains_key(&key) {
+                let found = (cx.body_of)(&key)
+                    .map(|(body, moves)| (cx.world)(&here).map(|placed| (body, moves, rigid(&placed))))
+                    .transpose()?;
+                cx.bodies.insert(key.clone(), found);
+            }
+            if let Some(found) = cx.bodies.get(&key).copied().flatten() {
+                carrier = Some(found);
+                break;
+            }
+            at = here.parent();
+        }
+        let placed = (cx.world)(prim)?;
+        let (body, frame) = match carrier {
+            Some((body, true, rest)) => (Some(body), rest.inverse() * placed),
+            Some((body, false, _)) => (Some(body), placed),
+            None => (None, placed),
+        };
+        let material = match material {
+            Some(m) => m,
+            None => cx.materials.of(prim),
+        };
+        self.placements.push(Placement {
+            mesh,
+            material,
+            body,
+            transform: frame.as_mat4(),
+            lod,
+        });
+        Ok(())
+    }
+
+    /// The geometry drawn once baked into parts (by body and material, as before), the rest kept placed, and each lod group's levels ordered most detailed first; `low`/`high` take in the world bounds of what is drawn.
+    fn finish(
+        self,
+        authored: &[u8],
+        low: &mut Vec3,
+        high: &mut Vec3,
+    ) -> (Vec<Part>, Vec<Mesh>, Vec<Placement>, Vec<LodGroup>) {
+        let groups = authored.len();
+        let Gather { meshes, mut placements, .. } = self;
+        // Each group's levels by their triangles, most first; the authored level's world bounds.
+        let mut triangles = vec![HashMap::<u8, usize>::new(); groups];
+        for p in &placements {
+            if let Some((group, level)) = p.lod {
+                *triangles[group as usize].entry(level).or_default() += meshes[p.mesh].vertices.len() / 3;
+            }
+        }
+        // The variant the stage selects is the most detailed drawn (it alone has the stage's own looks over it), then the variants with fewer triangles, most first; one with more is never drawn.
+        let rank: Vec<HashMap<u8, u8>> = triangles
+            .iter()
+            .zip(authored)
+            .map(|(levels, &selected)| {
+                let most = levels.get(&selected).copied().unwrap_or(usize::MAX);
+                let mut order: Vec<(u8, usize)> = levels
+                    .iter()
+                    .map(|(&l, &t)| (l, t))
+                    .filter(|&(l, t)| l != selected && t < most)
+                    .collect();
+                order.sort_by_key(|&(l, t)| (std::cmp::Reverse(t), l));
+                std::iter::once(selected)
+                    .chain(order.iter().map(|&(l, _)| l))
+                    .enumerate()
+                    .map(|(rank, l)| (l, rank as u8))
+                    .collect()
+            })
+            .collect();
+        placements.retain(|p| p.lod.is_none_or(|(group, level)| rank[group as usize].contains_key(&level)));
+        let mut bounds = vec![(Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)); groups];
+        for p in &mut placements {
+            if let Some((group, level)) = p.lod.as_mut() {
+                *level = rank[*group as usize].get(level).copied().unwrap_or(0);
+            }
+            let mesh = &meshes[p.mesh];
+            let (l, h) = corners(&p.transform, mesh.low, mesh.high);
+            if p.lod.is_none_or(|(_, level)| level == 0) {
+                *low = low.min(l);
+                *high = high.max(h);
+            }
+            if let Some((group, 0)) = p.lod {
+                let b = &mut bounds[group as usize];
+                *b = (b.0.min(l), b.1.max(h));
+            }
+        }
+        let lods = bounds
+            .iter()
+            .zip(&rank)
+            .map(|(&(l, h), levels)| LodGroup {
+                center: (l + h) / 2.0,
+                radius: ((h - l).length() / 2.0).max(0.0),
+                levels: levels.len().max(1) as u8,
+            })
+            .collect();
+        // A group with one level has nothing to choose between.
+        for p in &mut placements {
+            if p.lod.is_some_and(|(group, _)| rank[group as usize].len() < 2) {
+                p.lod = None;
+            }
+        }
+        let mut uses = vec![0usize; meshes.len()];
+        for p in &placements {
+            uses[p.mesh] += 1;
+        }
+        let mut grouped: HashMap<(Option<usize>, usize), Vec<Vertex>> = HashMap::new();
+        let mut kept = Vec::new();
+        for p in placements {
+            if uses[p.mesh] > 1 || p.lod.is_some() {
+                kept.push(p);
+                continue;
+            }
+            let frame = p.transform.as_dmat4();
+            let normals = frame.inverse().transpose();
+            let out = grouped.entry((p.body, p.material)).or_default();
+            for vertex in &meshes[p.mesh].vertices {
+                out.push(Vertex {
+                    position: frame
+                        .transform_point3(DVec3::from(Vec3::from(vertex.position)))
+                        .as_vec3()
+                        .into(),
+                    normal: normals
+                        .transform_vector3(DVec3::from(Vec3::from(vertex.normal)))
+                        .normalize_or_zero()
+                        .as_vec3()
+                        .into(),
+                    uv: vertex.uv,
+                });
+            }
+        }
+        let mut parts: Vec<Part> = grouped
+            .into_iter()
+            .map(|((body, material), vertices)| Part { body, material, vertices })
+            .collect();
+        parts.sort_by_key(|p| (p.body, p.material));
+        // Only meshes still placed are kept, renumbered.
+        let mut renumber = vec![usize::MAX; meshes.len()];
+        let mut shared = Vec::new();
+        for (index, mesh) in meshes.into_iter().enumerate() {
+            if kept.iter().any(|p| p.mesh == index) {
+                renumber[index] = shared.len();
+                shared.push(mesh);
+            }
+        }
+        for p in &mut kept {
+            p.mesh = renumber[p.mesh];
+        }
+        (parts, shared, kept, lods)
+    }
+}
+
+/// The world box around a mesh box moved by `transform`.
+fn corners(transform: &glam::Mat4, low: Vec3, high: Vec3) -> (Vec3, Vec3) {
+    (0..8).fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), i| {
+        let corner = Vec3::new(
+            if i & 1 == 0 { low.x } else { high.x },
+            if i & 2 == 0 { low.y } else { high.y },
+            if i & 4 == 0 { low.z } else { high.z },
+        );
+        let at = transform.transform_point3(corner);
+        (l.min(at), h.max(at))
+    })
+}
+
 /// Read the stage at `path`: each drawn gprim on the body `body_of` names for its nearest prim that is one (in that body's rest frame when it moves, the world's otherwise), and its lights with the sun `sun_strength` times its USD irradiance.
 pub fn load(
     path: &str,
@@ -838,21 +1230,31 @@ pub fn load_with_layers(
             paths.push(p.clone())
         })
         .map_err(usd_error)?;
-    let mut xforms = openusd_schemas::geom::XformCache::new(None);
-    let mut world = |prim: &usd::Prim| -> Result<DMat4, String> {
+    let xforms = RefCell::new(openusd_schemas::geom::XformCache::new(None));
+    let world = |prim: &usd::Prim| -> Result<DMat4, String> {
         Ok(DMat4::from_cols_array(
-            &xforms.local_to_world_transform(prim).map_err(usd_error)?.0,
+            &xforms
+                .borrow_mut()
+                .local_to_world_transform(prim)
+                .map_err(usd_error)?
+                .0,
         ))
     };
     let mut materials = Materials {
         stage: &stage,
+        outer: None,
+        prefix: String::new(),
         textures,
         known: HashMap::new(),
         list: Vec::new(),
         surfaces: HashMap::new(),
     };
-    let mut grouped: HashMap<(Option<usize>, usize), Vec<Vertex>> = HashMap::new();
+    let mut gather = Gather::default();
     let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    // The prims with a `lod` variant set the traversal is inside, innermost last: (path, group).
+    let mut lod_roots: Vec<(String, u32)> = Vec::new();
+    // Each group's root prim, its authored variant and every variant's name.
+    let mut lod_prims: Vec<(usd::Prim, String, Vec<String>)> = Vec::new();
     let (mut sun, mut dome, mut lamps) = (None, None, Vec::new());
     let mut settings = None;
     let mut bodies: HashMap<String, Option<(usize, bool, DMat4)>> = HashMap::new();
@@ -865,6 +1267,18 @@ pub fn load_with_layers(
             .flatten()
             .map(|t| t.as_str().to_string())
             .unwrap_or_default();
+        let here = path.to_string();
+        while lod_roots
+            .last()
+            .is_some_and(|(root, _)| !here.starts_with(&format!("{root}/")))
+        {
+            lod_roots.pop();
+        }
+        if let Some((selected, names)) = lod_variants(&prim) {
+            let group = lod_prims.len() as u32;
+            lod_prims.push((prim.clone(), selected, names));
+            lod_roots.push((here.clone(), group));
+        }
         match kind.as_str() {
             "RenderSettings" => {
                 settings.get_or_insert(prim);
@@ -987,20 +1401,52 @@ pub fn load_with_layers(
             }
             _ => {}
         }
-        let Some(local) = shape(&prim, &kind, style) else {
+        let lod = lod_roots.last().and_then(|&(_, group)| {
+            let (_, selected, names) = lod_prims.get(group as usize)?;
+            Some((group, names.iter().position(|n| n == selected)? as u8))
+        });
+        gather.gprim(
+            &prim,
+            &kind,
+            lod,
+            &mut Context {
+                style,
+                body_of,
+                world: &world,
+                materials: &mut materials,
+                bodies: &mut bodies,
+                hidden: &mut hidden,
+            },
+        )?;
+    }
+    // Each lod group's other variants: its model read once per variant in a small stage of its own (the scene is never recomposed), placed where the group's prim is.
+    let mut models: HashMap<(String, String, String), Option<Model>> = HashMap::new();
+    // Each group's material covering the most of its selected variant's triangles: what a coarser variant is drawn with when the stage's looks override materials under the group's prim (it is then no longer instanced), which a model read alone does not have.
+    let mut dominant: HashMap<u32, HashMap<usize, usize>> = HashMap::new();
+    for p in &gather.placements {
+        if let Some((group, level)) = p.lod {
+            let (_, selected, names) = &lod_prims[group as usize];
+            if names.get(level as usize) == Some(selected) {
+                *dominant.entry(group).or_default().entry(p.material).or_default() +=
+                    gather.meshes[p.mesh].vertices.len();
+            }
+        }
+    }
+    let mut list = std::mem::take(&mut materials.list);
+    let mut known = std::mem::take(&mut materials.known);
+    for (group, (root, selected, names)) in lod_prims.iter().enumerate() {
+        let Some((layer, spec)) = model_of(root) else {
             continue;
         };
-        if local.is_empty() || undrawn(&prim, style, &mut hidden) {
-            continue;
-        }
-        // The nearest prim, itself or above, that is a body of the world.
+        let placed = world(root)?;
+        // The group rides the body its prim (or one above) is.
         let mut carrier = None;
-        let mut at = Some(prim.clone());
+        let mut at = Some(root.clone());
         while let Some(here) = at {
             let key = here.path().to_string();
             if !bodies.contains_key(&key) {
                 let found = body_of(&key)
-                    .map(|(body, moves)| world(&here).map(|placed| (body, moves, rigid(&placed))))
+                    .map(|(body, moves)| world(&here).map(|p| (body, moves, rigid(&p))))
                     .transpose()?;
                 bodies.insert(key.clone(), found);
             }
@@ -1010,35 +1456,95 @@ pub fn load_with_layers(
             }
             at = here.parent();
         }
-        let placed = world(&prim)?;
-        let (body, frame) = match carrier {
-            Some((body, true, rest)) => (Some(body), rest.inverse() * placed),
-            Some((body, false, _)) => (Some(body), placed),
-            None => (None, placed),
-        };
-        let normals = frame.inverse().transpose();
-        let material = materials.of(&prim);
-        let out = grouped.entry((body, material)).or_default();
-        for vertex in local {
-            let at_rest = placed
-                .transform_point3(DVec3::from(Vec3::from(vertex.position)))
-                .as_vec3();
-            low = low.min(at_rest);
-            high = high.max(at_rest);
-            out.push(Vertex {
-                position: frame
-                    .transform_point3(DVec3::from(Vec3::from(vertex.position)))
-                    .as_vec3()
-                    .into(),
-                normal: normals
-                    .transform_vector3(DVec3::from(Vec3::from(vertex.normal)))
-                    .normalize_or_zero()
-                    .as_vec3()
-                    .into(),
-                uv: vertex.uv,
-            });
+        let overridden = !root.is_instanceable().unwrap_or(true);
+        let material = overridden
+            .then(|| dominant.get(&(group as u32)))
+            .flatten()
+            .and_then(|counts| counts.iter().max_by_key(|&(m, n)| (*n, std::cmp::Reverse(*m))).map(|(&m, _)| m));
+        for (index, name) in names.iter().enumerate() {
+            if name == selected {
+                continue;
+            }
+            let key = (layer.clone(), spec.clone(), name.clone());
+            if !models.contains_key(&key) {
+                let model = Model::open(&layer, &spec, name);
+                if let Err(error) = &model {
+                    tracing::warn!(%error, layer, variant = name, "a lod variant's model could not be read; only the authored variant is drawn");
+                }
+                models.insert(key.clone(), model.ok());
+            }
+            let Some(Some(model)) = models.get(&key) else {
+                continue;
+            };
+            let model_xforms = RefCell::new(openusd_schemas::geom::XformCache::new(None));
+            let model_world = |prim: &usd::Prim| -> Result<DMat4, String> {
+                Ok(DMat4::from_cols_array(
+                    &model_xforms.borrow_mut().local_to_world_transform(prim).map_err(usd_error)?.0,
+                ))
+            };
+            let into_scene = placed * model_world(&model.root)?.inverse();
+            let placed_world = |prim: &usd::Prim| -> Result<DMat4, String> { Ok(into_scene * model_world(prim)?) };
+            let mut model_materials = Materials {
+                stage: &model.stage,
+                outer: Some(root.clone()),
+                prefix: format!("{layer}|{name}|"),
+                textures,
+                known: std::mem::take(&mut known),
+                list: std::mem::take(&mut list),
+                surfaces: HashMap::new(),
+            };
+            let (mut model_hidden, mut model_bodies) = (HashMap::new(), HashMap::new());
+            for prim in &model.gprims {
+                let kind = prim
+                    .type_name()
+                    .ok()
+                    .flatten()
+                    .map(|t| t.as_str().to_string())
+                    .unwrap_or_default();
+                gather.gprim_full(
+                    prim,
+                    &kind,
+                    Some((group as u32, index as u8)),
+                    Some(carrier),
+                    material,
+                    &mut Context {
+                        style,
+                        body_of: &|_| None,
+                        world: &placed_world,
+                        materials: &mut model_materials,
+                        bodies: &mut model_bodies,
+                        hidden: &mut model_hidden,
+                    },
+                )?;
+            }
+            known = std::mem::take(&mut model_materials.known);
+            list = std::mem::take(&mut model_materials.list);
         }
     }
+    materials.list = list;
+    materials.known = known;
+    // Materials equal in every value are one material, so the placements using them draw together.
+    let mut by_value: HashMap<String, usize> = HashMap::new();
+    let mut unique = Vec::new();
+    let renumber: Vec<usize> = materials
+        .list
+        .iter()
+        .map(|m| {
+            *by_value.entry(format!("{m:?}")).or_insert_with(|| {
+                unique.push(m.clone());
+                unique.len() - 1
+            })
+        })
+        .collect();
+    materials.list = unique;
+    for p in &mut gather.placements {
+        p.material = renumber[p.material];
+    }
+    let authored: Vec<u8> = lod_prims
+        .iter()
+        .map(|(_, selected, names)| names.iter().position(|n| n == selected).unwrap_or(0) as u8)
+        .collect();
+    let (parts, meshes, placements, lods) = gather.finish(&authored, &mut low, &mut high);
     let (tone_map, exposure) = settings
         .as_ref()
         .map_or((None, 1.0), |s| (tone_map(s), exposure_scale(&stage, s)));
@@ -1083,15 +1589,6 @@ pub fn load_with_layers(
     for lamp in &mut lamps {
         lamp.intensity *= exposure;
     }
-    let mut parts: Vec<Part> = grouped
-        .into_iter()
-        .map(|((body, material), vertices)| Part {
-            body,
-            material,
-            vertices,
-        })
-        .collect();
-    parts.sort_by_key(|p| (p.body, p.material));
     let layers = stage
         .layer_identifiers()
         .into_iter()
@@ -1107,6 +1604,9 @@ pub fn load_with_layers(
         Scene {
             materials: materials.list,
             parts,
+            meshes,
+            placements,
+            lods,
             sun,
             dome,
             lamps,

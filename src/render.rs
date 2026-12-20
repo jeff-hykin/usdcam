@@ -51,6 +51,10 @@ pub struct Options {
     pub cull: bool,
     /// The image handed back: packed RGB, or YUV 4:2:0 converted on the GPU for a video encoder.
     pub format: Format,
+    /// A lod group is drawn a level coarser each time its bounding sphere's size on screen halves below this many pixels (0: always the most detailed).
+    pub lod_pixels: f32,
+    /// How far past a threshold (a share of it) a group's size must go before its level changes, so it does not flicker.
+    pub lod_hysteresis: f32,
     /// A distorted lens: the image handed back is resampled on the GPU from `lens` (the larger pinhole drawn) through this.
     pub remap: Option<std::sync::Arc<crate::lens::Remap>>,
 }
@@ -125,13 +129,15 @@ const SPECULAR: f32 = __SPECULAR__;
 
 struct VOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32> };
 
-@vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> VOut {
+@vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) i0: vec4<f32>, @location(4) i1: vec4<f32>, @location(5) i2: vec4<f32>, @location(6) i3: vec4<f32>, @location(7) n0: vec4<f32>, @location(8) n1: vec4<f32>, @location(9) n2: vec4<f32>) -> VOut {
     var o: VOut;
-    let world = model * vec4<f32>(position, 1.0);
+    // A placed mesh's own frame (its instance), then its body's.
+    let placed = mat4x4<f32>(i0, i1, i2, i3);
+    let world = model * placed * vec4<f32>(position, 1.0);
     o.clip = frame.view_proj * world;
     o.world = world.xyz;
-    // A body's model matrix is rigid, so it turns normals as it turns points.
-    o.normal = (model * vec4<f32>(normal, 0.0)).xyz;
+    // A body's model matrix is rigid, so it turns normals as it turns points; a placement's may scale, so its normals take its inverse transpose.
+    o.normal = (model * vec4<f32>(mat3x3<f32>(n0.xyz, n1.xyz, n2.xyz) * normal, 0.0)).xyz;
     o.uv = uv;
     return o;
 }
@@ -228,8 +234,8 @@ struct Frame { view_proj: mat4x4<f32>, light_view_proj: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var<uniform> model: mat4x4<f32>;
 
-@vertex fn vs(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
-    return frame.light_view_proj * model * vec4<f32>(position, 1.0);
+@vertex fn vs(@location(0) position: vec3<f32>, @location(3) i0: vec4<f32>, @location(4) i1: vec4<f32>, @location(5) i2: vec4<f32>, @location(6) i3: vec4<f32>, @location(7) n0: vec4<f32>, @location(8) n1: vec4<f32>, @location(9) n2: vec4<f32>) -> @builtin(position) vec4<f32> {
+    return frame.light_view_proj * model * mat4x4<f32>(i0, i1, i2, i3) * vec4<f32>(position, 1.0);
 }
 "#;
 
@@ -401,6 +407,55 @@ struct Draw {
     slot: u32,
     /// Its triangles a cell of the world at a time (first vertex, vertex count, bounds), for culling; one covering everything for a moving body's.
     chunks: Vec<Chunk>,
+    /// A shared mesh's placements (indices into the renderer's `placed`), None for geometry drawn once.
+    placements: Option<std::sync::Arc<Vec<u32>>>,
+    /// The instances this view draws it with this frame (0..1, the identity, for geometry drawn once).
+    visible: std::ops::Range<u32>,
+    /// The instances the sun's shadow of the still world draws it with.
+    shadowed: std::ops::Range<u32>,
+}
+
+/// A placement as the GPU takes it: its frame and the inverse transpose turning its normals (columns, padded).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Instance {
+    model: [[f32; 4]; 4],
+    normal: [[f32; 4]; 3],
+}
+
+impl Instance {
+    const IDENTITY: Instance = Instance {
+        model: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        normal: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+    };
+
+    fn of(transform: &Mat4) -> Instance {
+        let n = Mat3::from_mat4(*transform).inverse().transpose();
+        Instance {
+            model: transform.to_cols_array_2d(),
+            normal: [n.x_axis.extend(0.0).to_array(), n.y_axis.extend(0.0).to_array(), n.z_axis.extend(0.0).to_array()],
+        }
+    }
+}
+
+/// A placement as a view culls and picks it: its instance, its world bounding sphere, and its level of detail.
+struct Placed {
+    instance: Instance,
+    center: Vec3,
+    radius: f32,
+    moves: bool,
+    lod: Option<(u32, u8)>,
+}
+
+/// The instance buffer's layout: a placement's frame (locations 3-6) and its normals' (7-9), one per instance.
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
+
+fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Instance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &INSTANCE_ATTRIBUTES,
+    }
 }
 
 #[derive(Clone)]
@@ -464,6 +519,16 @@ fn seen(planes: &[glam::Vec4; 4], low: Vec3, high: Vec3) -> bool {
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Every shared mesh's placements, shared by the views.
+    placed: std::sync::Arc<Vec<Placed>>,
+    lods: std::sync::Arc<Vec<crate::scene::LodGroup>>,
+    /// Each lod group's level this view draws (u8::MAX before its first frame).
+    levels: Vec<u8>,
+    /// This view's instances this frame: the identity first, then each shared draw's visible placements.
+    instances: wgpu::Buffer,
+    staged: Vec<Instance>,
+    /// The still world's instances for the sun's shadow (every placement at its most detailed level).
+    shadow_instances: wgpu::Buffer,
     pub adapter: wgpu::AdapterInfo,
     options: Options,
     frame_buffer: wgpu::Buffer,
@@ -1055,7 +1120,7 @@ impl Renderer {
             }
         };
 
-        let (statics, moved) = match shared {
+        let (mut statics, moved) = match shared {
             Some(r) => (r.statics.clone(), r.moving.clone()),
             None => {
         let (mut statics, mut moved) = (Vec::new(), Vec::new());
@@ -1089,6 +1154,49 @@ impl Renderer {
                 material: part.material,
                 slot,
                 chunks,
+                placements: None,
+                visible: 0..1,
+                shadowed: 0..1,
+            };
+            if slot == 0 {
+                statics.push(draw)
+            } else {
+                moved.push(draw)
+            }
+        }
+        // Each shared mesh's placements by material and body: one vertex buffer per mesh, one instanced draw per group.
+        let buffers: Vec<wgpu::Buffer> = scene
+            .meshes
+            .iter()
+            .map(|m| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh"),
+                    contents: bytemuck::cast_slice(&m.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            })
+            .collect();
+        let mut groups: std::collections::BTreeMap<(usize, usize, u32), Vec<u32>> = Default::default();
+        for (index, p) in scene.placements.iter().enumerate() {
+            let shown = p.body.is_none_or(|body| !hidden.contains(&body));
+            let opacity = scene.materials.get(p.material).map_or(1.0, |m| m.opacity);
+            if !shown || opacity <= 0.0 {
+                continue;
+            }
+            let slot = p.body.and_then(|body| slot_of.get(&body).copied()).unwrap_or(0);
+            groups.entry((p.mesh, p.material, slot)).or_default().push(index as u32);
+        }
+        for ((mesh, material, slot), placements) in groups {
+            let count = scene.meshes[mesh].vertices.len() as u32;
+            let draw = Draw {
+                buffer: buffers[mesh].clone(),
+                count,
+                material,
+                slot,
+                chunks: vec![Chunk { vertices: 0..count, low: Vec3::splat(f32::MIN), high: Vec3::splat(f32::MAX) }],
+                placements: Some(std::sync::Arc::new(placements)),
+                visible: 0..0,
+                shadowed: 0..0,
             };
             if slot == 0 {
                 statics.push(draw)
@@ -1100,6 +1208,56 @@ impl Renderer {
             }
         };
 
+        let (placed, lods, shadow_instances) = match shared {
+            Some(r) => (r.placed.clone(), r.lods.clone(), r.shadow_instances.clone()),
+            None => {
+                let placed: Vec<Placed> = scene
+                    .placements
+                    .iter()
+                    .map(|p| {
+                        let mesh = &scene.meshes[p.mesh];
+                        let center = p.transform.transform_point3((mesh.low + mesh.high) / 2.0);
+                        let scale = Mat3::from_mat4(p.transform).to_cols_array().chunks(3).map(|c| Vec3::from_slice(c).length()).fold(0.0, f32::max);
+                        Placed {
+                            instance: Instance::of(&p.transform),
+                            center,
+                            radius: (mesh.high - mesh.low).length() / 2.0 * scale,
+                            moves: p.body.is_some_and(|b| slot_of.contains_key(&b)),
+                            lod: p.lod,
+                        }
+                    })
+                    .collect();
+                // The still world's shadow draws each placement at its most detailed level, after the identity.
+                let mut shadowing = vec![Instance::IDENTITY];
+                for draw in statics.iter_mut() {
+                    if let Some(placements) = &draw.placements {
+                        let first = shadowing.len() as u32;
+                        shadowing.extend(
+                            placements
+                                .iter()
+                                .map(|&i| &placed[i as usize])
+                                .filter(|p| p.lod.is_none_or(|(_, level)| level == 0))
+                                .map(|p| p.instance),
+                        );
+                        draw.shadowed = first..shadowing.len() as u32;
+                    }
+                }
+                let shadow_instances = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("shadow instances"),
+                    contents: bytemuck::cast_slice(&shadowing),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                (std::sync::Arc::new(placed), std::sync::Arc::new(scene.lods.clone()), shadow_instances)
+            }
+        };
+        let (statics, moved) = (statics, moved);
+        let instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instances"),
+            size: (std::mem::size_of::<Instance>() * (placed.len() + 1)) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let levels = vec![u8::MAX; lods.len()];
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -1111,7 +1269,7 @@ impl Renderer {
             (options.lens.width, options.lens.height),
             &frame_buffer,
             &model_layout,
-            &vertex_layout,
+            &[vertex_layout.clone(), instance_layout()],
             DEPTH,
         );
         let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1154,7 +1312,7 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
-                    buffers: std::slice::from_ref(&vertex_layout),
+                    buffers: &[vertex_layout.clone(), instance_layout()],
                 },
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
@@ -1200,7 +1358,7 @@ impl Renderer {
                 module: &shadow_shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
-                buffers: &[vertex_layout],
+                buffers: &[vertex_layout.clone(), instance_layout()],
             },
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
@@ -1609,6 +1767,12 @@ impl Renderer {
             statics,
             slot,
             moving: moved,
+            placed,
+            lods,
+            levels,
+            instances,
+            staged: Vec::new(),
+            shadow_instances,
             slots,
             shadow,
             shadow_view,
@@ -1741,6 +1905,7 @@ impl Renderer {
         }
     }
 
+    /// The sun's shadow of `draws`: the still world's (`still`, every placement at full detail, from the shadow's own instances) or the moving bodies' (this frame's instances).
     fn draw_shadows<'a>(
         &'a self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1748,6 +1913,7 @@ impl Renderer {
         clear: bool,
         draws: &'a [Draw],
     ) {
+        let still = clear;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shadow"),
             color_attachments: &[],
@@ -1770,9 +1936,72 @@ impl Renderer {
         pass.set_bind_group(0, &self.shadow_bind, &[]);
         for draw in draws {
             pass.set_bind_group(1, &self.bodies_bind, &[draw.slot * self.slot as u32]);
+            let instances = if still { draw.shadowed.clone() } else { draw.visible.clone() };
+            if instances.is_empty() {
+                continue;
+            }
             pass.set_vertex_buffer(0, draw.buffer.slice(..));
-            pass.draw(0..draw.count, 0..1);
+            pass.set_vertex_buffer(1, if still { self.shadow_instances.slice(..) } else { self.instances.slice(..) });
+            pass.draw(0..draw.count, instances);
         }
+    }
+
+    /// This frame's instances: each lod group's level from how large it looks (a level coarser each time its size halves below `lod_pixels`, with hysteresis so it does not flicker), then each shared draw's placements at their level that the view can see.
+    fn place(&mut self, eye: Vec3, planes: &[glam::Vec4; 4]) {
+        let focal = self.options.lens.fy;
+        let (threshold, slack) = (self.options.lod_pixels, self.options.lod_hysteresis);
+        for (group, level) in self.lods.iter().zip(self.levels.iter_mut()) {
+            let distance = (group.center - eye).length().max(1e-3);
+            let pixels = group.radius * focal / distance;
+            let last = group.levels.saturating_sub(1);
+            let wanted = |pixels: f32| -> u8 {
+                if threshold <= 0.0 {
+                    return 0;
+                }
+                let mut at = 0u8;
+                while at < last && pixels < threshold / 2f32.powi(i32::from(at)) {
+                    at += 1;
+                }
+                at
+            };
+            *level = if *level == u8::MAX {
+                wanted(pixels)
+            } else {
+                // Coarser only once it is clearly smaller, finer only once clearly larger.
+                let coarser = wanted(pixels * (1.0 + slack));
+                let finer = wanted(pixels * (1.0 - slack));
+                if coarser > *level {
+                    coarser
+                } else if finer < *level {
+                    finer
+                } else {
+                    *level
+                }
+            };
+        }
+        self.staged.clear();
+        self.staged.push(Instance::IDENTITY);
+        let (placed, levels) = (&self.placed, &self.levels);
+        for draw in self.statics.iter_mut().chain(self.moving.iter_mut()) {
+            let Some(placements) = &draw.placements else {
+                continue;
+            };
+            let first = self.staged.len() as u32;
+            self.staged.extend(
+                placements
+                    .iter()
+                    .map(|&i| &placed[i as usize])
+                    .filter(|p| p.lod.is_none_or(|(group, level)| levels.get(group as usize) == Some(&level)))
+                    .filter(|p| {
+                        p.moves
+                            || seen(planes, p.center - Vec3::splat(p.radius), p.center + Vec3::splat(p.radius))
+                    })
+                    .map(|p| p.instance),
+            );
+            draw.visible = first..self.staged.len() as u32;
+        }
+        self.queue
+            .write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.staged));
     }
 
     /// One RGB frame (rows top down) seen from `eye` with the camera's optical axes `optical` (columns x right, y down, z forward in the world), each moving body at `poses` (its world-from-body, by body).
@@ -1961,6 +2190,8 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.tone_buffer, 0, bytemuck::bytes_of(&self.tone));
         }
+        let planes = frustum(projection * camera.inverse());
+        self.place(eye, &planes);
         let encoder = &mut *encoder;
         let size = self.shadow.size();
         if let Some(static_shadow) = &self.static_shadow {
@@ -1981,7 +2212,6 @@ impl Renderer {
         }
         let materials = &self.materials;
         let slot = self.slot as u32;
-        let planes = frustum(projection * camera.inverse());
         self.ambient.encode(
             &self.queue,
             encoder,
@@ -1992,12 +2222,14 @@ impl Renderer {
                 .iter()
                 .chain(&self.moving)
                 .filter(|d| materials.get(d.material).is_some_and(|m| !m.1))
+                .filter(|d| !d.visible.is_empty())
                 .flat_map(|d| {
                     d.chunks
                         .iter()
                         .filter(|c| seen(&planes, c.low, c.high))
-                        .map(move |c| (&d.buffer, c.vertices.clone(), d.slot * slot))
+                        .map(move |c| (&d.buffer, c.vertices.clone(), d.visible.clone(), d.slot * slot))
                 }),
+            &self.instances,
         );
         {
             let (view, resolve) = match &self.multisampled {
@@ -2047,14 +2279,18 @@ impl Renderer {
                     let Some((material, translucent)) = self.materials.get(draw.material) else {
                         continue;
                     };
-                    if *translucent != blend || !draw.chunks.iter().any(|c| seen(&planes, c.low, c.high)) {
+                    if *translucent != blend
+                        || draw.visible.is_empty()
+                        || !draw.chunks.iter().any(|c| seen(&planes, c.low, c.high))
+                    {
                         continue;
                     }
                     pass.set_bind_group(1, material, &[]);
                     pass.set_bind_group(2, &self.bodies_bind, &[draw.slot * self.slot as u32]);
                     pass.set_vertex_buffer(0, draw.buffer.slice(..));
+                    pass.set_vertex_buffer(1, self.instances.slice(..));
                     for chunk in draw.chunks.iter().filter(|c| seen(&planes, c.low, c.high)) {
-                        pass.draw(chunk.vertices.clone(), 0..1);
+                        pass.draw(chunk.vertices.clone(), draw.visible.clone());
                     }
                 }
             }

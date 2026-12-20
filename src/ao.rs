@@ -43,12 +43,12 @@ struct Frame { view_proj: mat4x4<f32>, light_view_proj: mat4x4<f32>, eye: vec4<f
 struct VOut { @builtin(position) clip: vec4<f32>, @location(0) rel: vec3<f32>, @location(1) normal: vec3<f32> };
 struct GOut { @location(0) position: vec4<f32>, @location(1) normal: vec4<f32> };
 
-@vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>) -> VOut {
+@vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(3) i0: vec4<f32>, @location(4) i1: vec4<f32>, @location(5) i2: vec4<f32>, @location(6) i3: vec4<f32>, @location(7) n0: vec4<f32>, @location(8) n1: vec4<f32>, @location(9) n2: vec4<f32>) -> VOut {
     var o: VOut;
-    let world = model * vec4<f32>(position, 1.0);
+    let world = model * mat4x4<f32>(i0, i1, i2, i3) * vec4<f32>(position, 1.0);
     o.clip = frame.view_proj * world;
     o.rel = world.xyz - frame.eye.xyz;
-    o.normal = (model * vec4<f32>(normal, 0.0)).xyz;
+    o.normal = (model * vec4<f32>(mat3x3<f32>(n0.xyz, n1.xyz, n2.xyz) * normal, 0.0)).xyz;
     return o;
 }
 
@@ -275,7 +275,7 @@ impl Ambient {
         (width, height): (u32, u32),
         frame_buffer: &wgpu::Buffer,
         model_layout: &wgpu::BindGroupLayout,
-        vertex_layout: &wgpu::VertexBufferLayout,
+        vertex_layouts: &[wgpu::VertexBufferLayout],
         depth_format: wgpu::TextureFormat,
     ) -> Ambient {
         let size = wgpu::Extent3d {
@@ -343,7 +343,7 @@ impl Ambient {
                 module: &module,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
-                buffers: std::slice::from_ref(vertex_layout),
+                buffers: vertex_layouts,
             },
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
@@ -486,7 +486,8 @@ impl Ambient {
         view_proj: glam::Mat4,
         eye: glam::Vec3,
         bodies_bind: &wgpu::BindGroup,
-        draws: impl Iterator<Item = (&'a wgpu::Buffer, std::ops::Range<u32>, u32)>,
+        draws: impl Iterator<Item = (&'a wgpu::Buffer, std::ops::Range<u32>, std::ops::Range<u32>, u32)>,
+        instances: &wgpu::Buffer,
     ) {
         if !self.settings.on() {
             if !self.cleared {
@@ -533,10 +534,11 @@ impl Ambient {
             });
             pass.set_pipeline(&self.prepass);
             pass.set_bind_group(0, &self.prepass_bind, &[]);
-            for (buffer, vertices, offset) in draws {
+            pass.set_vertex_buffer(1, instances.slice(..));
+            for (buffer, vertices, placed, offset) in draws {
                 pass.set_bind_group(1, bodies_bind, &[offset]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(vertices, 0..1);
+                pass.draw(vertices, placed);
             }
         }
         Self::fullscreen_pass(

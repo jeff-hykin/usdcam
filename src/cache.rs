@@ -12,9 +12,9 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::scene::{self, BodyOf, Grade, Material, Part, Scene, Style, Vertex};
+use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placement, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM03";
+const MAGIC: &[u8; 8] = b"USDCAM04";
 
 /// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another.
 const DEFAULT_MAX_BYTES: u64 = 3_000_000_000;
@@ -49,6 +49,10 @@ struct Header {
     materials: Vec<Material>,
     /// Per part: its body, material, distinct vertices and triangle corners.
     parts: Vec<(Option<usize>, usize, usize, usize)>,
+    /// Per shared mesh: its distinct vertices and triangle corners, and its box.
+    meshes: Vec<(usize, usize, [f32; 3], [f32; 3])>,
+    placements: Vec<Placement>,
+    lods: Vec<LodGroup>,
     sun: Option<scene::Sun>,
     dome: Option<scene::Dome>,
     lamps: Vec<scene::Lamp>,
@@ -97,21 +101,21 @@ fn read(file: &Path) -> Option<Scene> {
         }
     }
     let width = std::mem::size_of::<Vertex>();
-    let mut parts = Vec::with_capacity(header.parts.len());
-    for &(body, material, unique, count) in &header.parts {
+    let mut next = |unique: usize, count: usize| -> Option<Vec<Vertex>> {
         let (these, after) = vertices.split_at_checked(unique * width)?;
         let (indices, after) = after.split_at_checked(count * 4)?;
         vertices = after;
         let distinct: Vec<Vertex> = bytemuck::pod_collect_to_vec(these);
         let indices: Vec<u32> = bytemuck::pod_collect_to_vec(indices);
-        parts.push(Part {
-            body,
-            material,
-            vertices: indices
-                .iter()
-                .map(|&i| distinct.get(i as usize).copied())
-                .collect::<Option<_>>()?,
-        });
+        indices.iter().map(|&i| distinct.get(i as usize).copied()).collect()
+    };
+    let mut parts = Vec::with_capacity(header.parts.len());
+    for &(body, material, unique, count) in &header.parts {
+        parts.push(Part { body, material, vertices: next(unique, count)? });
+    }
+    let mut meshes = Vec::with_capacity(header.meshes.len());
+    for &(unique, count, low, high) in &header.meshes {
+        meshes.push(Mesh { vertices: next(unique, count)?, low: low.into(), high: high.into() });
     }
     // Used: it is the last its eviction removes.
     if let Ok(handle) = std::fs::File::options().append(true).open(file) {
@@ -120,6 +124,9 @@ fn read(file: &Path) -> Option<Scene> {
     Some(Scene {
         materials: header.materials,
         parts,
+        meshes,
+        placements: header.placements,
+        lods: header.lods,
         sun: header.sun,
         dome: header.dome,
         lamps: header.lamps,
@@ -150,6 +157,8 @@ fn indexed(vertices: &[Vertex]) -> (Vec<Vertex>, Vec<u32>) {
 fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
     let indexed: Vec<(Vec<Vertex>, Vec<u32>)> =
         scene.parts.iter().map(|p| indexed(&p.vertices)).collect();
+    let shared: Vec<(Vec<Vertex>, Vec<u32>)> =
+        scene.meshes.iter().map(|m| self::indexed(&m.vertices)).collect();
     let header = Header {
         layers: layers
             .iter()
@@ -162,6 +171,13 @@ fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
             .zip(&scene.parts)
             .map(|((distinct, indices), p)| (p.body, p.material, distinct.len(), indices.len()))
             .collect(),
+        meshes: shared
+            .iter()
+            .zip(&scene.meshes)
+            .map(|((distinct, indices), m)| (distinct.len(), indices.len(), m.low.into(), m.high.into()))
+            .collect(),
+        placements: scene.placements.clone(),
+        lods: scene.lods.clone(),
         sun: scene.sun.clone(),
         dome: scene.dome.clone(),
         lamps: scene.lamps.clone(),
@@ -181,7 +197,7 @@ fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
     put(MAGIC)?;
     put(&(header.len() as u64).to_le_bytes())?;
     put(&header)?;
-    for (distinct, indices) in &indexed {
+    for (distinct, indices) in indexed.iter().chain(&shared) {
         put(bytemuck::cast_slice(distinct))?;
         put(bytemuck::cast_slice(indices))?;
     }

@@ -60,6 +60,8 @@ Loading composes the stage once. The result (triangles, materials, lights) is ca
 
 For a video encoder, `Camera::with_format(.., Format::Nv12)` (or `Format::I420`) hands back 4:2:0 YUV converted on the GPU (BT.601 limited range), so no CPU color conversion is needed.
 
+Geometry that repeats (a library model placed many times) is stored once and drawn instanced. A prim with a `lod` variant set has every variant read (each from its model, once), and each view draws the variant its size on screen calls for: the stage's selected variant up close, a coarser one each time it shrinks by half below `Look::lod_pixels` (60), with hysteresis so it does not flicker. On the city-block scene that is 2.9M distinct triangles placed 142,825 times; one 1080p camera through a distorted lens draws at about 115 fps and two at about 59 fps each on an M5 Max.
+
 ## What it renders
 
 - **Composition** (through openusd): sublayers, references, payloads, inherits, variant selections (such as `lod`), instanceable prims (drawn through their instance proxies), `.usda`, `.usdc` and `.usdz`.
