@@ -5,6 +5,8 @@
 //!
 //! Poses are T_world_cam lines; camera i looks the opposite way of camera 0 when i is odd (a rear camera).
 
+mod splats;
+
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::sync::{Arc, Mutex};
@@ -227,6 +229,7 @@ fn main() -> Result<(), String> {
             .set(RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
             .disable::<WinitPlugin>(),
     );
+    splats::add(&mut app);
     app.finish();
     app.cleanup();
     let mut sub = std::mem::take(app.sub_apps_mut());
@@ -395,6 +398,7 @@ fn main() -> Result<(), String> {
         near: 0.01,
         ..default()
     });
+    let mut camera_entities = Vec::new();
     for c in 0..cameras {
         let mut target = Image::new_target_texture(WIDTH, HEIGHT, TextureFormat::Rgba8UnormSrgb, None);
         target.texture_descriptor.usage |= TextureUsages::COPY_SRC;
@@ -428,12 +432,15 @@ fn main() -> Result<(), String> {
         } else {
             cam.insert(Msaa::Sample4);
         }
+        camera_entities.push(cam.id());
         let (r, l) = (received.clone(), latest.clone());
         world.spawn(Readback::texture(handle)).observe(move |ev: On<ReadbackComplete>| {
             r.lock().unwrap()[c] += 1;
             l.lock().unwrap()[c] = ev.data.clone();
         });
     }
+    // Gaussian splat clouds, and the cameras made the splat plugin's (nothing when the stage has none).
+    splats::spawn(world, scene, &camera_entities);
 
     let set_poses = |sub: &mut SubApps, i: usize| {
         let t = i as f32 / frames as f32 * (poses.len() - 1) as f32;

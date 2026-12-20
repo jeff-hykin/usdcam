@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 usdcam = { path = "..", default-features = false }
 bevy = { version = "0.20.1" }
-bevy_gaussian_splatting = { version = "9.0.1", default-features = false, features = ["planar", "buffer_storage", "sh3", "sort_radix"] }
+bevy_gaussian_splatting = { version = "9.0.1", default-features = false, features = ["planar", "buffer_storage", "sh3", "sort_radix", "io_flexbuffers"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
 bytemuck = "1"
