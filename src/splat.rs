@@ -289,6 +289,13 @@ pub fn project(
     (cov, pixel, t.z)
 }
 
+/// Depth along the optical axis from a splat position pass: per pixel the premultiplied, blended `(position - low) / size` (bevy_gaussian_splatting's `RasterizeMode::Position`, `low` and `size` its cloud's Aabb) and alpha the coverage. Position is affine in each splat's color, so color / alpha is the opacity-weighted position, and its depth `(p - eye) . forward` the opacity-weighted depth. 0 where the splats cover less than half the pixel.
+pub fn depth_from_positions(rgba: &[[f32; 4]], low: Vec3, size: Vec3, eye: Vec3, forward: Vec3) -> Vec<f32> {
+    rgba.iter()
+        .map(|p| if p[3] < 0.5 { 0.0 } else { (low + Vec3::new(p[0], p[1], p[2]) / p[3] * size - eye).dot(forward) })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,5 +449,37 @@ mod tests {
         assert!(close(c[0] - LOW_PASS, expected[0][0]), "{c:?} vs {expected:?}");
         assert!(close(c[1], expected[0][1]), "{c:?} vs {expected:?}");
         assert!(close(c[2] - LOW_PASS, expected[1][1]), "{c:?} vs {expected:?}");
+    }
+
+    /// What a position pass blends for splats at `points` (front to back) with opacities `alphas`: premultiplied "over", back to front.
+    fn blended(points: &[Vec3], alphas: &[f32], low: Vec3, size: Vec3) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        for (p, a) in points.iter().zip(alphas).rev() {
+            let n = (*p - low) / size;
+            for (c, v) in [n.x, n.y, n.z, 1.0].iter().enumerate() {
+                out[c] = v * a + out[c] * (1.0 - a);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_position_pass_reads_back_as_depth() {
+        let (low, size) = (Vec3::new(-10.0, -5.0, -2.0), Vec3::new(20.0, 10.0, 30.0));
+        let (eye, forward) = (Vec3::new(1.0, 0.5, -4.0), Vec3::Z);
+        // A splat on the plane z = 3 m, off axis: 7 m along the optical axis whatever its x and y.
+        let depth = depth_from_positions(&[blended(&[Vec3::new(2.5, -1.0, 3.0)], &[0.9], low, size)], low, size, eye, forward)[0];
+        assert!((depth - 7.0).abs() < 1e-5, "{depth}");
+        // Two layers: the opacity-weighted depth (0.6 of the light at 5 m, 0.4 * 0.5 at 9 m).
+        let pixel = blended(&[Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 5.0)], &[0.6, 0.5], low, size);
+        let expected = (0.6 * 5.0 + 0.4 * 0.5 * 9.0) / (0.6 + 0.4 * 0.5);
+        let depth = depth_from_positions(&[pixel], low, size, eye, forward)[0];
+        assert!((depth - expected).abs() < 1e-4, "{depth} vs {expected}");
+        // A turned camera: depth is along its own axis.
+        let forward = Vec3::new(1.0, 0.0, 1.0).normalize();
+        let depth = depth_from_positions(&[blended(&[Vec3::new(3.0, 0.0, 2.0)], &[1.0], low, size)], low, size, Vec3::ZERO, forward)[0];
+        assert!((depth - 5.0 / 2f32.sqrt()).abs() < 1e-4, "{depth}");
+        // Less than half covered: nothing.
+        assert_eq!(depth_from_positions(&[blended(&[Vec3::new(0.0, 0.0, 3.0)], &[0.3], low, size)], low, size, eye, Vec3::Z)[0], 0.0);
     }
 }
