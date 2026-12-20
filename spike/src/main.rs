@@ -13,14 +13,19 @@ use std::time::Instant;
 use bevy::{
     app::SubApps,
     asset::RenderAssetUsages,
-    camera::{visibility::VisibilityRange, Exposure, Hdr, RenderTarget},
+    camera::{
+        primitives::Aabb,
+        visibility::{NoAutoAabb, VisibilityRange},
+        Exposure, Hdr, RenderTarget,
+    },
     core_pipeline::tonemapping::Tonemapping,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
-    light::{DirectionalLightShadowMap, GlobalAmbientLight},
+    light::{DirectionalLightShadowMap, GeneratedEnvironmentMapLight, GlobalAmbientLight, Skybox},
     mesh::{Indices, PrimitiveTopology},
     pbr::ScreenSpaceAmbientOcclusion,
     prelude::*,
     render::{
+        view::{ColorGrading, ColorGradingGlobal, ColorGradingSection},
         gpu_readback::{Readback, ReadbackComplete},
         render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
         renderer::RenderDevice,
@@ -120,6 +125,79 @@ fn camera_transform(pose: &usdcam::Pose) -> Transform {
 #[derive(Component)]
 struct CameraIndex(usize);
 
+/// The dome as a cubemap (half floats, linear, in usdcam's radiance units): its latlong texture above the horizon
+/// (looked up as usdcam's sky pass does, through its world-to-dome rotation), and below it a ground of
+/// `groundAlbedo` (look layer) lit by the sky's mean, in place of the texture's lower half (often a bright band
+/// added to carry ambient light, which shiny surfaces would otherwise reflect). One image serves both the skybox
+/// and the generated environment light. None without a textured dome.
+fn sky_cubemap(world: &mut World, scene: &usdcam::Scene) -> (Option<Handle<Image>>, Option<Handle<Image>>) {
+    let Some(dome) = &scene.dome else { return (None, None) };
+    let Some((file, dome_from_world)) = &dome.texture else { return (None, None) };
+    let Ok(img) = image::open(file) else { return (None, None) };
+    let img = img.to_rgb32f();
+    let (w, h) = img.dimensions();
+    let radiance = Vec3::from_array(dome.radiance.to_array());
+    let look = |d: Vec3| -> Vec3 {
+        let v = Mat3::from_cols_array(&dome_from_world.to_cols_array()) * d;
+        let u = (v.z.atan2(v.x) + 0.5 * std::f32::consts::PI) / (2.0 * std::f32::consts::PI);
+        let t = v.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+        let (x, y) = (((u.rem_euclid(1.0)) * w as f32) as u32 % w, ((t * h as f32) as u32).min(h - 1));
+        let p = img.get_pixel(x, y);
+        radiance * Vec3::new(p[0], p[1], p[2])
+    };
+    // The sky's mean over the upper hemisphere (cosine weighted: what lights a ground facing up).
+    let mut sum = Vec3::ZERO;
+    let mut weight = 0.0;
+    for j in 0..64 {
+        for i in 0..128 {
+            let theta = (j as f32 + 0.5) / 64.0 * std::f32::consts::FRAC_PI_2;
+            let phi = (i as f32 + 0.5) / 128.0 * std::f32::consts::TAU;
+            let d = Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos());
+            let wgt = theta.cos() * theta.sin();
+            sum += look(d) * wgt;
+            weight += wgt;
+        }
+    }
+    let albedo = scene.grade.ground_albedo.map_or(Vec3::ZERO, |a| Vec3::from_array(a.to_array()));
+    let ground = albedo * sum / weight.max(1e-6);
+    let size = 256u32;
+    let mut data: Vec<u8> = Vec::with_capacity((size * size * 6 * 8) as usize);
+    // wgpu's cube faces: +X, -X, +Y, -Y, +Z, -Z, each looking from the centre with its own (u, v) axes.
+    let faces: [(Vec3, Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::NEG_Z, Vec3::NEG_Y),
+        (Vec3::NEG_X, Vec3::Z, Vec3::NEG_Y),
+        (Vec3::Y, Vec3::X, Vec3::Z),
+        (Vec3::NEG_Y, Vec3::X, Vec3::NEG_Z),
+        (Vec3::Z, Vec3::X, Vec3::NEG_Y),
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::NEG_Y),
+    ];
+    for (forward, right, down) in faces {
+        for y in 0..size {
+            for x in 0..size {
+                let (s, t) = ((x as f32 + 0.5) / size as f32 * 2.0 - 1.0, (y as f32 + 0.5) / size as f32 * 2.0 - 1.0);
+                let d = (forward + right * s + down * t).normalize();
+                let c = if d.z < 0.0 && albedo.max_element() > 0.0 { ground } else { look(d) };
+                for v in [c.x, c.y, c.z, 1.0] {
+                    data.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                }
+            }
+        }
+    }
+    let mut cube = Image::new(
+        Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba16Float,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    cube.texture_view_descriptor = Some(bevy::render::render_resource::TextureViewDescriptor {
+        dimension: Some(bevy::render::render_resource::TextureViewDimension::Cube),
+        ..default()
+    });
+    let handle = world.resource_mut::<Assets<Image>>().add(cube);
+    (Some(handle.clone()), Some(handle))
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
@@ -204,7 +282,12 @@ fn main() -> Result<(), String> {
                     perceptual_roughness: if m.roughness_map.is_some() { 1.0 } else { m.roughness },
                     metallic: m.metallic.unwrap_or(0.0),
                     emissive: LinearRgba::rgb(m.emission[0], m.emission[1], m.emission[2]),
-                    alpha_mode: if m.opacity < 1.0 { AlphaMode::Blend } else { AlphaMode::Opaque },
+                    alpha_mode: match (m.opacity_from_texture, m.alpha_cutoff) {
+                        (true, Some(cut)) => AlphaMode::Mask(cut),
+                        (true, None) => AlphaMode::Blend,
+                        _ if m.opacity < 1.0 => AlphaMode::Blend,
+                        _ => AlphaMode::Opaque,
+                    },
                     double_sided: true,
                     cull_mode: None,
                     ..default()
@@ -246,19 +329,61 @@ fn main() -> Result<(), String> {
             let near_of = |k: u8| if k == 0 { 0.0 } else { g.radius * FY / (lod_pixels / 2f32.powi(i32::from(k) - 1)) };
             let start = near_of(level);
             let end = if level + 1 >= g.levels { f32::MAX / 4.0 } else { near_of(level + 1) };
-            e.insert(VisibilityRange { start_margin: start..start, end_margin: end..end, use_aabb: false });
+            // Bevy measures from the entity's Aabb centre: make it the group's bounding sphere (in the placement's frame), as usdcam's rule does.
+            let inv = to_mat4(p.transform).inverse();
+            let c = Vec3::from_array(g.center.to_array());
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            for k in 0..8 {
+                let corner = c + g.radius * Vec3::new(if k & 1 == 0 { -1.0 } else { 1.0 }, if k & 2 == 0 { -1.0 } else { 1.0 }, if k & 4 == 0 { -1.0 } else { 1.0 });
+                let local = inv.transform_point3(corner);
+                lo = lo.min(local);
+                hi = hi.max(local);
+            }
+            e.insert((VisibilityRange { start_margin: start..start, end_margin: end..end, use_aabb: true }, Aabb::from_min_max(lo, hi), NoAutoAabb));
         }
     }
 
-    // Light: the dome's mean as ambient, a dim moon with cascaded shadows when asked.
-    let dome = scene.dome.as_ref().map_or(usdcam::glam::Vec3::splat(0.3), |d| d.radiance);
-    world.insert_resource(GlobalAmbientLight { color: Color::linear_rgb(1.0, 1.0, 1.0), brightness: dome.length() / 3f32.sqrt(), ..default() });
-    if flag("--shadows") {
+    // Light, in usdcam's units (a Lambert surface facing a light of irradiance E shows albedo * E) with the exposure
+    // at 1 (ev100 = -log2 1.2): Bevy's diffuse is albedo / pi times luminance, so lux = pi E and lumens = 4 pi^2 I.
+    let pi = std::f32::consts::PI;
+    let (sky, env) = sky_cubemap(world, scene);
+    world.insert_resource(GlobalAmbientLight {
+        color: Color::WHITE,
+        brightness: if env.is_some() { 0.0 } else { scene.dome.as_ref().map_or(0.3, |d| d.radiance.length() / 3f32.sqrt()) },
+        ..default()
+    });
+    if let Some(sun) = &scene.sun {
         world.insert_resource(DirectionalLightShadowMap { size: 4096 });
+        let d = Vec3::from_array(sun.direction.to_array());
         world.spawn((
-            DirectionalLight { illuminance: 2.0, shadow_maps_enabled: true, ..default() },
-            Transform::from_xyz(0.0, 0.0, 0.0).looking_to(Vec3::new(0.4, 0.3, -1.0), Vec3::Z),
+            DirectionalLight {
+                illuminance: pi * sun.irradiance.length() / 3f32.sqrt(),
+                color: Color::linear_rgb(sun.irradiance.x, sun.irradiance.y, sun.irradiance.z),
+                shadow_maps_enabled: flag("--shadows") && sun.shadows,
+                ..default()
+            },
+            Transform::IDENTITY.looking_to(d, if d.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z }),
         ));
+    }
+    let lamps_on = scene.scene_lamps.unwrap_or(false);
+    for (k, l) in scene.lamps.iter().enumerate().filter(|_| lamps_on) {
+        let peak = l.intensity.max_element().max(1e-6);
+        let color = Color::linear_rgb(l.intensity.x / peak, l.intensity.y / peak, l.intensity.z / peak);
+        let lumens = 4.0 * pi * pi * peak;
+        // Its reach: where its light falls to usdcam's lamp cutoff (0.01).
+        let range = (peak / 0.01).sqrt();
+        let at = Transform::from_translation(Vec3::from_array(l.position.to_array()));
+        let shadows = flag("--lamp-shadows") && k < 2;
+        if l.omni || l.cone <= -1.0 {
+            world.spawn((PointLight { intensity: lumens, color, range, shadow_maps_enabled: shadows, ..default() }, at));
+        } else {
+            let outer = l.cone.clamp(-1.0, 1.0).acos();
+            let axis = Vec3::from_array(l.axis.to_array());
+            world.spawn((
+                SpotLight { intensity: lumens, color, range, outer_angle: outer, inner_angle: outer * (1.0 - l.softness), shadow_maps_enabled: shadows, ..default() },
+                at.looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z }),
+            ));
+        }
     }
 
     // Cameras, each to an image read back every frame.
@@ -281,10 +406,23 @@ fn main() -> Result<(), String> {
             projection.clone(),
             Hdr,
             Tonemapping::AgX,
-            Exposure { ev100: 0.0 },
+            Exposure { ev100: -(1.2f32.log2()) },
+            Camera { order: c as isize, ..default() },
+            ColorGrading {
+                global: ColorGradingGlobal::default(),
+                shadows: ColorGradingSection { saturation: scene.grade.saturation, contrast: scene.grade.contrast, ..default() },
+                midtones: ColorGradingSection { saturation: scene.grade.saturation, contrast: scene.grade.contrast, ..default() },
+                highlights: ColorGradingSection { saturation: scene.grade.saturation, contrast: scene.grade.contrast, ..default() },
+            },
             Transform::IDENTITY,
             CameraIndex(c),
         ));
+        if let Some(sky) = &sky {
+            cam.insert(Skybox { image: Some(sky.clone()), brightness: 1.0, ..default() });
+        }
+        if let Some(env) = &env {
+            cam.insert(GeneratedEnvironmentMapLight { environment_map: env.clone(), intensity: 1.0, ..default() });
+        }
         if flag("--ssao") {
             cam.insert((Msaa::Off, ScreenSpaceAmbientOcclusion::default()));
         } else {

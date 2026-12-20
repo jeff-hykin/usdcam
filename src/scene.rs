@@ -121,6 +121,12 @@ pub struct Material {
     /// The gprim's per-vertex displayColor multiplies its diffuse color (a gprim with no material).
     #[serde(default)]
     pub vertex_color: bool,
+    /// Opacity read from the diffuse texture's alpha (UsdPreviewSurface opacity connected to its `a` output).
+    #[serde(default)]
+    pub opacity_from_texture: bool,
+    /// `opacityThreshold` with a texture opacity: below it a pixel is cut out (an alpha mask); None blends.
+    #[serde(default)]
+    pub alpha_cutoff: Option<f32>,
 }
 
 fn ones() -> [f32; 4] {
@@ -213,6 +219,9 @@ pub struct Grade {
     pub grain: f32,
     /// Ambient occlusion and contact shadows (`dimos:look:ao`, `aoRadius`, `contactShadow`, `contactDistance`).
     pub occlusion: crate::ao::Occlusion,
+    /// `dimos:look:groundAlbedo`: what lies below the horizon in reflections and lights downward faces (a ground of this albedo under the sky), in place of the dome texture's lower half.
+    #[serde(default)]
+    pub ground_albedo: Option<Vec3>,
 }
 
 impl Default for Grade {
@@ -227,6 +236,7 @@ impl Default for Grade {
             black_point: 0.0,
             grain: 0.0,
             occlusion: crate::ao::Occlusion::default(),
+            ground_albedo: None,
         }
     }
 }
@@ -987,6 +997,8 @@ impl Materials<'_> {
             metallic_map: None,
             st_transform: None,
             vertex_color: varying,
+            opacity_from_texture: false,
+            alpha_cutoff: None,
         };
         if bound.is_some() {
             if let Some(mut surface) = surface {
@@ -1035,6 +1047,19 @@ impl Materials<'_> {
                 }
                 if let Channel::Value(v) = surface.opacity {
                     material.opacity = v;
+                }
+                // Opacity from a texture's alpha (glTF MASK/BLEND as scene_toolkit writes them): a cut-out with a threshold, else blended.
+                if let (Channel::Texture(_), Some(shader)) = (&surface.opacity, &shader) {
+                    if uv_texture(self.stage, shader, "inputs:opacity").is_some_and(|(_, out)| out == "a") {
+                        material.opacity_from_texture = true;
+                        material.alpha_cutoff = number(shader, "inputs:opacityThreshold")
+                            .map(|v| v as f32)
+                            .or_else(|| match connected(self.stage, shader, "inputs:opacityThreshold") {
+                                Some(vt::Value::Float(v)) => Some(v),
+                                _ => None,
+                            })
+                            .filter(|t| *t > 0.0);
+                    }
                 }
                 if let Channel::Value(c) = surface.emissive_color {
                     material.emission = [c.x, c.y, c.z];
@@ -1968,6 +1993,7 @@ pub fn load_with_layers(
             contact: graded("dimos:look:contactShadow", 0.0),
             contact_distance: graded("dimos:look:contactDistance", 1.5),
         },
+        ground_albedo: settings.as_ref().and_then(|s| color(s, "dimos:look:groundAlbedo")),
     };
     // The camera's exposure scales every light it sees.
     if let Some(sun) = &mut sun {
