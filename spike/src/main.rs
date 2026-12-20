@@ -37,9 +37,12 @@ use bevy::{
     winit::WinitPlugin,
 };
 
-const WIDTH: u32 = 1920;
-const HEIGHT: u32 = 1080;
-const FY: f32 = 919.1364;
+/// The image size and focal length (pixels): 1080p by default, SIZE=WxH and FY=f to match another lens (a centred pinhole).
+fn lens() -> (u32, u32, f32) {
+    let size = std::env::var("SIZE").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))));
+    let (w, h) = size.unwrap_or((1920, 1080));
+    (w, h, std::env::var("FY").ok().and_then(|f| f.parse().ok()).unwrap_or(919.1364))
+}
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
@@ -106,6 +109,21 @@ fn mesh_of(vertices: &[usdcam::scene::Vertex], tangents: bool) -> Mesh {
         let _ = mesh.generate_tangents();
     }
     mesh
+}
+
+/// A read-back RGBA8 image (rows padded to wgpu's alignment) saved as an RGB PNG.
+fn save_rgba(data: &[u8], width: u32, height: u32, path: &str) -> Result<(), String> {
+    if data.len() < (width * height * 4) as usize {
+        return Err(format!("{path}: no frame read back"));
+    }
+    let row = data.len() / height as usize;
+    let mut rgb = image::RgbImage::new(width, height);
+    for (y, line) in data.chunks(row).take(height as usize).enumerate() {
+        for x in 0..width as usize {
+            rgb.put_pixel(x as u32, y as u32, image::Rgb([line[4 * x], line[4 * x + 1], line[4 * x + 2]]));
+        }
+    }
+    rgb.save(path).map_err(|e| e.to_string())
 }
 
 fn to_mat4(m: usdcam::glam::Mat4) -> Mat4 {
@@ -217,6 +235,7 @@ fn main() -> Result<(), String> {
         })
         .collect();
 
+    let (width, height, fy) = lens();
     let started = Instant::now();
     let stage = usdcam::Stage::open(positional[0], &usdcam::Look::default(), &Default::default())?;
     let scene = &stage.scene;
@@ -329,7 +348,7 @@ fn main() -> Result<(), String> {
         ));
         if let Some((group, level)) = p.lod {
             let g = &scene.lods[group as usize];
-            let near_of = |k: u8| if k == 0 { 0.0 } else { g.radius * FY / (lod_pixels / 2f32.powi(i32::from(k) - 1)) };
+            let near_of = |k: u8| if k == 0 { 0.0 } else { g.radius * fy / (lod_pixels / 2f32.powi(i32::from(k) - 1)) };
             let start = near_of(level);
             let end = if level + 1 >= g.levels { f32::MAX / 4.0 } else { near_of(level + 1) };
             // Bevy measures from the entity's Aabb centre: make it the group's bounding sphere (in the placement's frame), as usdcam's rule does.
@@ -393,14 +412,14 @@ fn main() -> Result<(), String> {
     let received = Arc::new(Mutex::new(vec![0usize; cameras]));
     let latest: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(vec![Vec::new(); cameras]));
     let projection = Projection::Perspective(PerspectiveProjection {
-        fov: 2.0 * ((HEIGHT as f32 / 2.0) / FY).atan(),
-        aspect_ratio: WIDTH as f32 / HEIGHT as f32,
+        fov: 2.0 * ((height as f32 / 2.0) / fy).atan(),
+        aspect_ratio: width as f32 / height as f32,
         near: 0.01,
         ..default()
     });
     let mut camera_entities = Vec::new();
     for c in 0..cameras {
-        let mut target = Image::new_target_texture(WIDTH, HEIGHT, TextureFormat::Rgba8UnormSrgb, None);
+        let mut target = Image::new_target_texture(width, height, TextureFormat::Rgba8UnormSrgb, None);
         target.texture_descriptor.usage |= TextureUsages::COPY_SRC;
         target.asset_usage = RenderAssetUsages::RENDER_WORLD;
         let handle = world.resource_mut::<Assets<Image>>().add(target);
@@ -483,8 +502,8 @@ fn main() -> Result<(), String> {
     println!(
         "bevy {} camera(s) {}x{} {}{}: {:.1} fps per camera (by readbacks {:?} in {:.1} s), update p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms; scene {:.1} s, to first frame {:.1} s; {} entities",
         cameras,
-        WIDTH,
-        HEIGHT,
+        width,
+        height,
         if flag("--ssao") { "ssao" } else { "msaa4" },
         if flag("--shadows") { " shadows" } else { "" },
         got.iter().copied().min().unwrap_or(0) as f64 / wall,
@@ -497,19 +516,37 @@ fn main() -> Result<(), String> {
         ready,
         scene.parts.len() + scene.placements.len()
     );
-    if let Some(dir) = save {
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if let Some(dir) = &save {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         for (c, data) in latest.lock().unwrap().iter().enumerate() {
-            if data.len() >= (WIDTH * HEIGHT * 4) as usize {
-                let row = data.len() / HEIGHT as usize;
-                let mut rgb = image::RgbImage::new(WIDTH, HEIGHT);
-                for (y, line) in data.chunks(row).take(HEIGHT as usize).enumerate() {
-                    for x in 0..WIDTH as usize {
-                        rgb.put_pixel(x as u32, y as u32, image::Rgb([line[4 * x], line[4 * x + 1], line[4 * x + 2]]));
+            save_rgba(data, width, height, &format!("{dir}/camera{c}.png"))?;
+        }
+    }
+    // --views FILE: each pose (with its name) drawn by camera 0 and saved as <dir>/<name>.png, for side-by-sides.
+    if let (Some(views), Some(dir)) = (args.iter().position(|a| a == "--views").map(|i| args[i + 1].clone()), &save) {
+        for line in std::fs::read_to_string(&views).map_err(|e| e.to_string())?.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+            let m: [[f32; 4]; 4] = serde_json::from_value(v["T_world_cam"].clone()).map_err(|e| e.to_string())?;
+            let pose = usdcam::Pose::from_matrix(m);
+            let name = v["name"].as_str().unwrap_or("view").to_string();
+            let target = received.lock().unwrap()[0] + 3;
+            for _ in 0..30 {
+                {
+                    let world = sub.main.world_mut();
+                    let mut q = world.query::<(&CameraIndex, &mut Transform)>();
+                    for (c, mut tr) in q.iter_mut(world) {
+                        if c.0 == 0 {
+                            *tr = camera_transform(&pose);
+                        }
                     }
                 }
-                rgb.save(format!("{dir}/camera{c}.png")).map_err(|e| e.to_string())?;
+                sub.update();
+                let _ = sub.main.world().resource::<RenderDevice>().wgpu_device().poll(bevy::render::render_resource::PollType::Wait { submission_index: None, timeout: None });
+                if received.lock().unwrap()[0] >= target {
+                    break;
+                }
             }
+            save_rgba(&latest.lock().unwrap()[0], width, height, &format!("{dir}/{name}.png"))?;
         }
     }
     Ok(())
