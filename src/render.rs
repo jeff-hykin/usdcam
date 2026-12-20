@@ -280,9 +280,12 @@ fn shade(v: VOut, front: bool) -> vec4<f32> {
     if (mat.params.w > 0.5) {
         // Metal has no diffuse; the dome reflects in the specular, and what it reflects the diffuse does not get.
         let f0 = mix(vec3<f32>(0.04), base, metal);
-        let specular = clamp(env_brdf(f0, rough, max(dot(n, view), 1e-4)), vec3<f32>(0.0), vec3<f32>(1.0));
+        let reflected_ray = reflect(-view, n);
+        // Horizon occlusion (Russell, Marmoset): a bumped normal's reflection that dips under the surface sees the surface, not the dome.
+        let horizon = clamp(1.0 + 1.3 * dot(reflected_ray, geometric), 0.0, 1.0);
+        let specular = clamp(env_brdf(f0, rough, max(dot(n, view), 1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)) * horizon * horizon;
         light = base * (1.0 - metal) * (vec3<f32>(1.0) - specular) * frame.ambient.rgb * visible + mat.emission.rgb
-            + dome_light(reflect(-view, n), rough) * specular * visible;
+            + dome_light(reflected_ray, rough) * specular * visible;
     }
     if (frame.sun.w > 0.5) {
         light += frame.sun.rgb * reflected(n, frame.to_sun.xyz, view, base, rough, metal) * sunlit(v.world, geometric);
@@ -1098,7 +1101,9 @@ impl Renderer {
             .iter()
             .copied()
             .filter(|body| {
-                !hidden.contains(body) && scene.parts.iter().any(|p| p.body == Some(*body))
+                // Drawn as a baked part or as a placed (instanced) mesh.
+                !hidden.contains(body)
+                    && (scene.parts.iter().any(|p| p.body == Some(*body)) || scene.placements.iter().any(|p| p.body == Some(*body)))
             })
             .collect(),
         };

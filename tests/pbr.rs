@@ -13,15 +13,15 @@ fn above() -> (Lens, Pose) {
 }
 
 /// The color at a point on the ground.
-fn at(image: &usdcam::Rgb, lens: &Lens, pose: &Pose, x: f32, y: f32) -> [u8; 3] {
+fn at(image: &usdcam::Rgb, lens: &Lens, pose: &Pose, x: f32, y: f32) -> [u16; 3] {
     let local = pose.optical.transpose() * (usdcam::glam::Vec3::new(x, y, 0.0) - pose.eye);
     let u = (lens.pinhole.cx + lens.pinhole.fx * local.x / local.z).round() as u32;
     let v = (lens.pinhole.cy + lens.pinhole.fy * local.y / local.z).round() as u32;
     let i = ((v * image.width + u) * 3) as usize;
-    [image.data[i], image.data[i + 1], image.data[i + 2]]
+    [image.data[i], image.data[i + 1], image.data[i + 2]].map(u16::from)
 }
 
-fn brightness(c: [u8; 3]) -> u32 {
+fn brightness(c: [u16; 3]) -> u32 {
     c.iter().map(|&v| u32::from(v)).sum()
 }
 

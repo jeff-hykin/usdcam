@@ -52,7 +52,8 @@ fn draws_colors_where_they_are() {
     let image = camera.render(&pose).unwrap();
     assert_eq!(image.data.len(), 320 * 240 * 3);
     let red = pixel(&image, project(&lens.pinhole, &pose, [0.0, -0.5, 0.5]).0, project(&lens.pinhole, &pose, [0.0, -0.5, 0.5]).1);
-    assert!(red[0] > 2 * red[1] && red[0] > 2 * red[2], "box {red:?}");
+    // AgX desaturates a lit red toward pink, so red leads by a margin rather than doubling (as u8 the doubling wrapped and passed anything).
+    assert!(red[0] > red[1].saturating_add(60) && red[0] > red[2].saturating_add(60), "box {red:?}");
     let (bx, by) = project(&lens.pinhole, &pose, [1.5, -0.39, 0.4]);
     let blue = pixel(&image, bx, by);
     assert!(blue[2] > blue[0] && blue[2] > blue[1], "ball {blue:?}");
