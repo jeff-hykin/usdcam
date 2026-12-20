@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placement, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM05";
+const MAGIC: &[u8; 8] = b"USDCAM06";
 
 /// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another.
 const DEFAULT_MAX_BYTES: u64 = 3_000_000_000;
@@ -60,6 +60,9 @@ struct Header {
     scene_lamps: Option<bool>,
     grade: Grade,
     bounds: ([f32; 3], [f32; 3]),
+    /// Per splat cloud: its splats, harmonics degree, world transform (columns) and the .ply it is read back from (None: its data follows the vertices).
+    #[serde(default)]
+    splats: Vec<(usize, u32, [f32; 16], Option<String>)>,
 }
 
 fn file_for(
@@ -117,6 +120,33 @@ fn read(file: &Path) -> Option<Scene> {
     for &(unique, count, low, high) in &header.meshes {
         meshes.push(Mesh { vertices: next(unique, count)?, low: low.into(), high: high.into() });
     }
+    let mut splats = Vec::with_capacity(header.splats.len());
+    for (count, degree, transform, file) in &header.splats {
+        let data = match file {
+            Some(file) => crate::splat::Splats::read_ply(file).ok()?,
+            None => {
+                let per = ((degree + 1) * (degree + 1)) as usize;
+                let mut take = |bytes: usize| -> Option<&[u8]> {
+                    let (these, after) = vertices.split_at_checked(bytes)?;
+                    vertices = after;
+                    Some(these)
+                };
+                crate::splat::Splats {
+                    positions: bytemuck::pod_collect_to_vec(take(count * 12)?),
+                    rotations: bytemuck::pod_collect_to_vec(take(count * 16)?),
+                    scales: bytemuck::pod_collect_to_vec(take(count * 12)?),
+                    opacities: bytemuck::pod_collect_to_vec(take(count * 4)?),
+                    degree: *degree,
+                    sh: bytemuck::pod_collect_to_vec(take(count * per * 12)?),
+                }
+            }
+        };
+        splats.push(crate::splat::SplatCloud {
+            splats: std::sync::Arc::new(data),
+            transform: glam::Mat4::from_cols_array(transform),
+            file: file.clone(),
+        });
+    }
     // Used: it is the last its eviction removes.
     if let Ok(handle) = std::fs::File::options().append(true).open(file) {
         let _ = handle.set_modified(std::time::SystemTime::now());
@@ -134,6 +164,7 @@ fn read(file: &Path) -> Option<Scene> {
         scene_lamps: header.scene_lamps,
         grade: header.grade,
         bounds: (header.bounds.0.into(), header.bounds.1.into()),
+        splats,
     })
 }
 
@@ -185,6 +216,11 @@ fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
         scene_lamps: scene.scene_lamps,
         grade: scene.grade,
         bounds: (scene.bounds.0.into(), scene.bounds.1.into()),
+        splats: scene
+            .splats
+            .iter()
+            .map(|c| (c.splats.len(), c.splats.degree, c.transform.to_cols_array(), c.file.clone()))
+            .collect(),
     };
     let header = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
     let dir = file.parent().ok_or("no cache directory")?;
@@ -200,6 +236,14 @@ fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
     for (distinct, indices) in indexed.iter().chain(&shared) {
         put(bytemuck::cast_slice(distinct))?;
         put(bytemuck::cast_slice(indices))?;
+    }
+    for cloud in scene.splats.iter().filter(|c| c.file.is_none()) {
+        let s = &cloud.splats;
+        put(bytemuck::cast_slice(&s.positions))?;
+        put(bytemuck::cast_slice(&s.rotations))?;
+        put(bytemuck::cast_slice(&s.scales))?;
+        put(bytemuck::cast_slice(&s.opacities))?;
+        put(bytemuck::cast_slice(&s.sh))?;
     }
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
