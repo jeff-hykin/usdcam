@@ -30,6 +30,8 @@ struct Frame { view_proj: mat4x4<f32>, eye: vec4<f32>, forward: vec4<f32> };
 
 struct VOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32> };
 
+struct IOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) @interpolate(flat) id: f32 };
+
 @vertex fn vs(@location(0) position: vec3<f32>) -> VOut {
     var o: VOut;
     o.clip = frame.view_proj * vec4<f32>(position, 1.0);
@@ -39,6 +41,20 @@ struct VOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32> 
 
 @fragment fn fs(v: VOut) -> @location(0) vec2<f32> {
     return vec2<f32>(dot(v.world - frame.eye.xyz, frame.forward.xyz), id.x);
+}
+
+// A placed mesh: its instance's frame and its own id, whatever draw it is batched in.
+@vertex fn vs_placed(@location(0) position: vec3<f32>, @location(1) c0: vec4<f32>, @location(2) c1: vec4<f32>, @location(3) c2: vec4<f32>, @location(4) c3: vec4<f32>, @location(5) placed_id: f32) -> IOut {
+    var o: IOut;
+    let world = mat4x4<f32>(c0, c1, c2, c3) * vec4<f32>(position, 1.0);
+    o.clip = frame.view_proj * world;
+    o.world = world.xyz;
+    o.id = placed_id;
+    return o;
+}
+
+@fragment fn fs_placed(v: IOut) -> @location(0) vec2<f32> {
+    return vec2<f32>(dot(v.world - frame.eye.xyz, frame.forward.xyz), v.id);
 }
 "#;
 
@@ -56,6 +72,21 @@ struct Draw {
     offset: u32,
 }
 
+/// A placement as the probe draws it: its frame (columns) and its body + 1.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PlacedInstance {
+    model: [[f32; 4]; 4],
+    id: f32,
+}
+
+/// One shared mesh drawn at each of its placements (instances `instances` of the placed buffer).
+struct PlacedDraw {
+    buffer: wgpu::Buffer,
+    count: u32,
+    instances: std::ops::Range<u32>,
+}
+
 /// Per pixel the depth along the optical axis (m, 0 = nothing) and its part's body + 1 (0 = the world's own or nothing).
 pub struct Probe {
     device: wgpu::Device,
@@ -69,6 +100,9 @@ pub struct Probe {
     ids_bind: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
     draws: Vec<Draw>,
+    placed_pipeline: wgpu::RenderPipeline,
+    placed_draws: Vec<PlacedDraw>,
+    placed_buffer: wgpu::Buffer,
     out: wgpu::Texture,
     out_view: wgpu::TextureView,
     depth: wgpu::TextureView,
@@ -130,6 +164,45 @@ impl Probe {
                 offset: (index * align as usize) as u32,
             });
         }
+        // Each shared mesh at its most detailed placements, each placement its own body's id.
+        let mut by_mesh: Vec<Vec<PlacedInstance>> = vec![Vec::new(); scene.meshes.len()];
+        for p in &scene.placements {
+            let opaque = scene.materials.get(p.material).is_none_or(|m| m.opacity > 0.0);
+            if !opaque || p.lod.is_some_and(|(_, level)| level != 0) {
+                continue;
+            }
+            by_mesh[p.mesh].push(PlacedInstance {
+                model: p.transform.to_cols_array_2d(),
+                id: p.body.map_or(0.0, |b| b as f32 + 1.0),
+            });
+        }
+        let mut instances = Vec::new();
+        let mut placed_draws = Vec::new();
+        for (mesh, placed) in scene.meshes.iter().zip(by_mesh) {
+            if placed.is_empty() || mesh.vertices.is_empty() {
+                continue;
+            }
+            let first = instances.len() as u32;
+            instances.extend(placed);
+            let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v: &Vertex| v.position).collect();
+            placed_draws.push(PlacedDraw {
+                buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("probe mesh"),
+                    contents: bytemuck::cast_slice(&positions),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+                count: positions.len() as u32,
+                instances: first..instances.len() as u32,
+            });
+        }
+        if instances.is_empty() {
+            instances.push(bytemuck::Zeroable::zeroed());
+        }
+        let placed_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("probe placements"),
+            contents: bytemuck::cast_slice(&instances),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
         let ids_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("probe ids"),
             contents: &ids,
@@ -188,44 +261,54 @@ impl Probe {
             bind_group_layouts: &[&frame_layout, &ids_layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("probe"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<[f32; 3]>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                }],
-            },
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Greater,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: OUT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let positions_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+        };
+        let placed_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<PlacedInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32],
+        };
+        let make = |vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("probe"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Greater,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: OUT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let pipeline = make("vs", "fs", std::slice::from_ref(&positions_layout));
+        let placed_pipeline = make("vs_placed", "fs_placed", &[positions_layout.clone(), placed_layout]);
         let size = wgpu::Extent3d {
             width,
             height,
@@ -270,6 +353,9 @@ impl Probe {
             ids_bind,
             pipeline,
             draws,
+            placed_pipeline,
+            placed_draws,
+            placed_buffer,
             out,
             out_view,
             depth,
@@ -323,6 +409,15 @@ impl Probe {
                 pass.set_bind_group(1, &self.ids_bind, &[draw.offset]);
                 pass.set_vertex_buffer(0, draw.buffer.slice(..));
                 pass.draw(0..draw.count, 0..1);
+            }
+            if !self.placed_draws.is_empty() {
+                pass.set_pipeline(&self.placed_pipeline);
+                pass.set_bind_group(1, &self.ids_bind, &[0]);
+                pass.set_vertex_buffer(1, self.placed_buffer.slice(..));
+                for draw in &self.placed_draws {
+                    pass.set_vertex_buffer(0, draw.buffer.slice(..));
+                    pass.draw(0..draw.count, draw.instances.clone());
+                }
             }
         }
         encoder.copy_texture_to_buffer(

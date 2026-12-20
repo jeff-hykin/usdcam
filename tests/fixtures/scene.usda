@@ -54,6 +54,16 @@ def Xform "World"
         uniform token[] xformOpOrder = ["xformOp:translate"]
     }
 
+    def Xform "SecondPost" (
+        instanceable = true
+        prepend references = </Prototypes/Post>
+    )
+    {
+        color3f primvars:post_color = (0.1, 0.8, 0.1)
+        double3 xformOp:translate = (-2.5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
     def Scope "Looks"
     {
         def Material "Red"

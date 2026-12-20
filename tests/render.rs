@@ -30,7 +30,7 @@ fn loads_what_is_drawn() {
     let stage = fixture();
     let scene = &stage.scene;
     // Ground, box, ball and the instanced post; the guide collider is not drawn.
-    assert_eq!(scene.parts.len(), 4, "{} parts", scene.parts.len());
+    assert_eq!(scene.parts.len() + scene.meshes.len(), 4, "{} parts, {} meshes", scene.parts.len(), scene.meshes.len());
     assert!(scene.sun.is_some());
     assert!(scene.dome.is_some());
     assert_eq!(scene.tone_map.as_deref(), Some("agx"));
@@ -188,4 +188,34 @@ fn yuv_on_the_gpu_matches_the_rgb_it_converts() {
     assert_eq!(&nv12[..w * h], &i420[..w * h]);
     assert_eq!(nv12[w * h], i420[w * h]);
     assert_eq!(nv12[w * h + 1], i420[w * h + w * h / 4]);
+}
+
+#[test]
+fn two_prims_sharing_a_mesh_and_material_keep_their_own_ids() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/scene.usda");
+    let body_of = |p: &str| match p {
+        "/World/TintedPost" => Some((0usize, false)),
+        "/World/SecondPost" => Some((1usize, false)),
+        _ => None,
+    };
+    let scene = usdcam::scene::load(path, &body_of, true, 4.0, &Default::default()).unwrap();
+    // One post mesh, placed twice with one material (drawn in one batch).
+    let posts: Vec<_> = scene.placements.iter().filter(|p| p.body.is_some()).collect();
+    assert_eq!(posts.len(), 2, "{} post placements", posts.len());
+    assert_eq!(posts[0].mesh, posts[1].mesh);
+    assert_eq!(posts[0].material, posts[1].material);
+    let lens = Pinhole::from_fovy(320, 240, 50.0);
+    let pose = Pose::look_at([-2.0, -6.0, 0.8], [-2.0, 0.0, 0.8], [0.0, 0.0, 1.0]);
+    let mut probe = usdcam::probe::Probe::new(&scene, lens, 0.01).unwrap();
+    let (depth, ids) = probe.render(pose.eye, pose.optical).unwrap();
+    let at = |x: f32| {
+        let (u, v) = project(&lens, &pose, [x, -0.15, 0.8]);
+        (v * 320 + u) as usize
+    };
+    let (first, second) = (at(-1.5), at(-2.5));
+    assert_eq!(ids[first], 1, "the first post's id");
+    assert_eq!(ids[second], 2, "the second post's id");
+    // Both are drawn where they are: 5.85 m away along the axis.
+    assert!((depth[first] - 5.85).abs() < 0.05, "depth {}", depth[first]);
+    assert!((depth[second] - 5.85).abs() < 0.05, "depth {}", depth[second]);
 }
