@@ -1,0 +1,84 @@
+//! UsdPreviewSurface's PBR inputs (tests/fixtures/pbr.usda) seen from straight above: a normal map tilts the light the way its texture frame says, baked primvars:ao darkens the ambient, a varying displayColor is drawn per vertex, and a clamped texture does not repeat.
+
+use usdcam::{Camera, Lens, Look, Pose, Stage};
+
+fn stage() -> Stage {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pbr.usda");
+    Stage::open(path, &Look::default(), &Default::default()).unwrap()
+}
+
+/// The fixture from 8 m up, +x right and +y up in the image.
+fn above() -> (Lens, Pose) {
+    (Lens::from_fovy(640, 480, 60.0), Pose::look_at([0.0, 0.0, 8.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]))
+}
+
+/// The color at a point on the ground.
+fn at(image: &usdcam::Rgb, lens: &Lens, pose: &Pose, x: f32, y: f32) -> [u8; 3] {
+    let local = pose.optical.transpose() * (usdcam::glam::Vec3::new(x, y, 0.0) - pose.eye);
+    let u = (lens.pinhole.cx + lens.pinhole.fx * local.x / local.z).round() as u32;
+    let v = (lens.pinhole.cy + lens.pinhole.fy * local.y / local.z).round() as u32;
+    let i = ((v * image.width + u) * 3) as usize;
+    [image.data[i], image.data[i + 1], image.data[i + 2]]
+}
+
+fn brightness(c: [u8; 3]) -> u32 {
+    c.iter().map(|&v| u32::from(v)).sum()
+}
+
+fn render() -> (usdcam::Rgb, Lens, Pose) {
+    let stage = stage();
+    let (lens, pose) = above();
+    let mut camera = Camera::new(&stage, lens.clone(), Look::default()).unwrap();
+    (camera.render(&pose).unwrap(), lens, pose)
+}
+
+#[test]
+fn reads_the_pbr_inputs() {
+    let stage = stage();
+    let materials = &stage.scene.materials;
+    let tilted = materials.iter().filter(|m| m.normal_map.is_some()).count();
+    assert_eq!(tilted, 2, "two normal mapped materials");
+    let map = materials.iter().find_map(|m| m.normal_map.as_ref()).unwrap();
+    assert_eq!((map.scale, map.bias, map.raw), ([2.0, 2.0, 2.0, 1.0], [-1.0, -1.0, -1.0, 0.0], true));
+    assert!(materials.iter().any(|m| m.texture_wrap == [usdcam::scene::Wrap::Clamp; 2]));
+    assert!(materials.iter().any(|m| m.vertex_color), "the unbound gprim's displayColor is per vertex");
+    assert!(materials.iter().filter(|m| m.metallic == Some(0.0)).count() >= 3);
+}
+
+#[test]
+fn a_normal_map_tilts_the_light_along_its_texture_frame() {
+    let (image, lens, pose) = render();
+    let flat = brightness(at(&image, &lens, &pose, -3.0, 1.5));
+    // Tilted toward +u (+x, the sun's side): more light. Toward +v (+y): less.
+    let toward_sun = brightness(at(&image, &lens, &pose, -1.0, 1.5));
+    let aside = brightness(at(&image, &lens, &pose, 1.0, 1.5));
+    assert!(toward_sun > flat + 30, "tilted toward the sun {toward_sun} vs flat {flat}");
+    assert!(aside + 10 < flat, "tilted away {aside} vs flat {flat}");
+}
+
+#[test]
+fn baked_occlusion_darkens_the_ambient() {
+    let (image, lens, pose) = render();
+    let occluded = brightness(at(&image, &lens, &pose, 3.0, 1.5));
+    let open = brightness(at(&image, &lens, &pose, -3.0, -1.5));
+    assert!(occluded + 15 < open, "occluded {occluded} vs open {open}");
+}
+
+#[test]
+fn a_varying_display_color_is_drawn_per_vertex() {
+    let (image, lens, pose) = render();
+    let left = at(&image, &lens, &pose, -1.4, -1.5);
+    let right = at(&image, &lens, &pose, -0.6, -1.5);
+    assert!(left[0] > 2 * left[1], "left is red {left:?}");
+    assert!(right[1] > 2 * right[0], "right is green {right:?}");
+}
+
+#[test]
+fn a_clamped_texture_does_not_repeat() {
+    let (image, lens, pose) = render();
+    // st runs 0..2 across each quad: at u = 1.25 a repeated texture is red again, a clamped one stays green.
+    let clamped = at(&image, &lens, &pose, 1.0 + 0.125, -1.5);
+    let repeated = at(&image, &lens, &pose, 3.0 + 0.125, -1.5);
+    assert!(clamped[1] > 2 * clamped[0], "clamped {clamped:?}");
+    assert!(repeated[0] > 2 * repeated[1], "repeated {repeated:?}");
+}

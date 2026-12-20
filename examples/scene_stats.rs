@@ -17,6 +17,28 @@ fn main() -> Result<(), String> {
         "loaded in {:.1} s: {} baked parts ({} tris), {} shared meshes ({} tris), {} placements ({} with a lod), {} tris at full detail, {} at the lowest, {} lod groups, {} materials",
         started.elapsed().as_secs_f64(), s.parts.len(), baked, s.meshes.len(), mesh_tris, s.placements.len(), lod_placed, top, lowest, s.lods.len(), s.materials.len()
     );
+    if std::env::var_os("USDCAM_MATERIALS").is_some() {
+        let mut shown = std::collections::HashMap::new();
+        for m in s.materials.iter().filter(|m| m.physical()) {
+            let key = format!(
+                "metal {:?} rough {:.2} normal {} roughmap {:?} metalmap {} tex {} scale {:?} bias {:?}",
+                m.metallic,
+                m.roughness,
+                m.normal_map.is_some(),
+                m.roughness_map.as_ref().map(|r| (r.channel, r.scale[0], r.bias[0], r.file.rsplit('/').nth(1).unwrap_or("").to_string())),
+                m.metallic_map.is_some(),
+                m.texture.as_ref().map_or("-".into(), |t| t.0.rsplit('/').take(2).collect::<Vec<_>>().join("<")),
+                m.texture_scale,
+                m.texture_bias
+            );
+            *shown.entry(key).or_insert(0) += 1;
+        }
+        let mut list: Vec<_> = shown.into_iter().collect();
+        list.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        for (k, n) in list.iter().take(60) {
+            println!("{n:5} {k}");
+        }
+    }
     if std::env::var_os("USDCAM_DEBUG").is_some() {
         for p in s.placements.iter().take(40) {
             println!("mesh {} ({} tris) lod {:?} at {:?}", p.mesh, s.meshes[p.mesh].vertices.len() / 3, p.lod, p.transform.w_axis);

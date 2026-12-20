@@ -20,7 +20,7 @@ use glam::{Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::lut::Agx;
-use crate::scene::{Style, Scene, Vertex};
+use crate::scene::{Map, Style, Scene, Vertex, Wrap};
 
 const LIGHT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -75,6 +75,10 @@ struct FrameUniform {
     headlight: [f32; 4],
     /// A shadow-map texel's width in the world, which a lookup steps off its surface.
     shadow_texel: [f32; 4],
+    /// The rotation taking a world direction into the dome texture's frame (columns, padded).
+    dome_from_world: [[f32; 4]; 3],
+    /// The dome texture's radiance scale, and its mip levels (0: no texture, reflections see `ambient`).
+    dome: [f32; 4],
 }
 
 #[repr(C)]
@@ -92,9 +96,22 @@ struct LampUniform {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct MaterialUniform {
     color: [f32; 4],
+    /// Emission, and 1 when the vertices' color multiplies the diffuse color.
     emission: [f32; 4],
-    /// Roughness, opacity, textured.
+    /// Roughness, opacity, textured, physical (GGX).
     params: [f32; 4],
+    /// The diffuse texture's scale and bias.
+    diffuse_scale: [f32; 4],
+    diffuse_bias: [f32; 4],
+    /// Metallic, normal mapped, the roughness map's channel and the metallic map's (-1: none).
+    pbr: [f32; 4],
+    /// The roughness map's scale and bias, the metallic map's.
+    maps: [f32; 4],
+    normal_scale: [f32; 4],
+    normal_bias: [f32; 4],
+    /// A UsdTransform2d's rows, w 1 when there is one.
+    st_u: [f32; 4],
+    st_v: [f32; 4],
 }
 
 #[repr(C)]
@@ -112,24 +129,33 @@ struct ToneUniform {
 }
 
 const SHADER: &str = r#"
-struct Frame { view_proj: mat4x4<f32>, light_view_proj: mat4x4<f32>, eye: vec4<f32>, to_sun: vec4<f32>, sun: vec4<f32>, ambient: vec4<f32>, headlight: vec4<f32>, shadow_texel: vec4<f32> };
+struct Frame { view_proj: mat4x4<f32>, light_view_proj: mat4x4<f32>, eye: vec4<f32>, to_sun: vec4<f32>, sun: vec4<f32>, ambient: vec4<f32>, headlight: vec4<f32>, shadow_texel: vec4<f32>, dome_from_world: mat3x3<f32>, dome: vec4<f32> };
 struct Lamp { position: vec4<f32>, axis: vec4<f32>, intensity: vec4<f32> };
-struct Mat { color: vec4<f32>, emission: vec4<f32>, params: vec4<f32> };
+struct Mat { color: vec4<f32>, emission: vec4<f32>, params: vec4<f32>, diffuse_scale: vec4<f32>, diffuse_bias: vec4<f32>, pbr: vec4<f32>, maps: vec4<f32>, normal_scale: vec4<f32>, normal_bias: vec4<f32>, st_u: vec4<f32>, st_v: vec4<f32> };
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var<storage, read> lamps: array<Lamp>;
 @group(0) @binding(4) var ambient_visible: texture_2d<f32>;
+@group(0) @binding(5) var dome_texture: texture_2d<f32>;
+@group(0) @binding(6) var dome_sampler: sampler;
 @group(1) @binding(0) var<uniform> mat: Mat;
 @group(1) @binding(1) var albedo: texture_2d<f32>;
 @group(1) @binding(2) var albedo_sampler: sampler;
+@group(1) @binding(3) var normal_map: texture_2d<f32>;
+@group(1) @binding(4) var normal_sampler: sampler;
+@group(1) @binding(5) var roughness_map: texture_2d<f32>;
+@group(1) @binding(6) var roughness_sampler: sampler;
+@group(1) @binding(7) var metallic_map: texture_2d<f32>;
+@group(1) @binding(8) var metallic_sampler: sampler;
 @group(2) @binding(0) var<uniform> model: mat4x4<f32>;
 
 const SPECULAR: f32 = __SPECULAR__;
+const PI: f32 = 3.14159265;
 
-struct VOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32> };
+struct VOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) color: vec4<f32> };
 
-@vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) i0: vec4<f32>, @location(4) i1: vec4<f32>, @location(5) i2: vec4<f32>, @location(6) i3: vec4<f32>, @location(7) n0: vec4<f32>, @location(8) n1: vec4<f32>, @location(9) n2: vec4<f32>) -> VOut {
+@vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(10) color: vec4<f32>, @location(3) i0: vec4<f32>, @location(4) i1: vec4<f32>, @location(5) i2: vec4<f32>, @location(6) i3: vec4<f32>, @location(7) n0: vec4<f32>, @location(8) n1: vec4<f32>, @location(9) n2: vec4<f32>) -> VOut {
     var o: VOut;
     // A placed mesh's own frame (its instance), then its body's.
     let placed = mat4x4<f32>(i0, i1, i2, i3);
@@ -139,6 +165,7 @@ struct VOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>,
     // A body's model matrix is rigid, so it turns normals as it turns points; a placement's may scale, so its normals take its inverse transpose.
     o.normal = (model * vec4<f32>(mat3x3<f32>(n0.xyz, n1.xyz, n2.xyz) * normal, 0.0)).xyz;
     o.uv = uv;
+    o.color = color;
     return o;
 }
 
@@ -166,19 +193,101 @@ fn phong(n: vec3<f32>, l: vec3<f32>, view: vec3<f32>, base: vec3<f32>) -> vec3<f
     return base * ndl + vec3<f32>(spec);
 }
 
+// Lambert diffuse (none from metal) and GGX specular (Trowbridge-Reitz, height-correlated Smith, Schlick's Fresnel) times n.l; lights carry irradiance over pi, as MuJoCo's diffuse.
+fn ggx(n: vec3<f32>, l: vec3<f32>, view: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
+    let ndl = max(dot(n, l), 0.0);
+    if (ndl <= 0.0) { return vec3<f32>(0.0); }
+    let h = normalize(l + view);
+    let ndh = max(dot(n, h), 0.0);
+    let ndv = max(dot(n, view), 1e-4);
+    let a = max(rough * rough, 2e-3);
+    let a2 = a * a;
+    let q = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d = a2 / (PI * q * q);
+    let vis = 0.5 / (ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2));
+    let f0 = mix(vec3<f32>(0.04), base, metal);
+    let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - max(dot(view, h), 0.0), 5.0);
+    return (base * (1.0 - metal) + PI * d * vis * f) * ndl;
+}
+
+fn reflected(n: vec3<f32>, l: vec3<f32>, view: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
+    if (mat.params.w > 0.5) { return ggx(n, l, view, base, rough, metal); }
+    return phong(n, l, view, base);
+}
+
+// The split-sum environment BRDF, Karis's analytic fit (Unreal mobile).
+fn env_brdf(f0: vec3<f32>, rough: f32, ndv: f32) -> vec3<f32> {
+    let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
+
+// The dome's radiance along a world direction, blurred by roughness (its texture's mips), or its flat radiance without a texture.
+fn dome_light(d: vec3<f32>, rough: f32) -> vec3<f32> {
+    if (frame.dome.w < 0.5) { return frame.ambient.rgb; }
+    let v = normalize(frame.dome_from_world * d);
+    let uv = vec2<f32>((atan2(v.z, v.x) + 0.5 * PI) / (2.0 * PI), acos(clamp(v.y, -1.0, 1.0)) / PI);
+    return frame.dome.rgb * textureSampleLevel(dome_texture, dome_sampler, uv, rough * (frame.dome.w - 1.0)).rgb;
+}
+
+fn channel(t: vec4<f32>, c: f32) -> f32 {
+    if (c > 2.5 && c < 3.5) { return t.a; }
+    if (c > 1.5 && c < 2.5) { return t.b; }
+    if (c > 0.5 && c < 1.5) { return t.g; }
+    return t.r;
+}
+
 fn shade(v: VOut, front: bool) -> vec4<f32> {
+    var st = v.uv;
+    if (mat.st_u.w > 0.5) { st = vec2<f32>(dot(mat.st_u.xyz, vec3<f32>(st, 1.0)), dot(mat.st_v.xyz, vec3<f32>(st, 1.0))); }
+    let uv = vec2<f32>(st.x, 1.0 - st.y);
     var base = mat.color.rgb;
-    if (mat.params.z > 0.5) { base *= textureSample(albedo, albedo_sampler, vec2<f32>(v.uv.x, 1.0 - v.uv.y)).rgb; }
-    var n = normalize(v.normal);
-    if (!front) { n = -n; }
-    let view = normalize(frame.eye.xyz - v.world);
-    // Ambient occlusion and contact shadows (ao.rs) take ambient light away where something is near or above.
-    let visible = textureLoad(ambient_visible, vec2<i32>(v.clip.xy), 0).r;
-    var light = base * frame.ambient.rgb * visible + mat.emission.rgb;
-    if (frame.sun.w > 0.5) {
-        light += frame.sun.rgb * phong(n, frame.to_sun.xyz, view, base) * sunlit(v.world, n);
+    if (mat.params.z > 0.5) { base *= textureSample(albedo, albedo_sampler, uv).rgb * mat.diffuse_scale.rgb + mat.diffuse_bias.rgb; }
+    if (mat.emission.w > 0.5) { base *= v.color.rgb; }
+    // The texture's frame on the surface from screen derivatives (no authored tangents needed): Schüler's cotangent frame.
+    let dp1 = dpdx(v.world);
+    let dp2 = dpdy(v.world);
+    let duv1 = dpdx(st);
+    let duv2 = dpdy(st);
+    var bump = vec3<f32>(0.0, 0.0, 1.0);
+    if (mat.pbr.y > 0.5) { bump = textureSample(normal_map, normal_sampler, uv).xyz * mat.normal_scale.xyz + mat.normal_bias.xyz; }
+    var rough = mat.params.x;
+    if (mat.pbr.z > -0.5) { rough = channel(textureSample(roughness_map, roughness_sampler, uv), mat.pbr.z) * mat.maps.x + mat.maps.y; }
+    var metal = mat.pbr.x;
+    if (mat.pbr.w > -0.5) { metal = channel(textureSample(metallic_map, metallic_sampler, uv), mat.pbr.w) * mat.maps.z + mat.maps.w; }
+    rough = clamp(rough, 0.0, 1.0);
+    metal = clamp(metal, 0.0, 1.0);
+    var geometric = normalize(v.normal);
+    if (!front) { geometric = -geometric; }
+    var n = geometric;
+    if (mat.pbr.y > 0.5) {
+        let across = cross(dp2, n);
+        let down = cross(n, dp1);
+        let t = across * duv1.x + down * duv2.x;
+        let b = across * duv1.y + down * duv2.y;
+        // Divided by n . (dp1 x dp2), which is negative: the framebuffer's y runs down.
+        let scale = -inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-30));
+        let bumped = (t * bump.x + b * bump.y) * scale + n * bump.z;
+        n = select(n, normalize(bumped), dot(bumped, bumped) > 1e-12);
     }
-    light += frame.headlight.rgb * phong(n, view, view, base);
+    let view = normalize(frame.eye.xyz - v.world);
+    // A bumped normal turned away from the eye on a face toward it is brought back to the horizon, so a steep normal map does not go black.
+    if (mat.pbr.y > 0.5) { n = normalize(n + view * max(0.02 - dot(n, view), 0.0)); }
+    // Ambient occlusion and contact shadows (ao.rs), and the vertices' baked occlusion, take ambient light away where something is near or above.
+    let visible = textureLoad(ambient_visible, vec2<i32>(v.clip.xy), 0).r * v.color.a;
+    var light = base * frame.ambient.rgb * visible + mat.emission.rgb;
+    if (mat.params.w > 0.5) {
+        // Metal has no diffuse; the dome reflects in the specular, and what it reflects the diffuse does not get.
+        let f0 = mix(vec3<f32>(0.04), base, metal);
+        let specular = clamp(env_brdf(f0, rough, max(dot(n, view), 1e-4)), vec3<f32>(0.0), vec3<f32>(1.0));
+        light = base * (1.0 - metal) * (vec3<f32>(1.0) - specular) * frame.ambient.rgb * visible + mat.emission.rgb
+            + dome_light(reflect(-view, n), rough) * specular * visible;
+    }
+    if (frame.sun.w > 0.5) {
+        light += frame.sun.rgb * reflected(n, frame.to_sun.xyz, view, base, rough, metal) * sunlit(v.world, geometric);
+    }
+    light += frame.headlight.rgb * reflected(n, view, view, base, rough, metal);
     let count = u32(frame.ambient.w);
     for (var i = 0u; i < count; i++) {
         let lamp = lamps[i];
@@ -192,7 +301,7 @@ fn shade(v: VOut, front: bool) -> vec4<f32> {
             let edge = lamp.axis.w;
             facing *= smoothstep(edge, mix(edge, 1.0, lamp.intensity.w) + 1e-4, off_axis);
         }
-        light += lamp.intensity.rgb * facing / d2 * phong(n, l, view, base);
+        light += lamp.intensity.rgb * facing / d2 * reflected(n, l, view, base, rough, metal);
     }
     return vec4<f32>(light, mat.params.y);
 }
@@ -686,12 +795,12 @@ fn texture(
     Ok(made.create_view(&Default::default()))
 }
 
-/// A latlong HDR image (half floats, linear) and its mean radiance over the sphere, each row weighted by the solid angle it spans.
+/// A latlong HDR image (half floats, linear, with its mips: rougher reflections read blurrier levels), its mean radiance over the sphere (each row weighted by the solid angle it spans), and its mip count.
 fn latlong(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     path: &str,
-) -> Result<(wgpu::TextureView, Vec3), String> {
+) -> Result<(wgpu::TextureView, Vec3, u32), String> {
     let image = image::open(path)
         .map_err(|e| format!("{path}: {e}"))?
         .to_rgba32f();
@@ -704,30 +813,42 @@ fn latlong(
             weights += weight;
         }
     }
-    let texels: Vec<u16> = image.as_raw().iter().map(|&c| half(c)).collect();
-    let made = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some(path),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        bytemuck::cast_slice(&texels),
-    );
-    Ok((
-        made.create_view(&Default::default()),
-        sum / weights.max(f32::EPSILON),
-    ))
+    let levels = 32 - width.max(height).leading_zeros();
+    let made = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(path),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    // Each level the last one's 2x2 boxes averaged.
+    let (mut level, mut size) = (image.into_raw(), (width, height));
+    for mip in 0..levels {
+        let texels: Vec<u16> = level.iter().map(|&c| half(c)).collect();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &made, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8 * size.0), rows_per_image: Some(size.1) },
+            wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        );
+        let next = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+        let mut smaller = vec![0.0f32; (next.0 * next.1 * 4) as usize];
+        for y in 0..next.1 {
+            for x in 0..next.0 {
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (sx, sy) = ((2 * x + dx).min(size.0 - 1), (2 * y + dy).min(size.1 - 1));
+                    for c in 0..4 {
+                        smaller[((y * next.0 + x) * 4 + c) as usize] += level[((sy * size.0 + sx) * 4 + c) as usize] / 4.0;
+                    }
+                }
+            }
+        }
+        (level, size) = (smaller, next);
+    }
+    Ok((made.create_view(&Default::default()), sum / weights.max(f32::EPSILON), levels))
 }
 
 fn uniform_entry(
@@ -821,7 +942,8 @@ impl Renderer {
         })?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("usdcam"),
-            required_features: wgpu::Features::empty(),
+            // A "black" wrap clamps to a transparent border where the GPU has one.
+            required_features: adapter.features() & wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER,
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
@@ -950,6 +1072,8 @@ impl Renderer {
                     count: None,
                 },
                 texture_entry(4, wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2),
+                texture_entry(5, wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2),
+                sampler_entry(6, wgpu::SamplerBindingType::Filtering),
             ],
         });
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1024,16 +1148,40 @@ impl Renderer {
                     wgpu::TextureViewDimension::D2,
                 ),
                 sampler_entry(2, wgpu::SamplerBindingType::Filtering),
+                texture_entry(3, wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2),
+                sampler_entry(4, wgpu::SamplerBindingType::Filtering),
+                texture_entry(5, wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2),
+                sampler_entry(6, wgpu::SamplerBindingType::Filtering),
+                texture_entry(7, wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2),
+                sampler_entry(8, wgpu::SamplerBindingType::Filtering),
             ],
         });
-        let repeat = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        // One sampler per pair of UsdUVTexture wrap modes ("black" clamps to a transparent border where the GPU can).
+        let border = device.features().contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER);
+        let address = |wrap: Wrap| match wrap {
+            Wrap::Repeat => wgpu::AddressMode::Repeat,
+            Wrap::Clamp => wgpu::AddressMode::ClampToEdge,
+            Wrap::Mirror => wgpu::AddressMode::MirrorRepeat,
+            Wrap::Black if border => wgpu::AddressMode::ClampToBorder,
+            Wrap::Black => wgpu::AddressMode::ClampToEdge,
+        };
+        let mut samplers: HashMap<[Wrap; 2], wgpu::Sampler> = HashMap::new();
+        let mut sampler = |wrap: [Wrap; 2]| {
+            samplers
+                .entry(wrap)
+                .or_insert_with(|| {
+                    device.create_sampler(&wgpu::SamplerDescriptor {
+                        address_mode_u: address(wrap[0]),
+                        address_mode_v: address(wrap[1]),
+                        mag_filter: wgpu::FilterMode::Linear,
+                        min_filter: wgpu::FilterMode::Linear,
+                        mipmap_filter: wgpu::FilterMode::Linear,
+                        border_color: wrap.contains(&Wrap::Black).then_some(wgpu::SamplerBorderColor::TransparentBlack),
+                        ..Default::default()
+                    })
+                })
+                .clone()
+        };
         let white = device
             .create_texture_with_data(
                 &queue,
@@ -1060,9 +1208,13 @@ impl Renderer {
             None => {
         let mut wanted: Vec<(String, bool)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for file in scene.materials.iter().filter_map(|m| m.texture.as_ref()) {
-            if seen.insert(file.clone()) {
-                wanted.push(file.clone());
+        for material in &scene.materials {
+            let maps = [&material.normal_map, &material.roughness_map, &material.metallic_map];
+            let files = material.texture.iter().cloned().chain(maps.into_iter().flatten().map(|m| (m.file.clone(), m.raw)));
+            for file in files {
+                if seen.insert(file.clone()) {
+                    wanted.push(file);
+                }
             }
         }
         let mut files: HashMap<(String, bool), wgpu::TextureView> = HashMap::new();
@@ -1076,20 +1228,54 @@ impl Renderer {
                 Some(file) => files.get(file).unwrap_or(&white),
                 None => &white,
             };
+            let map = |map: &Option<Map>| match map {
+                Some(m) => (files.get(&(m.file.clone(), m.raw)).unwrap_or(&white), m.wrap),
+                None => (&white, [Wrap::Repeat; 2]),
+            };
+            let (normal_view, normal_wrap) = map(&material.normal_map);
+            let (roughness_view, roughness_wrap) = map(&material.roughness_map);
+            let (metallic_view, metallic_wrap) = map(&material.metallic_map);
+            // A map's channel (an rgb output reads red) and that channel's scale and bias.
+            let terms = |map: &Option<Map>| match map {
+                Some(m) => {
+                    let c = usize::from(m.channel.min(3)) * usize::from(m.channel < 4);
+                    (f32::from(m.channel.min(3)) * f32::from(u8::from(m.channel < 4)), m.scale[c], m.bias[c])
+                }
+                None => (-1.0, 1.0, 0.0),
+            };
+            let (roughness_channel, roughness_scale, roughness_bias) = terms(&material.roughness_map);
+            let (metallic_channel, metallic_scale, metallic_bias) = terms(&material.metallic_map);
+            let (normal_scale, normal_bias) =
+                material.normal_map.as_ref().map_or(([2.0, 2.0, 2.0, 1.0], [-1.0, -1.0, -1.0, 0.0]), |m| (m.scale, m.bias));
+            let transform = material.st_transform.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+            let transformed = if material.st_transform.is_some() { 1.0 } else { 0.0 };
             let uniform = MaterialUniform {
                 color: [material.color[0], material.color[1], material.color[2], 1.0],
                 emission: [
                     material.emission[0],
                     material.emission[1],
                     material.emission[2],
-                    0.0,
+                    if material.vertex_color { 1.0 } else { 0.0 },
                 ],
                 params: [
                     material.roughness,
                     material.opacity,
                     if material.texture.is_some() { 1.0 } else { 0.0 },
-                    0.0,
+                    if material.physical() { 1.0 } else { 0.0 },
                 ],
+                diffuse_scale: material.texture_scale,
+                diffuse_bias: material.texture_bias,
+                pbr: [
+                    material.metallic.unwrap_or(0.0),
+                    if material.normal_map.is_some() { 1.0 } else { 0.0 },
+                    roughness_channel,
+                    metallic_channel,
+                ],
+                maps: [roughness_scale, roughness_bias, metallic_scale, metallic_bias],
+                normal_scale,
+                normal_bias,
+                st_u: [transform[0][0], transform[0][1], transform[0][2], transformed],
+                st_v: [transform[1][0], transform[1][1], transform[1][2], transformed],
             };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material"),
@@ -1110,8 +1296,14 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&repeat),
+                        resource: wgpu::BindingResource::Sampler(&sampler(material.texture_wrap)),
                     },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(normal_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sampler(normal_wrap)) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(roughness_view) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&sampler(roughness_wrap)) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(metallic_view) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&sampler(metallic_wrap)) },
                 ],
             });
             materials.push((bind, material.opacity < 1.0));
@@ -1261,7 +1453,7 @@ impl Renderer {
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Unorm8x4],
         };
         let occlusion = crate::ao::Ambient::new(
             &device,
@@ -1272,6 +1464,36 @@ impl Renderer {
             &[vertex_layout.clone(), instance_layout()],
             DEPTH,
         );
+        // The dome's texture: the sky drawn behind the stage, and what physical materials reflect.
+        let dome_texture = match scene.dome.as_ref().and_then(|d| d.texture.as_ref()) {
+            Some((file, dome_from_world)) => Some((latlong(&device, &queue, file)?, *dome_from_world)),
+            None => None,
+        };
+        let black = device
+            .create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("no dome"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[0; 8],
+            )
+            .create_view(&Default::default());
+        let dome_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame"),
             layout: &frame_layout,
@@ -1296,6 +1518,11 @@ impl Renderer {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&occlusion.visible),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(dome_texture.as_ref().map_or(&black, |((view, _, _), _)| view)),
+                },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&dome_sampler) },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1711,15 +1938,15 @@ impl Renderer {
         let headlight = options.headlight.unwrap_or(!lit_by_stage);
         let dome = scene.dome.as_ref().map_or(Vec3::ZERO, |d| d.radiance);
         // A textured dome lights a surface with its mean radiance; its sky is drawn from the texture itself.
-        let (sky_texture, dome_light) = match scene.dome.as_ref().and_then(|d| d.texture.as_ref()) {
-            Some((file, dome_from_world)) => {
-                let (view, mean) = latlong(&device, &queue, file)?;
-                tracing::info!(dome = %file, ?mean, "the dome's sky is its texture");
-                let sky = Self::sky(&device, &view, dome, *dome_from_world, samples);
-                (Some(sky), dome * mean)
+        let (sky_texture, dome_light) = match &dome_texture {
+            Some(((view, mean, _), dome_from_world)) => {
+                tracing::info!(?mean, "the dome's sky is its texture");
+                let sky = Self::sky(&device, view, dome, *dome_from_world, samples);
+                (Some(sky), dome * *mean)
             }
             None => (None, dome),
         };
+        let (dome_from_world, dome_levels) = dome_texture.as_ref().map_or((Mat3::IDENTITY, 0), |((_, _, levels), m)| (*m, *levels));
         let ambient = dome_light
             + if headlight {
                 Vec3::splat(options.style.headlight_ambient)
@@ -1740,6 +1967,12 @@ impl Renderer {
             ambient: [ambient.x, ambient.y, ambient.z, lamps.len() as f32],
             headlight: [diffuse, diffuse, diffuse, 0.0],
             shadow_texel: [2.0 * reach / shadow_size as f32, 0.0, 0.0, 0.0],
+            dome_from_world: [
+                dome_from_world.x_axis.extend(0.0).to_array(),
+                dome_from_world.y_axis.extend(0.0).to_array(),
+                dome_from_world.z_axis.extend(0.0).to_array(),
+            ],
+            dome: [dome.x, dome.y, dome.z, dome_levels as f32],
         };
         let static_shadow = (shadows && !moved.is_empty()).then(|| {
             shadow_texture(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)

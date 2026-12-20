@@ -56,6 +56,37 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Per-vertex `primvars:displayColor` (when not constant) in rgb and `primvars:ao` in alpha, 8-bit; white where unauthored.
+    pub color: [u8; 4],
+}
+
+impl Vertex {
+    pub fn new(position: Vec3, normal: Vec3, uv: Vec2) -> Vertex {
+        Vertex { position: position.into(), normal: normal.into(), uv: uv.into(), color: [255; 4] }
+    }
+}
+
+/// A UsdUVTexture's wrap mode along one axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum Wrap {
+    #[default]
+    Repeat,
+    Clamp,
+    Mirror,
+    /// Black outside [0, 1].
+    Black,
+}
+
+/// A UsdUVTexture read by one UsdPreviewSurface input: its file, the output channel it feeds (0-3 r g b a, 4 rgb), its scale and bias, and its wrap modes.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Map {
+    pub file: String,
+    /// Decoded as stored (raw) rather than from sRGB.
+    pub raw: bool,
+    pub channel: u8,
+    pub scale: [f32; 4],
+    pub bias: [f32; 4],
+    pub wrap: [Wrap; 2],
 }
 
 /// A UsdPreviewSurface as the camera shades it.
@@ -67,6 +98,40 @@ pub struct Material {
     pub roughness: f32,
     pub opacity: f32,
     pub emission: [f32; 3],
+    /// The diffuse texture's UsdUVTexture scale and bias (rgb, alpha) and wrap modes.
+    #[serde(default = "ones")]
+    pub texture_scale: [f32; 4],
+    #[serde(default)]
+    pub texture_bias: [f32; 4],
+    #[serde(default)]
+    pub texture_wrap: [Wrap; 2],
+    /// A tangent-space normal map (UsdPreviewSurface `normal`).
+    #[serde(default)]
+    pub normal_map: Option<Map>,
+    #[serde(default)]
+    pub roughness_map: Option<Map>,
+    /// `metallic` as a value, None when unauthored.
+    #[serde(default)]
+    pub metallic: Option<f32>,
+    #[serde(default)]
+    pub metallic_map: Option<Map>,
+    /// A UsdTransform2d on the texture coordinates, as the rows of a 2x3 matrix (u' = a.x u + a.y v + a.z, v' likewise).
+    #[serde(default)]
+    pub st_transform: Option<[[f32; 3]; 2]>,
+    /// The gprim's per-vertex displayColor multiplies its diffuse color (a gprim with no material).
+    #[serde(default)]
+    pub vertex_color: bool,
+}
+
+fn ones() -> [f32; 4] {
+    [1.0; 4]
+}
+
+impl Material {
+    /// Shaded physically (GGX specular, metallic): it authors a metallic value or any PBR texture. Others keep MuJoCo's Phong.
+    pub fn physical(&self) -> bool {
+        self.metallic.is_some() || self.normal_map.is_some() || self.roughness_map.is_some() || self.metallic_map.is_some()
+    }
 }
 
 /// One mesh's triangles in its own frame, shared by every gprim that draws the same authored geometry (a library model placed many times).
@@ -298,6 +363,7 @@ fn plane(half_width: f32, half_length: f32) -> Vec<Vertex> {
         position: [x * half_width, y * half_length, 0.0],
         normal: [0.0, 0.0, 1.0],
         uv: [(x + 1.0) / 2.0, (y + 1.0) / 2.0],
+        color: [255; 4],
     };
     let quad = [
         corner(-1.0, -1.0),
@@ -323,6 +389,7 @@ fn cuboid(half: Vec3) -> Vec<Vertex> {
                     position: position.into(),
                     normal: normal.into(),
                     uv: [(a + 1.0) / 2.0, (b + 1.0) / 2.0],
+                    color: [255; 4],
                 }
             };
             let quad = [
@@ -354,6 +421,7 @@ fn cylinder(radius: f32, half: f32, slices: usize) -> Vec<Vertex> {
             position: [radius * c, radius * s, z],
             normal: [c, s, 0.0],
             uv: [u, (z / half + 1.0) / 2.0],
+            color: [255; 4],
         };
         out.extend([
             side(c0, s0, -half, u0),
@@ -370,6 +438,7 @@ fn cylinder(radius: f32, half: f32, slices: usize) -> Vec<Vertex> {
                 position: [radius * c, radius * s, z],
                 normal: [0.0, 0.0, up],
                 uv: [(c + 1.0) / 2.0, (s + 1.0) / 2.0],
+                color: [255; 4],
             };
             let fan = [cap(0.0, 0.0), cap(c0, s0), cap(c1, s1)];
             out.extend(if up > 0.0 {
@@ -394,6 +463,7 @@ fn sphere(radius: f32, half: f32, slices: usize, stacks: usize) -> Vec<Vertex> {
             position: (normal * radius + Vec3::Z * shift).into(),
             normal: normal.into(),
             uv: [i as f32 / slices as f32, j as f32 / stacks as f32],
+            color: [255; 4],
         }
     };
     for i in 0..slices {
@@ -463,6 +533,27 @@ fn mesh(prim: &usd::Prim) -> Option<Vec<Vertex>> {
             .get(element(&normal_interpolation, corner, vertex, face))
             .map(|v| Vec3::new(v.x, v.y, v.z))
     };
+    // Per-vertex color: displayColor when it varies over the mesh, ambient occlusion from primvars:ao (1 unoccluded).
+    let colors = varying_colors(prim);
+    let ao_attribute = prim.attribute("primvars:ao");
+    let ao_values = ao_attribute.get::<Vec<f32>>().ok().flatten().filter(|v| !v.is_empty());
+    let ao_indices = prim.attribute("primvars:ao:indices").get::<Vec<i32>>().ok().flatten();
+    let ao_interpolation = interpolation(&ao_attribute);
+    let unit = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let vertex_color = |corner: usize, vertex: usize, face: usize| -> [u8; 4] {
+        let mut out = [255u8; 4];
+        if let Some((values, indices, interpolation)) = &colors {
+            if let Some(c) = primvar_at(values, indices.as_deref(), interpolation, corner, vertex, face) {
+                out[..3].copy_from_slice(&[unit(c.x), unit(c.y), unit(c.z)]);
+            }
+        }
+        if let Some(values) = &ao_values {
+            if let Some(a) = primvar_at(values, ao_indices.as_deref(), &ao_interpolation, corner, vertex, face) {
+                out[3] = unit(*a);
+            }
+        }
+        out
+    };
     let mut out = Vec::with_capacity(indices.len() * 2);
     let mut start = 0usize;
     for (face, &count) in counts.iter().enumerate() {
@@ -495,12 +586,35 @@ fn mesh(prim: &usd::Prim) -> Option<Vec<Vertex>> {
                     position: positions[j].into(),
                     normal: normal.into(),
                     uv: uv(corners[j], vertices[j], face).into(),
+                    color: vertex_color(corners[j], vertices[j], face),
                 });
             }
         }
         start += count;
     }
     Some(out)
+}
+
+/// A primvar's element for one corner of one face, through its indices when it has them.
+fn primvar_at<'a, T>(values: &'a [T], indices: Option<&[i32]>, interpolation: &str, corner: usize, vertex: usize, face: usize) -> Option<&'a T> {
+    let at = element(interpolation, corner, vertex, face);
+    let at = match indices {
+        Some(ix) => usize::try_from(*ix.get(at)?).ok()?,
+        None => at,
+    };
+    values.get(at)
+}
+
+/// displayColor when it varies over a gprim (vertex, varying, faceVarying or uniform, more than one value): its values, indices and interpolation.
+fn varying_colors(prim: &usd::Prim) -> Option<(Vec<gf::Vec3f>, Option<Vec<i32>>, String)> {
+    let attribute = prim.attribute("primvars:displayColor");
+    let how = interpolation(&attribute);
+    if how == "constant" {
+        return None;
+    }
+    let values = attribute.get::<Vec<gf::Vec3f>>().ok().flatten().filter(|v| v.len() > 1)?;
+    let indices = prim.attribute("primvars:displayColor:indices").get::<Vec<i32>>().ok().flatten();
+    Some((values, indices, how))
 }
 
 fn display_color(prim: &usd::Prim) -> Option<Vec3> {
@@ -542,6 +656,83 @@ fn raw_texture(stage: &usd::Stage, shader: &usd::Prim) -> bool {
         return false;
     };
     token(&texture, "inputs:sourceColorSpace").as_deref() == Some("raw")
+}
+
+/// The UsdUVTexture an input of `shader` is connected to, and the output it reads ("rgb", "r", ...).
+fn uv_texture(stage: &usd::Stage, shader: &usd::Prim, input: &str) -> Option<(usd::Prim, String)> {
+    let target = shader.attribute(input).connections().ok()?.into_iter().next()?;
+    let texture = stage.prim(target.prim_path()).ok()?;
+    let output = target.as_str().rsplit(':').next().unwrap_or("rgb").to_string();
+    (token(&texture, "info:id").as_deref() == Some("UsdUVTexture")).then_some((texture, output))
+}
+
+fn vec4(prim: &usd::Prim, name: &str) -> Option<[f32; 4]> {
+    match prim.attribute(name).get::<vt::Value>().ok().flatten()? {
+        vt::Value::Vec4f(v) => Some([v.x, v.y, v.z, v.w]),
+        vt::Value::Vec4d(v) => Some([v.x as f32, v.y as f32, v.z as f32, v.w as f32]),
+        _ => None,
+    }
+}
+
+fn vec2(prim: &usd::Prim, name: &str) -> Option<Vec2> {
+    match prim.attribute(name).get::<vt::Value>().ok().flatten()? {
+        vt::Value::Vec2f(v) => Some(Vec2::new(v.x, v.y)),
+        vt::Value::Vec2d(v) => Some(Vec2::new(v.x as f32, v.y as f32)),
+        _ => None,
+    }
+}
+
+fn wrap(texture: &usd::Prim, name: &str) -> Wrap {
+    match token(texture, name).as_deref() {
+        Some("clamp") => Wrap::Clamp,
+        Some("mirror") => Wrap::Mirror,
+        Some("black") => Wrap::Black,
+        _ => Wrap::Repeat,
+    }
+}
+
+/// A UsdUVTexture's scale, bias (constant values; a connected scale is the primvar tint's) and wrap modes.
+fn texture_terms(texture: &usd::Prim) -> ([f32; 4], [f32; 4], [Wrap; 2]) {
+    (
+        vec4(texture, "inputs:scale").unwrap_or([1.0; 4]),
+        vec4(texture, "inputs:bias").unwrap_or([0.0; 4]),
+        [wrap(texture, "inputs:wrapS"), wrap(texture, "inputs:wrapT")],
+    )
+}
+
+/// The map a non-color input (normal, roughness, metallic) reads: raw unless its texture says sRGB.
+fn map_of(stage: &usd::Stage, shader: &usd::Prim, input: &str, file: &sdf::AssetPath) -> Option<Map> {
+    let (texture, output) = uv_texture(stage, shader, input)?;
+    let (scale, bias, wrap) = texture_terms(&texture);
+    let channel = match output.as_str() {
+        "r" => 0,
+        "g" => 1,
+        "b" => 2,
+        "a" => 3,
+        _ => 4,
+    };
+    Some(Map {
+        file: file.resolved_path().unwrap_or(file.asset_path()).to_string(),
+        raw: token(&texture, "inputs:sourceColorSpace").as_deref() != Some("sRGB"),
+        channel,
+        scale,
+        bias,
+        wrap,
+    })
+}
+
+/// The UsdTransform2d between a texture's `st` and its primvar reader, as the rows of a 2x3 matrix: result = rotate(in * scale) + translation.
+fn st_transform(stage: &usd::Stage, texture: &usd::Prim) -> Option<[[f32; 3]; 2]> {
+    let target = texture.attribute("inputs:st").connections().ok()?.into_iter().next()?;
+    let transform = stage.prim(target.prim_path()).ok()?;
+    if token(&transform, "info:id").as_deref() != Some("UsdTransform2d") {
+        return None;
+    }
+    let scale = vec2(&transform, "inputs:scale").unwrap_or(Vec2::ONE);
+    let turn = (number(&transform, "inputs:rotation").unwrap_or(0.0) as f32).to_radians();
+    let shift = vec2(&transform, "inputs:translation").unwrap_or(Vec2::ZERO);
+    let (sin, cos) = turn.sin_cos();
+    Some([[scale.x * cos, -scale.y * sin, shift.x], [scale.x * sin, scale.y * cos, shift.y]])
 }
 
 /// A color primvar's value on `prim` or the nearest ancestor authoring it (a placed copy's reaches its meshes).
@@ -621,7 +812,9 @@ impl Materials<'_> {
             .bound_material("", true)
             .ok()
             .flatten();
-        let shown = display_color(prim).unwrap_or(Vec3::splat(0.5));
+        // A displayColor varying over the gprim is drawn per vertex, so the material's own color is white.
+        let varying = bound.is_none() && varying_colors(prim).is_some();
+        let shown = if varying { Vec3::ONE } else { display_color(prim).unwrap_or(Vec3::splat(0.5)) };
         // displayOpacity is a primvar array (one value, or one per element): its first value, as displayColor's.
         let opacity = prim
             .attribute("primvars:displayOpacity")
@@ -640,7 +833,7 @@ impl Materials<'_> {
             .and_then(|shader| primvar_tint(self.stage, shader, prim, self.outer.as_ref()));
         let key = self.prefix.clone() + &match &bound {
             Some(material) => format!("{} {tint:?}", material.path()),
-            None => format!("{shown:?} {opacity}"),
+            None => format!("{shown:?} {opacity} {varying}"),
         };
         if let Some(&index) = self.known.get(&key) {
             return index;
@@ -651,6 +844,15 @@ impl Materials<'_> {
             roughness: 0.5,
             opacity,
             emission: [0.0; 3],
+            texture_scale: [1.0; 4],
+            texture_bias: [0.0; 4],
+            texture_wrap: [Wrap::Repeat; 2],
+            normal_map: None,
+            roughness_map: None,
+            metallic: None,
+            metallic_map: None,
+            st_transform: None,
+            vertex_color: varying,
         };
         if bound.is_some() {
             if let Some(mut surface) = surface {
@@ -702,6 +904,41 @@ impl Materials<'_> {
                 }
                 if let Channel::Value(c) = surface.emissive_color {
                     material.emission = [c.x, c.y, c.z];
+                }
+                if let Some(shader) = &shader {
+                    let stage = self.stage;
+                    if material.texture.is_some() {
+                        if let Some((texture, _)) = uv_texture(stage, shader, "inputs:diffuseColor") {
+                            (material.texture_scale, material.texture_bias, material.texture_wrap) = texture_terms(&texture);
+                        }
+                    }
+                    if let Channel::Value(v) = surface.metallic {
+                        material.metallic = Some(v);
+                    } else if let Some(vt::Value::Float(v)) = connected(stage, shader, "inputs:metallic") {
+                        material.metallic = Some(v);
+                    }
+                    if self.textures {
+                        for (channel, input, slot) in [
+                            (&surface.normal, "inputs:normal", &mut material.normal_map),
+                        ] {
+                            if let Channel::Texture(file) = channel {
+                                *slot = map_of(stage, shader, input, file);
+                            }
+                        }
+                        for (channel, input, slot) in [
+                            (&surface.roughness, "inputs:roughness", &mut material.roughness_map),
+                            (&surface.metallic, "inputs:metallic", &mut material.metallic_map),
+                        ] {
+                            if let Channel::Texture(file) = channel {
+                                *slot = map_of(stage, shader, input, file);
+                            }
+                        }
+                    }
+                    // The texture coordinates' transform: the first textured input's (one primvar reader feeds them all).
+                    material.st_transform = ["inputs:diffuseColor", "inputs:normal", "inputs:roughness", "inputs:metallic"]
+                        .iter()
+                        .filter_map(|input| uv_texture(stage, shader, input))
+                        .find_map(|(texture, _)| st_transform(stage, &texture));
                 }
             }
         }
@@ -884,7 +1121,15 @@ fn mesh_key(prim: &usd::Prim, kind: &str) -> String {
         "primvars:st",
         "primvars:st:indices",
         "orientation",
+        "primvars:ao",
+        "primvars:ao:indices",
+        "primvars:displayColor",
+        "primvars:displayColor:indices",
     ] {
+        // A constant displayColor is the material's, not the geometry's: placements tinted apart still share the mesh.
+        if name.starts_with("primvars:displayColor") && varying_colors(prim).is_none() {
+            continue;
+        }
         match prim.attribute(name).resolve_info() {
             Ok(info) => match info.spec_site() {
                 Some(site) => {
@@ -1158,6 +1403,7 @@ impl Gather {
                         .as_vec3()
                         .into(),
                     uv: vertex.uv,
+                    color: vertex.color,
                 });
             }
         }

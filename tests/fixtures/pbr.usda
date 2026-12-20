@@ -1,0 +1,267 @@
+#usda 1.0
+(
+    doc = "PBR inputs, viewed from straight above: a flat grey quad, the same normal mapped tilted toward +u and toward +v, baked ambient occlusion, per-vertex displayColor, and a red|green texture twice across clamped and repeated. The sun comes from +x, 30 degrees up."
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    def Mesh "Flat" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1.0, 0), (1.0, 1), (0, 1)] (interpolation = "faceVarying")
+        rel material:binding = </Looks/Plain>
+        double3 xformOp:translate = (-3, 1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "TiltU" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1.0, 0), (1.0, 1), (0, 1)] (interpolation = "faceVarying")
+        rel material:binding = </Looks/TiltU>
+        double3 xformOp:translate = (-1, 1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "TiltV" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1.0, 0), (1.0, 1), (0, 1)] (interpolation = "faceVarying")
+        rel material:binding = </Looks/TiltV>
+        double3 xformOp:translate = (1, 1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "Occluded" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1.0, 0), (1.0, 1), (0, 1)] (interpolation = "faceVarying")
+        float[] primvars:ao = [0.25, 0.25, 0.25, 0.25] (interpolation = "faceVarying")
+        rel material:binding = </Looks/Plain>
+        double3 xformOp:translate = (3, 1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "Open" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1.0, 0), (1.0, 1), (0, 1)] (interpolation = "faceVarying")
+        rel material:binding = </Looks/Plain>
+        double3 xformOp:translate = (-3, -1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "Colored" {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1.0, 0), (1.0, 1), (0, 1)] (interpolation = "faceVarying")
+        color3f[] primvars:displayColor = [(1, 0, 0), (0, 1, 0), (0, 1, 0), (1, 0, 0)] (interpolation = "vertex")
+        double3 xformOp:translate = (-1, -1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "Clamped" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (2.0, 0), (2.0, 1), (0, 1)] (interpolation = "faceVarying")
+        rel material:binding = </Looks/Clamped>
+        double3 xformOp:translate = (1, -1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "Repeated" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (2.0, 0), (2.0, 1), (0, 1)] (interpolation = "faceVarying")
+        rel material:binding = </Looks/Repeated>
+        double3 xformOp:translate = (3, -1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:intensity = 0.5
+        bool inputs:normalize = true
+        float3 xformOp:rotateXYZ = (0, 60, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def DomeLight "Sky"
+    {
+        float inputs:intensity = 0.3
+    }
+}
+
+def Scope "Looks"
+{
+        def Material "Plain"
+        {
+            token outputs:surface.connect = </Looks/Plain/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                float inputs:metallic = 0
+                float inputs:roughness = 0.7
+                color3f inputs:diffuseColor = (0.5, 0.5, 0.5)
+                token outputs:surface
+            }
+
+            def Shader "Uv"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+        }
+        def Material "TiltU"
+        {
+            token outputs:surface.connect = </Looks/TiltU/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                float inputs:metallic = 0
+                float inputs:roughness = 0.7
+                normal3f inputs:normal.connect = </Looks/TiltU/Normal.outputs:rgb>
+                color3f inputs:diffuseColor = (0.5, 0.5, 0.5)
+                token outputs:surface
+            }
+
+            def Shader "Uv"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+
+            def Shader "Normal"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./tilt_u_normal.png@
+                token inputs:sourceColorSpace = "raw"
+                float4 inputs:scale = (2, 2, 2, 1)
+                float4 inputs:bias = (-1, -1, -1, 0)
+                float2 inputs:st.connect = </Looks/TiltU/Uv.outputs:result>
+                float3 outputs:rgb
+            }
+        }
+        def Material "TiltV"
+        {
+            token outputs:surface.connect = </Looks/TiltV/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                float inputs:metallic = 0
+                float inputs:roughness = 0.7
+                normal3f inputs:normal.connect = </Looks/TiltV/Normal.outputs:rgb>
+                color3f inputs:diffuseColor = (0.5, 0.5, 0.5)
+                token outputs:surface
+            }
+
+            def Shader "Uv"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+
+            def Shader "Normal"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./tilt_v_normal.png@
+                token inputs:sourceColorSpace = "raw"
+                float4 inputs:scale = (2, 2, 2, 1)
+                float4 inputs:bias = (-1, -1, -1, 0)
+                float2 inputs:st.connect = </Looks/TiltV/Uv.outputs:result>
+                float3 outputs:rgb
+            }
+        }
+        def Material "Clamped"
+        {
+            token outputs:surface.connect = </Looks/Clamped/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                float inputs:metallic = 0
+                float inputs:roughness = 0.7
+                color3f inputs:diffuseColor.connect = </Looks/Clamped/Color.outputs:rgb>
+                token outputs:surface
+            }
+
+            def Shader "Uv"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+
+            def Shader "Color"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./red_green.png@
+                token inputs:sourceColorSpace = "raw"
+                token inputs:wrapS = "clamp"
+                token inputs:wrapT = "clamp"
+                float2 inputs:st.connect = </Looks/Clamped/Uv.outputs:result>
+                float3 outputs:rgb
+            }
+        }
+        def Material "Repeated"
+        {
+            token outputs:surface.connect = </Looks/Repeated/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                float inputs:metallic = 0
+                float inputs:roughness = 0.7
+                color3f inputs:diffuseColor.connect = </Looks/Repeated/Color.outputs:rgb>
+                token outputs:surface
+            }
+
+            def Shader "Uv"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+
+            def Shader "Color"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./red_green.png@
+                token inputs:sourceColorSpace = "raw"
+                token inputs:wrapS = "repeat"
+                token inputs:wrapT = "repeat"
+                float2 inputs:st.connect = </Looks/Repeated/Uv.outputs:result>
+                float3 outputs:rgb
+            }
+        }
+}

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placement, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM04";
+const MAGIC: &[u8; 8] = b"USDCAM05";
 
 /// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another.
 const DEFAULT_MAX_BYTES: u64 = 3_000_000_000;
@@ -139,12 +139,12 @@ fn read(file: &Path) -> Option<Scene> {
 
 /// A part's corners as its distinct vertices (bit for bit) and an index per corner.
 fn indexed(vertices: &[Vertex]) -> (Vec<Vertex>, Vec<u32>) {
-    let mut at: std::collections::HashMap<[u32; 8], u32> = std::collections::HashMap::new();
+    let mut at: std::collections::HashMap<[u32; 9], u32> = std::collections::HashMap::new();
     let mut distinct = Vec::new();
     let indices = vertices
         .iter()
         .map(|v| {
-            let key: [u32; 8] = bytemuck::cast(*v);
+            let key: [u32; 9] = bytemuck::cast(*v);
             *at.entry(key).or_insert_with(|| {
                 distinct.push(*v);
                 distinct.len() as u32 - 1
