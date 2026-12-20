@@ -74,6 +74,16 @@ Geometry that repeats (a library model placed many times) is stored once and dra
 - **Output**: 4x MSAA, AgX (Blender's "AgX Base sRGB") or Khronos PBR Neutral tone mapping to 8-bit sRGB, depth along the optical axis (f32 meters, or a 16-bit millimeter PNG), and per-pixel body ids.
 - **Lenses**: pinhole intrinsics (fx, fy, cx, cy) and OpenCV distortion (k1, k2, p1, p2, k3, k4, k5, k6), so `plumb_bob` and `rational_polynomial` both work.
 
+## Gaussian splats
+
+Splats are read into `Scene.splats` (one `SplatCloud` per prim, in the prim's world frame), and drawn by the Bevy backend (usdcam 0.2).
+
+- **USD**: a `ParticleField3DGaussianSplat` prim (UsdVol, OpenUSD 26.03). Its float or half `positions`, `orientations`, `scales` (linear), `opacities` (linear), `radiance:sphericalHarmonicsDegree` and `radiance:sphericalHarmonicsCoefficients` are read with the schema's defaults and length rules.
+- **A .ply from USD**: any `Xform` or `Scope` with `asset usdcam:splats = @scene.ply@` brings that 3DGS .ply (binary little-endian: `f_dc_*`, `f_rest_*`, `opacity` as a logit, `scale_*` as logs, `rot_*` real first), placed by the prim's transform. The .ply is watched like a layer for the scene cache.
+- **A .ply alone**: `Stage::open("scene.ply")` gives a stage of just its splats.
+
+The color is 3DGS's: 0.5 plus the harmonics, seen along the ray to the splat in the cloud's own frame (`splat::sh_color`).
+
 ## What it doesn't render (yet)
 
 - `PointInstancer`, `BasisCurves`, `Points`, `Cone`, `NurbsPatch`, subdivision surfaces (drawn as their control mesh), `GeomSubset` materials, skinning (UsdSkel), and time samples (only the default time is drawn).

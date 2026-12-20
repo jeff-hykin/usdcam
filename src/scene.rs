@@ -251,6 +251,140 @@ pub struct Scene {
     pub grade: Grade,
     /// The world's bounds over every drawn part, at rest.
     pub bounds: (Vec3, Vec3),
+    /// Gaussian splat clouds: `ParticleField3DGaussianSplat` prims, and prims whose `usdcam:splats` names a 3DGS .ply.
+    pub splats: Vec<crate::splat::SplatCloud>,
+}
+
+/// A float3 attribute, or its half twin when the float one is empty (the ParticleField schemas author one of each pair).
+fn float3s(prim: &usd::Prim, name: &str) -> Vec<[f32; 3]> {
+    if let Some(v) = prim.attribute(name).get::<Vec<gf::Vec3f>>().ok().flatten().filter(|v| !v.is_empty()) {
+        return v.iter().map(|p| [p.x, p.y, p.z]).collect();
+    }
+    prim.attribute(&format!("{name}h"))
+        .get::<Vec<gf::Vec3h>>()
+        .ok()
+        .flatten()
+        .map(|v| v.iter().map(|p| [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]).collect())
+        .unwrap_or_default()
+}
+
+/// A `ParticleField3DGaussianSplat`'s splats (UsdVol): linear scales and opacities, quaternions, and SH coefficients as 3DGS stores them (the color 0.5 plus their sum). An attribute shorter than the positions is ignored and one longer truncated, as the schema says; what is missing takes the schema's default.
+pub(crate) fn particle_field(prim: &usd::Prim) -> crate::splat::Splats {
+    let positions = float3s(prim, "positions");
+    let n = positions.len();
+    let mut rotations: Vec<[f32; 4]> = prim
+        .attribute("orientations")
+        .get::<Vec<gf::Quatf>>()
+        .ok()
+        .flatten()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().map(|q| [q.w, q.x, q.y, q.z]).collect())
+        .or_else(|| {
+            prim.attribute("orientationsh").get::<Vec<gf::Quath>>().ok().flatten().map(|v| {
+                v.iter().map(|q| [q.w.to_f32(), q.x.to_f32(), q.y.to_f32(), q.z.to_f32()]).collect()
+            })
+        })
+        .unwrap_or_default();
+    for q in &mut rotations {
+        let unit = glam::Quat::from_xyzw(q[1], q[2], q[3], q[0]);
+        let unit = if unit.length_squared() > 0.0 { unit.normalize() } else { glam::Quat::IDENTITY };
+        *q = [unit.w, unit.x, unit.y, unit.z];
+    }
+    let mut scales = float3s(prim, "scales");
+    let mut opacities: Vec<f32> = prim
+        .attribute("opacities")
+        .get::<Vec<f32>>()
+        .ok()
+        .flatten()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            prim.attribute("opacitiesh").get::<Vec<gf::f16>>().ok().flatten().map(|v| v.iter().map(|o| o.to_f32()).collect())
+        })
+        .unwrap_or_default();
+    fn fit<T: Clone>(v: &mut Vec<T>, n: usize, fallback: T) {
+        if v.len() < n {
+            *v = vec![fallback; n];
+        }
+        v.truncate(n);
+    }
+    fit(&mut rotations, n, [1.0, 0.0, 0.0, 0.0]);
+    fit(&mut scales, n, [1.0; 3]);
+    fit(&mut opacities, n, 1.0);
+    let coefficients = float3s(prim, "radiance:sphericalHarmonicsCoefficients");
+    let authored = number(prim, "radiance:sphericalHarmonicsDegree").map_or(3, |d| d.clamp(0.0, 3.0) as u32);
+    // The authored degree (3 when unauthored), else the degree the array's length says, else none: a mid grey.
+    let degree = std::iter::once(authored)
+        .chain((0..=3).rev())
+        .find(|d| n > 0 && coefficients.len() >= n * ((d + 1) * (d + 1)) as usize && (*d == authored || coefficients.len() == n * ((d + 1) * (d + 1)) as usize));
+    let (degree, sh) = match degree {
+        Some(d) => {
+            let mut sh = coefficients;
+            sh.truncate(n * ((d + 1) * (d + 1)) as usize);
+            (d, sh)
+        }
+        None => (0, vec![[0.0; 3]; n]),
+    };
+    crate::splat::Splats { positions, rotations, scales, opacities, degree, sh }
+}
+
+/// The splat cloud a prim brings: a `ParticleField3DGaussianSplat`'s own splats, or the 3DGS .ply its `usdcam:splats` asset names, in the prim's world frame. A .ply read is added to `files`.
+fn splat_cloud(
+    prim: &usd::Prim,
+    kind: &str,
+    placed: glam::Mat4,
+    files: &mut Vec<String>,
+) -> Option<crate::splat::SplatCloud> {
+    let file = prim
+        .attribute("usdcam:splats")
+        .get::<sdf::AssetPath>()
+        .ok()
+        .flatten()
+        .filter(|f| !f.is_empty())
+        .map(|f| f.resolved_path().unwrap_or(f.asset_path()).to_string());
+    let splats = match &file {
+        Some(file) => match crate::splat::Splats::read_ply(file) {
+            Ok(splats) => {
+                files.push(file.clone());
+                splats
+            }
+            Err(error) => {
+                tracing::warn!(%error, prim = %prim.path(), "its splats could not be read");
+                return None;
+            }
+        },
+        None if kind == "ParticleField3DGaussianSplat" => particle_field(prim),
+        None => return None,
+    };
+    (!splats.is_empty()).then(|| crate::splat::SplatCloud { splats: std::sync::Arc::new(splats), transform: placed, file })
+}
+
+impl Scene {
+    /// A stage of splats alone (no meshes or lights): the 3DGS .ply at `path`, unmoved.
+    pub fn of_splats(path: &str) -> Result<Scene, String> {
+        let splats = crate::splat::Splats::read_ply(path)?;
+        let (low, high) = splats.positions.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), p| {
+            (low.min(Vec3::from(*p)), high.max(Vec3::from(*p)))
+        });
+        Ok(Scene {
+            materials: Vec::new(),
+            parts: Vec::new(),
+            meshes: Vec::new(),
+            placements: Vec::new(),
+            lods: Vec::new(),
+            sun: None,
+            dome: None,
+            lamps: Vec::new(),
+            tone_map: None,
+            scene_lamps: None,
+            grade: Grade::default(),
+            bounds: (low, high),
+            splats: vec![crate::splat::SplatCloud {
+                splats: std::sync::Arc::new(splats),
+                transform: glam::Mat4::IDENTITY,
+                file: Some(path.to_string()),
+            }],
+        })
+    }
 }
 
 /// How a gprim's prim path relates to the world's bodies: None when the prim is no body, else the body (and whether it moves).
@@ -1505,6 +1639,7 @@ pub fn load_with_layers(
     let mut settings = None;
     let mut bodies: HashMap<String, Option<(usize, bool, DMat4)>> = HashMap::new();
     let mut hidden = HashMap::new();
+    let (mut splats, mut splat_files) = (Vec::new(), Vec::new());
     for path in &paths {
         let prim = stage.prim(path.clone()).map_err(usd_error)?;
         let kind = prim
@@ -1524,6 +1659,15 @@ pub fn load_with_layers(
             let group = lod_prims.len() as u32;
             lod_prims.push((prim.clone(), selected, names));
             lod_roots.push((here.clone(), group));
+        }
+        if matches!(kind.as_str(), "ParticleField3DGaussianSplat" | "Xform" | "Scope" | "") {
+            if !undrawn(&prim, style, &mut hidden) {
+                let placed = world(&prim)?.as_mat4();
+                splats.extend(splat_cloud(&prim, &kind, placed, &mut splat_files));
+            }
+            if kind == "ParticleField3DGaussianSplat" {
+                continue;
+            }
         }
         match kind.as_str() {
             "RenderSettings" => {
@@ -1835,7 +1979,7 @@ pub fn load_with_layers(
     for lamp in &mut lamps {
         lamp.intensity *= exposure;
     }
-    let layers = stage
+    let layers: Vec<String> = stage
         .layer_identifiers()
         .into_iter()
         .filter_map(|id| {
@@ -1845,6 +1989,7 @@ pub fn load_with_layers(
                 .flatten()
                 .and_then(|layer| layer.resolved_path().map(str::to_string))
         })
+        .chain(splat_files)
         .collect();
     Ok((
         Scene {
@@ -1860,6 +2005,7 @@ pub fn load_with_layers(
             scene_lamps,
             grade,
             bounds: (low, high),
+            splats,
         },
         layers,
     ))
