@@ -62,8 +62,6 @@ pub(crate) struct Lamp {
     pub entity: Entity,
     pub position: glam::Vec3,
     pub peak: f32,
-    /// Its reach unshadowed.
-    pub range: f32,
 }
 
 /// A one-sided lamp's light by direction, for a point light's texture (Bevy's `SequenceHorizontal` cubemap: faces
@@ -571,7 +569,7 @@ pub(crate) fn build(
                 };
                 e.insert(PointLightTexture { image: mask, cubemap_layout: CubemapLayout::SequenceHorizontal });
             }
-            lamps.push(Lamp { entity: e.id(), position: l.position, peak, range });
+            lamps.push(Lamp { entity: e.id(), position: l.position, peak });
         }
     }
     Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight }

@@ -238,7 +238,7 @@ pub struct Night {
     pub lamp_shadows: u32,
     /// `lampShadowSize`: texels on a side of each lamp's shadow map.
     pub lamp_shadow_size: u32,
-    /// `lampShadowRange`: meters from a lamp its shadow reaches.
+    /// Legacy `lampShadowRange`, retained for API/cache compatibility; no longer clamps lamp ranges.
     pub lamp_shadow_range: f32,
     /// `bloom`: how much of the light above the threshold spreads around it (0: none).
     pub bloom: f32,

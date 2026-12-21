@@ -202,9 +202,8 @@ pub(crate) struct Engine {
     /// The lod rule's focal length (the first camera's), threshold and hysteresis.
     lod: (f32, f32, f32),
     environment: Environment,
-    /// How many lamps cast shadows, and how far they reach then.
+    /// How many lamps cast shadows.
     lamp_shadows: usize,
-    lamp_shadow_range: f32,
     /// The splats' sort buffers were in place after the last update, and before the one before it (see `settle_splats`).
     splats_ready: bool,
     splats_settled: bool,
@@ -265,7 +264,7 @@ impl Engine {
         let built = crate::world::build(world, scene, moving, hidden, options);
         let splats = crate::gaussians::spawn(world, scene);
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, lamp_shadows: options.grade.night.lamp_shadows as usize, lamp_shadow_range: options.grade.night.lamp_shadow_range, splats_ready: false, splats_settled: false })
+        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, lamp_shadows: options.grade.night.lamp_shadows as usize, splats_ready: false, splats_settled: false })
     }
 
     /// A camera drawing into `output`'s light target as `options` say; its index.
@@ -422,22 +421,20 @@ impl Engine {
         }
         // The few lamps brightest at the (first) camera cast shadows.
         if let (Some(&(_, eye, _)), true) = (views.first(), self.lamp_shadows > 0) {
-            let mut order: Vec<(f32, Entity, f32)> = self
+            let mut order: Vec<(f32, Entity)> = self
                 .built
                 .lamps
                 .iter()
-                .map(|l| (l.peak / (l.position - eye).length_squared().max(1e-6), l.entity, l.range))
+                .map(|l| (l.peak / (l.position - eye).length_squared().max(1e-6), l.entity))
                 .collect();
             order.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (rank, (_, entity, range)) in order.into_iter().enumerate() {
+            for (rank, (_, entity)) in order.into_iter().enumerate() {
                 let wanted = rank < self.lamp_shadows;
-                // A shadowed lamp reaches lampShadowRange: its shadow map draws what lies within its reach (six
-                // faces, every frame), and the whole stage would cost as much as six more views of it.
-                let reach = if wanted { self.lamp_shadow_range.min(range) } else { range };
+                // Keep the lamp's range fixed: the shadow-range clamp introduced in 0.2.0
+                // triggers intermittent mesh/material corruption on Metal. Full-range shadows cost more draw work.
                 if let Some(mut light) = world.get_mut::<PointLight>(entity) {
-                    if light.shadow_maps_enabled != wanted || light.range != reach {
+                    if light.shadow_maps_enabled != wanted {
                         light.shadow_maps_enabled = wanted;
-                        light.range = reach;
                     }
                 }
             }
