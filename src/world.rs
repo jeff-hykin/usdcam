@@ -27,7 +27,7 @@ use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     camera::primitives::CubemapLayout,
-    light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, GlobalAmbientLight, PointLightShadowMap, PointLightTexture},
+    light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, FogVolume, GlobalAmbientLight, PointLightShadowMap, PointLightTexture, VolumetricLight},
     math::Affine2,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
@@ -62,6 +62,8 @@ pub(crate) struct Lamp {
     pub entity: Entity,
     pub position: glam::Vec3,
     pub peak: f32,
+    /// Its reach unshadowed.
+    pub range: f32,
 }
 
 /// A one-sided lamp's light by direction, for a point light's texture (Bevy's `SequenceHorizontal` cubemap: faces
@@ -522,6 +524,15 @@ pub(crate) fn build(
             ))
             .id()
     });
+    let night = &options.grade.night;
+    if night.volumetric > 0.0 {
+        // The haze fills the stage's bounds.
+        let (low, high) = (vec3(scene.bounds.0), vec3(scene.bounds.1));
+        world.spawn((
+            FogVolume { density_factor: night.volumetric, ..default() },
+            Transform::from_translation((low + high) / 2.0).with_scale((high - low).max(Vec3::ONE)),
+        ));
+    }
     let mut lamps = Vec::new();
     if lamps_on {
         world.insert_resource(PointLightShadowMap { size: options.grade.night.lamp_shadow_size as usize });
@@ -539,6 +550,10 @@ pub(crate) fn build(
             let axis = vec3(l.axis).normalize_or(Vec3::NEG_Z);
             let at = Transform::from_translation(vec3(l.position)).looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z });
             let mut e = world.spawn((PointLight { intensity: lumens, color, range, shadow_maps_enabled: false, ..default() }, at));
+            // Lighting the haze (only while it casts shadows, which Bevy's volumetric light marches through).
+            if options.grade.night.volumetric > 0.0 {
+                e.insert(VolumetricLight);
+            }
             // A one-sided emitter (RectLight, DiskLight) falls off as cos(angle) off its axis, UsdLux shaping narrowing
             // it to a cone: a point light seen through that mask (in the light's frame, its axis -z).
             if !l.omni {
@@ -554,7 +569,7 @@ pub(crate) fn build(
                 };
                 e.insert(PointLightTexture { image: mask, cubemap_layout: CubemapLayout::SequenceHorizontal });
             }
-            lamps.push(Lamp { entity: e.id(), position: l.position, peak });
+            lamps.push(Lamp { entity: e.id(), position: l.position, peak, range });
         }
     }
     Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight }

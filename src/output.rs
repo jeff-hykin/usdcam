@@ -171,13 +171,15 @@ struct Yuv {
     chroma_at: u64,
 }
 
-/// The tone curve's code in the shader: 0 the light clipped at 1 (MuJoCo's), 1 sRGB alone, 2 AgX, 3 Khronos PBR Neutral.
+/// The tone curve's code in the shader: 0 the light clipped at 1 (MuJoCo's), 1 sRGB alone (linear, or after one of Bevy's curves), 2 AgX, 3 Khronos PBR Neutral.
 pub(crate) fn curve(tone_map: Option<&str>) -> f32 {
     match tone_map {
         None => 0.0,
         Some("agx") => 2.0,
         Some("neutral") => 3.0,
         Some("linear" | "none") => 1.0,
+        // Bevy's own curves (render::bevy_tone_map) hand over light already in [0, 1]: sRGB's encoding alone.
+        Some(other) if crate::render::bevy_tone_map(Some(other)).is_some() => 1.0,
         Some(other) => {
             tracing::warn!("{other} tone mapping is not implemented; showing it without a curve");
             1.0

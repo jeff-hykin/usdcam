@@ -252,6 +252,15 @@ pub struct Night {
     pub fog_base: f32,
     /// `fogColor`: the fog's radiance; None: the mean of the dome's sky.
     pub fog_color: Option<Vec3>,
+    /// `volumetric`: the density of a haze filling the stage that the shadowed lamps light (light shafts and halos; 0: none).
+    pub volumetric: f32,
+    /// `exposure`: stops added to the camera's light before the tone curve.
+    pub exposure: f32,
+    /// `autoExposure`: the camera adapts its exposure to the scene's light over frames, as an eye or a video camera does (a streaming camera; one still frame is not adapted).
+    pub auto_exposure: bool,
+    /// `temperature` and `tint`: white balance, warmer (positive) or cooler, and toward magenta (positive) or green.
+    pub temperature: f32,
+    pub tint: f32,
 }
 
 impl Default for Night {
@@ -266,6 +275,11 @@ impl Default for Night {
             fog_falloff: 0.0,
             fog_base: 0.0,
             fog_color: None,
+            volumetric: 0.0,
+            exposure: 0.0,
+            auto_exposure: false,
+            temperature: 0.0,
+            tint: 0.0,
         }
     }
 }
@@ -2081,6 +2095,11 @@ pub fn load_with_layers(
                 fog_falloff: graded("dimos:look:fogFalloff", d.fog_falloff),
                 fog_base: graded("dimos:look:fogBase", d.fog_base),
                 fog_color: settings.as_ref().and_then(|s| color(s, "dimos:look:fogColor")),
+                volumetric: graded("dimos:look:volumetric", d.volumetric),
+                exposure: graded("dimos:look:exposure", d.exposure),
+                auto_exposure: settings.as_ref().and_then(|s| flag(s, "dimos:look:autoExposure")).unwrap_or(d.auto_exposure),
+                temperature: graded("dimos:look:temperature", d.temperature),
+                tint: graded("dimos:look:tint", d.tint),
             }
         },
     };

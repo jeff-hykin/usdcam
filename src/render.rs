@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bevy::{
     anti_alias::smaa::Smaa,
     pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion},
+    light::VolumetricFog,
+    post_process::auto_exposure::AutoExposure,
+    render::view::{ColorGrading, ColorGradingGlobal},
     post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter},
     asset::AssetPath,
     pbr::{generate::RenderEnvironmentMap, ExtendedMaterial, MaterialExtension},
@@ -193,8 +196,9 @@ pub(crate) struct Engine {
     /// The lod rule's focal length (the first camera's), threshold and hysteresis.
     lod: (f32, f32, f32),
     environment: Environment,
-    /// How many lamps cast shadows.
+    /// How many lamps cast shadows, and how far they reach then.
     lamp_shadows: usize,
+    lamp_shadow_range: f32,
     /// The splats' sort buffers were in place after the last update, and before the one before it (see `settle_splats`).
     splats_ready: bool,
     splats_settled: bool,
@@ -255,7 +259,7 @@ impl Engine {
         let built = crate::world::build(world, scene, moving, hidden, options);
         let splats = crate::gaussians::spawn(world, scene);
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, lamp_shadows: options.grade.night.lamp_shadows as usize, splats_ready: false, splats_settled: false })
+        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, lamp_shadows: options.grade.night.lamp_shadows as usize, lamp_shadow_range: options.grade.night.lamp_shadow_range, splats_ready: false, splats_settled: false })
     }
 
     /// A camera drawing into `output`'s light target as `options` say; its index.
@@ -278,8 +282,8 @@ impl Engine {
             RenderTarget::TextureView(handle),
             Projection::custom(PinholeProjection { lens: options.lens, near: options.near }),
             Hdr,
-            // usdcam's own tone curve and grade follow (output.rs); Bevy hands over linear light.
-            Tonemapping::None,
+            // usdcam's own tone curves and grade follow (output.rs) on Bevy's linear light; Bevy's own curves when the look names one.
+            bevy_tone_map(options.tone_map.as_deref()).unwrap_or(Tonemapping::None),
             DebandDither::Disabled,
             // Bevy's exposure is 1 / (1.2 2^ev100): 1 here, usdcam's light as it is.
             Exposure { ev100: -(1.2f32.log2()) },
@@ -311,6 +315,17 @@ impl Engine {
                 falloff: FogFalloff::Exponential { density: night.fog_density },
                 ..default()
             });
+        }
+        if night.volumetric > 0.0 {
+            // The haze the shadowed lamps light (a fog volume over the stage, `world.rs`); no light of its own.
+            camera.insert(VolumetricFog { ambient_intensity: 0.0, ..default() });
+        }
+        camera.insert(ColorGrading {
+            global: ColorGradingGlobal { exposure: night.exposure, temperature: night.temperature, tint: night.tint, ..default() },
+            ..default()
+        });
+        if night.auto_exposure {
+            camera.insert(AutoExposure::default());
         }
         if night.bloom > 0.0 {
             // Added on top of the light (a lamp's glow), not mixed into it (Bevy's energy-conserving default dims what it spreads from).
@@ -396,18 +411,22 @@ impl Engine {
         }
         // The few lamps brightest at the (first) camera cast shadows.
         if let (Some(&(_, eye, _)), true) = (views.first(), self.lamp_shadows > 0) {
-            let mut order: Vec<(f32, Entity)> = self
+            let mut order: Vec<(f32, Entity, f32)> = self
                 .built
                 .lamps
                 .iter()
-                .map(|l| (l.peak / (l.position - eye).length_squared().max(1e-6), l.entity))
+                .map(|l| (l.peak / (l.position - eye).length_squared().max(1e-6), l.entity, l.range))
                 .collect();
             order.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (rank, (_, entity)) in order.into_iter().enumerate() {
+            for (rank, (_, entity, range)) in order.into_iter().enumerate() {
                 let wanted = rank < self.lamp_shadows;
+                // A shadowed lamp reaches lampShadowRange: its shadow map draws what lies within its reach (six
+                // faces, every frame), and the whole stage would cost as much as six more views of it.
+                let reach = if wanted { self.lamp_shadow_range.min(range) } else { range };
                 if let Some(mut light) = world.get_mut::<PointLight>(entity) {
-                    if light.shadow_maps_enabled != wanted {
+                    if light.shadow_maps_enabled != wanted || light.range != reach {
                         light.shadow_maps_enabled = wanted;
+                        light.range = reach;
                     }
                 }
             }
@@ -525,6 +544,19 @@ impl Engine {
 
 /// How many times a frame is drawn again while its pipelines are still being made before it is handed back as it is (a shader that never loads).
 const MAX_REDRAWS: usize = 1000;
+
+/// Bevy's own tone curve a look names, its sRGB encoding left to the output (`output::curve` takes these as linear).
+pub(crate) fn bevy_tone_map(name: Option<&str>) -> Option<Tonemapping> {
+    Some(match name? {
+        "tony_mc_mapface" => Tonemapping::TonyMcMapface,
+        "aces" => Tonemapping::AcesFitted,
+        "blender_filmic" => Tonemapping::BlenderFilmic,
+        "bevy_agx" => Tonemapping::AgX,
+        "reinhard" => Tonemapping::ReinhardLuminance,
+        "somewhat_boring" => Tonemapping::SomewhatBoringDisplayTransform,
+        _ => return None,
+    })
+}
 
 /// A camera pose (eye, optical axes: x right, y down, z forward) as a Bevy transform (it looks down -z, y up).
 fn camera_transform(eye: Vec3, optical: Mat3) -> Transform {
