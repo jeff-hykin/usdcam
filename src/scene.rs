@@ -958,12 +958,13 @@ fn inherited_color(prim: &usd::Prim, name: &str) -> Option<Vec3> {
     None
 }
 
-/// The color a UsdPrimvarReader feeding diffuseColor (directly or as its UsdUVTexture's scale) reads for `gprim`.
+/// The color a UsdPrimvarReader feeding the shader's `input` (directly or as its UsdUVTexture's scale) reads for `gprim`: diffuseColor's tint, or emissiveColor's glow (a car's lamps lit only where its placement sets the primvar).
 fn primvar_tint(
     stage: &usd::Stage,
     shader: &usd::Prim,
     gprim: &usd::Prim,
     outer: Option<&usd::Prim>,
+    input: &str,
 ) -> Option<Vec3> {
     let source = |prim: &usd::Prim, input: &str| {
         let target = prim
@@ -974,7 +975,7 @@ fn primvar_tint(
             .next()?;
         stage.prim(target.prim_path()).ok()
     };
-    let mut reader = source(shader, "inputs:diffuseColor")?;
+    let mut reader = source(shader, input)?;
     if token(&reader, "info:id").as_deref() == Some("UsdUVTexture") {
         reader = source(&reader, "inputs:scale")?;
     }
@@ -1037,9 +1038,12 @@ impl Materials<'_> {
             .and_then(|surface| self.stage.prim(surface.shader.clone()).ok());
         let tint = surface_shader
             .as_ref()
-            .and_then(|shader| primvar_tint(self.stage, shader, prim, self.outer.as_ref()));
+            .and_then(|shader| primvar_tint(self.stage, shader, prim, self.outer.as_ref(), "inputs:diffuseColor"));
+        let glow = surface_shader
+            .as_ref()
+            .and_then(|shader| primvar_tint(self.stage, shader, prim, self.outer.as_ref(), "inputs:emissiveColor"));
         let key = self.prefix.clone() + &match &bound {
-            Some(material) => format!("{} {tint:?}", material.path()),
+            Some(material) => format!("{} {tint:?} {glow:?}", material.path()),
             None => format!("{shown:?} {opacity} {varying}"),
         };
         if let Some(&index) = self.known.get(&key) {
@@ -1125,6 +1129,9 @@ impl Materials<'_> {
                     }
                 }
                 if let Channel::Value(c) = surface.emissive_color {
+                    material.emission = [c.x, c.y, c.z];
+                }
+                if let Some(c) = glow {
                     material.emission = [c.x, c.y, c.z];
                 }
                 if let Some(shader) = &shader {
