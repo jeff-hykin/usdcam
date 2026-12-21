@@ -1,6 +1,6 @@
 [package]
 name = "usdcam"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.97.1"
 description = "Render a USD stage from a camera pose with Bevy, offscreen: RGB, depth and body ids through a pinhole or OpenCV-distorted lens, UsdPreviewSurface materials, UsdLux lights with shadows, bloom, fog, AgX tone mapping, YUV on the GPU"

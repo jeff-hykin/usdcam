@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bevy::{
     anti_alias::smaa::Smaa,
-    pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion},
+    pbr::{ContactShadows, DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion},
     light::VolumetricFog,
     post_process::auto_exposure::AutoExposure,
     render::view::{ColorGrading, ColorGradingGlobal},
@@ -101,7 +101,8 @@ pub enum Format {
     Nv12,
 }
 
-/// A material as it goes on an entity: Bevy's standard one, or with the mesh's baked occlusion (`shaders/baked_ao.wesl`).
+/// A material as it goes on an entity: Bevy's standard one, or with the mesh's baked occlusion and the look's contact
+/// occlusion on its ambient (`shaders/baked_ao.wesl`).
 #[derive(Clone)]
 pub(crate) enum MaterialHandle {
     Standard(Handle<StandardMaterial>),
@@ -109,9 +110,10 @@ pub(crate) enum MaterialHandle {
 }
 
 impl MaterialHandle {
-    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool) -> MaterialHandle {
-        if baked {
-            let extended = ExtendedMaterial { base: material, extension: BakedOcclusion {} };
+    /// `contact`: how much of the ambient a surface loses with something straight above it (0: none).
+    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32) -> MaterialHandle {
+        if baked || contact > 0.0 {
+            let extended = ExtendedMaterial { base: material, extension: BakedOcclusion { contact: bevy::math::Vec4::new(contact, 0.0, 0.0, 0.0) } };
             MaterialHandle::Baked(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().add(extended))
         } else {
             MaterialHandle::Standard(world.resource_mut::<Assets<StandardMaterial>>().add(material))
@@ -126,9 +128,13 @@ impl MaterialHandle {
     }
 }
 
-/// A mesh's `primvars:ao` (its second uv set's x) on the ambient and environment light.
+/// A mesh's `primvars:ao` (its second uv set's x) and the look's contact occlusion on the ambient and environment light.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
-pub(crate) struct BakedOcclusion {}
+pub(crate) struct BakedOcclusion {
+    /// x: how much of the ambient a surface loses with something straight above it.
+    #[uniform(100)]
+    contact: bevy::math::Vec4,
+}
 
 impl MaterialExtension for BakedOcclusion {
     fn fragment_shader() -> ShaderRef {
@@ -299,11 +305,16 @@ impl Engine {
         // Ambient occlusion (Bevy's screen-space AO, its radius the look's) needs one sample a pixel: SMAA smooths the edges then.
         let occlusion = options.grade.occlusion;
         if occlusion.on() {
-            camera.insert((
-                Msaa::Off,
-                Smaa::default(),
-                ScreenSpaceAmbientOcclusion { radius: occlusion.radius.max(1e-3), ..default() },
-            ));
+            camera.insert((Msaa::Off, Smaa::default()));
+            if occlusion.strength > 0.0 {
+                camera.insert(ScreenSpaceAmbientOcclusion { radius: occlusion.radius.max(1e-3), ..default() });
+            }
+            if occlusion.contact > 0.0 {
+                // The contact ray (straight up, `shaders/baked_ao.wesl`) reaches contactDistance. The depth buffer has
+                // no backs: what it passes behind counts as solid as deep as aoRadius, the reach the look gives occluders.
+                let length = occlusion.contact_distance.max(1e-3);
+                camera.insert(ContactShadows { length, thickness: occlusion.radius.max(1e-3), ..default() });
+            }
         } else {
             camera.insert(if options.samples > 1 { Msaa::Sample4 } else { Msaa::Off });
         }

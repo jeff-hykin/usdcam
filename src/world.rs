@@ -310,6 +310,8 @@ fn mesh_of(vertices: &[Vertex], tangents: bool, colors: bool) -> Mesh {
 /// Each material as a Bevy asset, made on first use: plain, or reading its mesh's baked occlusion.
 struct Materials {
     standards: Vec<StandardMaterial>,
+    /// The look's contact occlusion (0: none).
+    contact: f32,
     made: HashMap<(usize, bool), crate::render::MaterialHandle>,
 }
 
@@ -317,7 +319,7 @@ impl Materials {
     fn get(&mut self, world: &mut World, index: usize, baked: bool) -> crate::render::MaterialHandle {
         self.made
             .entry((index, baked))
-            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked))
+            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked, self.contact))
             .clone()
     }
 }
@@ -407,7 +409,7 @@ pub(crate) fn build(
             standard
         })
         .collect();
-    let mut materials = Materials { standards, made: HashMap::new() };
+    let mut materials = Materials { standards, contact: options.grade.occlusion.contact, made: HashMap::new() };
     let drawn = |body: Option<usize>| body.is_none_or(|b| !hidden.contains(&b));
     let carried_by = |body: Option<usize>| body.filter(|b| moving.contains(b));
     let mut carried = Vec::new();

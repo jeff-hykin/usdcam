@@ -74,3 +74,30 @@ fn fog_veils_what_is_far() {
     let far = at(&image, &lens, &pose, [-6.0, 4.0, 0.0]);
     assert!(far > 300, "far ground in fog {far}");
 }
+
+/// The ground just under a slab, over the ground in the open beside it, with the look's contact occlusion and without.
+fn under_over_open(contact: f32, slab_x: f32) -> f32 {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contact.usda");
+    let mut stage = Stage::open(path, &Look::default(), &Default::default()).unwrap();
+    stage.scene.grade.occlusion = usdcam::ao::Occlusion { strength: 0.0, radius: 1.0, contact, contact_distance: 1.5 };
+    // Low and in front, so the ground under each slab's near edge shows.
+    let lens = Lens::from_fovy(640, 480, 60.0);
+    let pose = Pose::look_at([slab_x, -6.0, 1.5], [slab_x, 0.0, 0.2], [0.0, 0.0, 1.0]);
+    let mut look = Look::default();
+    look.samples = 1;
+    let image = Camera::new(&stage, lens.clone(), look).unwrap().render(&pose).unwrap();
+    let under = at(&image, &lens, &pose, [slab_x, -0.3, 0.0]) as f32;
+    let open = at(&image, &lens, &pose, [slab_x + 1.5, -0.3, 0.0]) as f32;
+    under / open.max(1.0)
+}
+
+#[test]
+fn contact_occlusion_darkens_most_where_no_lamp_reaches() {
+    // Contact occlusion takes only ambient light: under the lit slab the lamp still reaches the ground, under the dark
+    // one the faint dome is all the light there is.
+    let (lit_off, lit_on) = (under_over_open(0.0, 0.0), under_over_open(1.0, 0.0));
+    let (dark_off, dark_on) = (under_over_open(0.0, 9.0), under_over_open(1.0, 9.0));
+    let (lit, dark) = (lit_on / lit_off, dark_on / dark_off);
+    assert!(dark < 0.5, "under the dark slab with contact occlusion {dark_on} vs without {dark_off}");
+    assert!(lit > dark + 0.3, "kept under the lit slab {lit} vs under the dark one {dark}");
+}

@@ -1,0 +1,55 @@
+#usda 1.0
+(
+    doc = "Contact occlusion: two slabs 0.5 m over the ground, one under a lamp 3 m up (its light reaches under the slab: the lamp casts no shadow map) and one 9 m off, where only the dome lights the ground."
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    def Plane "Ground"
+    {
+        double width = 40
+        double length = 40
+        color3f[] primvars:displayColor = [(0.5, 0.5, 0.5)]
+    }
+
+    def Cube "Lit"
+    {
+        double size = 1
+        color3f[] primvars:displayColor = [(0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (0, 0, 0.5)
+        double3 xformOp:scale = (1, 1, 0.1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Cube "Dark"
+    {
+        double size = 1
+        color3f[] primvars:displayColor = [(0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (9, 0, 0.5)
+        double3 xformOp:scale = (1, 1, 0.1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def SphereLight "Lamp"
+    {
+        float inputs:intensity = 60
+        bool inputs:normalize = 1
+        float inputs:radius = 0.05
+        double3 xformOp:translate = (0, -1.5, 3)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def DomeLight "Sky"
+    {
+        float inputs:intensity = 1
+    }
+}
+
+def RenderSettings "Settings"
+{
+    custom bool dimos:look:sceneLamps = 1
+    custom float dimos:look:lampShadows = 0
+    custom token dimos:look:toneMap = "linear"
+}
