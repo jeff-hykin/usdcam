@@ -1,0 +1,120 @@
+// Copyright 2026 Dimensional Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The dome as a cubemap, one image for both Bevy's skybox and its generated environment light.
+
+use bevy::{
+    asset::RenderAssetUsages,
+    prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension},
+};
+
+use crate::scene::Scene;
+
+/// The textured dome as a cubemap (half floats, linear, in usdcam's radiance units): its latlong texture above the
+/// horizon (looked up as usdcam 0.1's sky pass did, Hydra Storm's latlong through the dome's world-to-dome rotation),
+/// and below it, when the look layer gives `groundAlbedo`, a ground of that albedo lit by the sky's cosine-weighted
+/// mean, in place of the texture's lower half (often a bright band added to carry ambient light, which shiny
+/// surfaces would otherwise reflect). None without a textured dome.
+/// Also the texture's mean radiance over the whole sphere (each row weighted by the solid angle it spans), the uniform
+/// ambient usdcam 0.1 lit every surface with.
+pub(crate) fn cubemap(world: &mut World, scene: &Scene) -> Option<(Handle<Image>, Vec3)> {
+    let dome = scene.dome.as_ref()?;
+    let (file, dome_from_world) = dome.texture.as_ref()?;
+    let img = match image::open(file) {
+        Ok(img) => img.to_rgb32f(),
+        Err(e) => {
+            tracing::warn!(file, %e, "the dome's texture does not open; its radiance alone lights the stage");
+            return None;
+        }
+    };
+    let (w, h) = img.dimensions();
+    let radiance = Vec3::from_array(dome.radiance.to_array());
+    let rotation = Mat3::from_cols_array(&dome_from_world.to_cols_array());
+    let look = |d: Vec3| -> Vec3 {
+        let v = rotation * d;
+        let u = (v.z.atan2(v.x) + 0.5 * std::f32::consts::PI) / std::f32::consts::TAU;
+        let t = v.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+        let (x, y) = ((u.rem_euclid(1.0) * w as f32) as u32 % w, ((t * h as f32) as u32).min(h - 1));
+        let p = img.get_pixel(x, y);
+        radiance * Vec3::new(p[0], p[1], p[2])
+    };
+    let mut sphere = Vec3::ZERO;
+    let mut solid = 0.0;
+    for y in 0..h {
+        let weight = ((y as f32 + 0.5) / h as f32 * std::f32::consts::PI).sin();
+        for x in 0..w {
+            let p = img.get_pixel(x, y);
+            sphere += Vec3::new(p[0], p[1], p[2]) * weight;
+        }
+        solid += weight * w as f32;
+    }
+    let mean = radiance * sphere / solid.max(1e-6);
+    let albedo = scene.grade.ground_albedo.map(|a| Vec3::from_array(a.to_array()));
+    let ground = albedo.map(|albedo| {
+        // The sky's cosine-weighted mean over the upper hemisphere (what lights a ground facing up), on a grid fine
+        // enough for the texture's own resolution.
+        let (rings, around) = ((h / 4).max(16), (w / 4).max(32));
+        let (mut sum, mut weight) = (Vec3::ZERO, 0.0);
+        for j in 0..rings {
+            for i in 0..around {
+                let theta = (j as f32 + 0.5) / rings as f32 * std::f32::consts::FRAC_PI_2;
+                let phi = (i as f32 + 0.5) / around as f32 * std::f32::consts::TAU;
+                let d = Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos());
+                let wgt = theta.cos() * theta.sin();
+                sum += look(d) * wgt;
+                weight += wgt;
+            }
+        }
+        albedo * sum / weight.max(1e-6)
+    });
+    // A face as many texels across as the latlong has per quarter turn.
+    let size = (w / 4).clamp(16, 1024);
+    let mut data: Vec<u8> = Vec::with_capacity((size * size * 6 * 8) as usize);
+    // wgpu's cube faces: +X, -X, +Y, -Y, +Z, -Z, each seen from the centre with its own (u, v) axes. Bevy's world is y up; the stage's z is.
+    let faces: [(Vec3, Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::NEG_Z, Vec3::NEG_Y),
+        (Vec3::NEG_X, Vec3::Z, Vec3::NEG_Y),
+        (Vec3::Y, Vec3::X, Vec3::Z),
+        (Vec3::NEG_Y, Vec3::X, Vec3::NEG_Z),
+        (Vec3::Z, Vec3::X, Vec3::NEG_Y),
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::NEG_Y),
+    ];
+    for (forward, right, down) in faces {
+        for y in 0..size {
+            for x in 0..size {
+                let (s, t) = ((x as f32 + 0.5) / size as f32 * 2.0 - 1.0, (y as f32 + 0.5) / size as f32 * 2.0 - 1.0);
+                // Bevy samples its cubemaps left-handed (z negated); the world's frame is the stage's (usdcam poses Bevy's camera in it directly).
+                let cube = (forward + right * s + down * t).normalize();
+                let d = Vec3::new(cube.x, cube.y, -cube.z);
+                let c = match ground {
+                    Some(g) if d.z < 0.0 => g,
+                    _ => look(d),
+                };
+                for v in [c.x, c.y, c.z, 1.0] {
+                    data.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                }
+            }
+        }
+    }
+    let mut cube = Image::new(
+        Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba16Float,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    cube.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..default() });
+    Some((world.resource_mut::<Assets<Image>>().add(cube), mean))
+}

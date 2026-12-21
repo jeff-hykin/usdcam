@@ -1,13 +1,13 @@
 [package]
 name = "usdcam"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.88"
-description = "Render a USD stage from a camera pose with wgpu, offscreen: RGB and depth through a pinhole or OpenCV-distorted lens, UsdPreviewSurface materials, UsdLux lights, AgX tone mapping"
+rust-version = "1.97.1"
+description = "Render a USD stage from a camera pose with Bevy, offscreen: RGB, depth and body ids through a pinhole or OpenCV-distorted lens, UsdPreviewSurface materials, UsdLux lights with shadows, bloom, fog, AgX tone mapping, YUV on the GPU"
 license = "Apache-2.0"
 repository = "https://github.com/jeff-hykin/usdcam"
 readme = "README.md"
-keywords = ["usd", "openusd", "render", "wgpu", "camera"]
+keywords = ["usd", "openusd", "render", "bevy", "camera"]
 categories = ["rendering", "graphics", "simulation"]
 exclude = ["tests/out/*", "target/*"]
 
@@ -36,7 +36,33 @@ pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
-wgpu = "25"
+wgpu = "30"
+bevy = { version = "0.20.1", default-features = false, features = [
+    "std",
+    "async_executor",
+    "multi_threaded",
+    "bevy_asset",
+    "bevy_log",
+    "bevy_window",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_post_process",
+    "bevy_anti_alias",
+    "bevy_light",
+    "bevy_camera",
+    "bevy_mesh",
+    "bevy_image",
+    "bevy_shader",
+    "bevy_material",
+    "bevy_color",
+    "bevy_mikktspace",
+    "tonemapping_luts",
+    "smaa_luts",
+    "ktx2",
+    "zstd_rust",
+] }
+bevy_gaussian_splatting = { version = "9.0.1", default-features = false, features = ["planar", "buffer_storage", "sh3", "sort_radix", "io_flexbuffers"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]

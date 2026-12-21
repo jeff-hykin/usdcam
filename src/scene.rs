@@ -67,7 +67,7 @@ impl Vertex {
 }
 
 /// A UsdUVTexture's wrap mode along one axis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default, serde::Serialize, serde::Deserialize)]
 pub enum Wrap {
     #[default]
     Repeat,

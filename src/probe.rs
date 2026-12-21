@@ -118,14 +118,15 @@ impl Probe {
         near: f32,
     ) -> Result<Probe, String> {
         let (width, height) = (lens.width, lens.height);
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -258,8 +259,8 @@ impl Probe {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("probe"),
-            bind_group_layouts: &[&frame_layout, &ids_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&frame_layout), Some(&ids_layout)],
+            immediate_size: 0,
         });
         let positions_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<[f32; 3]>() as u64,
@@ -271,7 +272,7 @@ impl Probe {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32],
         };
-        let make = |vs: &str, fs: &str, buffers: &[wgpu::VertexBufferLayout]| {
+        let make = |vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("probe"),
                 layout: Some(&layout),
@@ -287,8 +288,8 @@ impl Probe {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Greater,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -303,12 +304,12 @@ impl Probe {
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
-        let pipeline = make("vs", "fs", std::slice::from_ref(&positions_layout));
-        let placed_pipeline = make("vs_placed", "fs_placed", &[positions_layout.clone(), placed_layout]);
+        let pipeline = make("vs", "fs", &[Some(positions_layout.clone())]);
+        let placed_pipeline = make("vs_placed", "fs_placed", &[Some(positions_layout), Some(placed_layout)]);
         let size = wgpu::Extent3d {
             width,
             height,
@@ -386,6 +387,7 @@ impl Probe {
                 label: Some("probe"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.out_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -402,6 +404,7 @@ impl Probe {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.frame_bind, &[]);
@@ -440,12 +443,12 @@ impl Probe {
         let slice = self.readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         self.device
-            .poll(wgpu::PollType::Wait)
+            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
             .map_err(|e| e.to_string())?;
         let count = (self.width * self.height) as usize;
         let (mut depth, mut body) = (Vec::with_capacity(count), Vec::with_capacity(count));
         {
-            let data = slice.get_mapped_range();
+            let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
             for line in data
                 .chunks_exact(self.row as usize)
                 .take(self.height as usize)

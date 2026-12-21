@@ -1,0 +1,597 @@
+// Copyright 2026 Dimensional Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! What happens to a camera's linear light after Bevy draws it: the stage's tone curve and grade (usdcam's AgX LUT,
+//! its look's contrast and saturation, vignette and night grade), a distorted lens's resample, YUV 4:2:0 on the GPU,
+//! and the readback ring (two buffers: one frame drawn while the last is read).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use wgpu::util::DeviceExt;
+
+use crate::lut::Agx;
+use crate::render::{Format, Options};
+
+/// The camera's linear light as Bevy leaves it (its HDR target).
+pub(crate) const LIGHT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const SHOWN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ToneUniform {
+    egamut: [[f32; 4]; 3],
+    /// Low stop, high stop, curve, LUT size.
+    range: [f32; 4],
+    /// AgX look contrast and saturation, the vignette's darkening at the corners.
+    grade: [f32; 4],
+    /// The night grade: shadow tint and black point, highlight tint and shadow saturation, grain and the frame's number.
+    night: [[f32; 4]; 3],
+    /// x: 1 when each shown pixel reads the drawn light through the remap (a lens's distortion).
+    remap: [f32; 4],
+}
+
+const TONE: &str = r#"
+struct Tone { egamut: mat3x3<f32>, range: vec4<f32>, grade: vec4<f32>, night: array<vec4<f32>, 3>, remap: vec4<f32> };
+@group(0) @binding(4) var remap: texture_2d<f32>;
+@group(0) @binding(0) var light: texture_2d<f32>;
+@group(0) @binding(1) var lut: texture_3d<f32>;
+@group(0) @binding(2) var lut_sampler: sampler;
+@group(0) @binding(3) var<uniform> tone: Tone;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let xy = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// The sRGB transfer curve IEC 61966-2-1 defines.
+fn srgb(x: vec3<f32>) -> vec3<f32> {
+    let c = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3<f32>(0.0031308));
+}
+
+// Khronos PBR Neutral (KhronosGroup/ToneMapping).
+fn neutral(color: vec3<f32>) -> vec3<f32> {
+    let start = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let low = min(color.r, min(color.g, color.b));
+    let offset = select(0.04, low - 6.25 * low * low, low < 0.08);
+    var c = color - offset;
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < start) { return c; }
+    let span = 1.0 - start;
+    let new_peak = 1.0 - span * span / (peak + span - start);
+    c *= new_peak / peak;
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return mix(c, vec3<f32>(new_peak), g);
+}
+
+// The night grade on the shown image: the darks desaturated and tinted toward the shadow tint, the lights toward the highlight tint, a black point, and grain that changes every frame.
+fn night(shown: vec3<f32>, p: vec2<f32>) -> vec4<f32> {
+    let luma = dot(shown, vec3<f32>(0.2126, 0.7152, 0.0722));
+    var o = vec3<f32>(luma) + mix(tone.night[1].w, 1.0, smoothstep(0.0, 0.5, luma)) * (shown - vec3<f32>(luma));
+    o *= mix(tone.night[0].rgb, tone.night[1].rgb, smoothstep(0.1, 0.9, luma));
+    o = max(o - vec3<f32>(tone.night[0].w), vec3<f32>(0.0)) / (1.0 - tone.night[0].w);
+    let seed = dot(p + vec2<f32>(tone.night[2].y * 37.0, tone.night[2].y * 17.0), vec2<f32>(12.9898, 78.233));
+    o += vec3<f32>(tone.night[2].x * (fract(sin(seed) * 43758.5453) - 0.5));
+    return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+// The drawn light a shown pixel sees: its own texel, or through a distorted lens the drawn pinhole's light at the remap's point (bilinear).
+fn drawn(p: vec2<f32>) -> vec3<f32> {
+    if (tone.remap.x < 0.5) { return textureLoad(light, vec2<i32>(p), 0).rgb; }
+    let limit = vec2<i32>(textureDimensions(light)) - vec2<i32>(1);
+    let at = textureLoad(remap, vec2<i32>(p), 0).xy;
+    let low = clamp(vec2<i32>(floor(at)), vec2<i32>(0), limit);
+    let high = min(low + vec2<i32>(1), limit);
+    let f = clamp(at - floor(at), vec2<f32>(0.0), vec2<f32>(1.0));
+    let top = mix(textureLoad(light, low, 0).rgb, textureLoad(light, vec2<i32>(high.x, low.y), 0).rgb, f.x);
+    let bottom = mix(textureLoad(light, vec2<i32>(low.x, high.y), 0).rgb, textureLoad(light, high, 0).rgb, f.x);
+    return mix(top, bottom, f.y);
+}
+
+@fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    // A vignette: the light falls off as the squared distance from the middle, by `grade.z` at the corners.
+    let size = vec2<f32>(textureDimensions(light));
+    let off = (p.xy - 0.5 * size) / (0.5 * size);
+    let c = drawn(p.xy) * (1.0 - tone.grade.z * 0.5 * dot(off, off));
+    let curve = tone.range.z;
+    // No curve: the light clipped at 1, as MuJoCo writes it.
+    if (curve < 0.5) { return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
+    if (curve < 1.5) { return night(srgb(c), p.xy); }
+    if (curve > 2.5) { return night(srgb(neutral(c)), p.xy); }
+    // AgX: Linear Rec.709 -> E-Gamut, the lg2 allocation, the LUT, then Rec.1886's 2.4 power to sRGB.
+    let low = tone.range.x;
+    let high = tone.range.y;
+    let stops = log2(max(tone.egamut * c, vec3<f32>(exp2(low))));
+    var encoded = clamp((stops - low) / (high - low), vec3<f32>(0.0), vec3<f32>(1.0));
+    // An AgX look in its log encoding (Blender's log-style grading): contrast about middle grey, then saturation.
+    let pivot = (log2(0.18) - low) / (high - low);
+    encoded = clamp(vec3<f32>(pivot) + tone.grade.x * (encoded - vec3<f32>(pivot)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = dot(encoded, vec3<f32>(0.2126, 0.7152, 0.0722));
+    encoded = clamp(vec3<f32>(luma) + tone.grade.y * (encoded - vec3<f32>(luma)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let n = tone.range.w;
+    let at = (encoded * (n - 1.0) + 0.5) / n;
+    // The LUT's red runs slowest, so it is the texture's depth.
+    let code = textureSampleLevel(lut, lut_sampler, vec3<f32>(at.b, at.g, at.r), 0.0).rgb;
+    return night(srgb(pow(clamp(code, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4))), p.xy);
+}
+"#;
+
+const YUV: &str = r#"
+@group(0) @binding(0) var shown: texture_2d<f32>;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let xy = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn rgb(at: vec2<i32>) -> vec3<f32> {
+    return floor(textureLoad(shown, at, 0).rgb * 255.0 + 0.5);
+}
+
+@fragment fn luma(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = rgb(vec2<i32>(p.xy));
+    let y = floor(0.2578125 * c.r + 0.50390625 * c.g + 0.09765625 * c.b + 16.0);
+    return vec4<f32>(y / 255.0, 0.0, 0.0, 1.0);
+}
+
+@fragment fn chroma(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(p.xy) * 2;
+    let c = (rgb(at) + rgb(at + vec2<i32>(1, 0)) + rgb(at + vec2<i32>(0, 1)) + rgb(at + vec2<i32>(1, 1))) / 4.0;
+    let u = floor(-0.1484375 * c.r - 0.2890625 * c.g + 0.4375 * c.b + 128.0);
+    let v = floor(0.4375 * c.r - 0.3671875 * c.g - 0.0703125 * c.b + 128.0);
+    return vec4<f32>(u / 255.0, v / 255.0, 0.0, 1.0);
+}
+"#;
+
+/// The YUV conversion's targets and passes.
+struct Yuv {
+    luma: wgpu::Texture,
+    chroma: wgpu::Texture,
+    luma_view: wgpu::TextureView,
+    chroma_view: wgpu::TextureView,
+    luma_pipeline: wgpu::RenderPipeline,
+    chroma_pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    /// Bytes a row of each plane takes in the readback buffer, and where the chroma plane starts.
+    luma_row: u32,
+    chroma_row: u32,
+    chroma_at: u64,
+}
+
+/// The tone curve's code in the shader: 0 the light clipped at 1 (MuJoCo's), 1 sRGB alone, 2 AgX, 3 Khronos PBR Neutral.
+pub(crate) fn curve(tone_map: Option<&str>) -> f32 {
+    match tone_map {
+        None => 0.0,
+        Some("agx") => 2.0,
+        Some("neutral") => 3.0,
+        Some("linear" | "none") => 1.0,
+        Some(other) => {
+            tracing::warn!("{other} tone mapping is not implemented; showing it without a curve");
+            1.0
+        }
+    }
+}
+
+/// A value in [0, 65504] (half's largest) as IEEE half-float bits.
+fn half(value: f32) -> u16 {
+    half::f16::from_f32(value.clamp(0.0, 65504.0)).to_bits()
+}
+
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType, dimension: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture { sample_type, view_dimension: dimension, multisampled: false },
+        count: None,
+    }
+}
+
+fn aligned(bytes: u32) -> u32 {
+    bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+}
+
+fn fullscreen(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// One camera's output: the target Bevy draws its light into, and everything from there to the bytes handed back.
+pub(crate) struct Output {
+    /// Bevy's target: the drawn pinhole's linear light.
+    pub light: wgpu::Texture,
+    tone: ToneUniform,
+    tone_buffer: wgpu::Buffer,
+    tone_pipeline: wgpu::RenderPipeline,
+    tone_bind: wgpu::BindGroup,
+    shown: wgpu::Texture,
+    shown_view: wgpu::TextureView,
+    yuv: Option<Yuv>,
+    format: Format,
+    /// The image handed back (the lens's, after any remap).
+    pub size: (u32, u32),
+    row: u32,
+    readback: Vec<wgpu::Buffer>,
+    ready: Vec<Arc<AtomicBool>>,
+    submissions: Vec<Option<wgpu::SubmissionIndex>>,
+    next: usize,
+}
+
+impl Output {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, agx: &Agx, options: &Options) -> Result<Output, String> {
+        let drawn = (options.lens.width, options.lens.height);
+        let size = options.remap.as_ref().map_or(drawn, |r| r.size());
+        if options.format != Format::Rgb && (size.0 % 2 != 0 || size.1 % 2 != 0) {
+            return Err(format!("a YUV 4:2:0 image is an even size, not {}x{}", size.0, size.1));
+        }
+        let light = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("light"),
+            size: wgpu::Extent3d { width: drawn.0, height: drawn.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: LIGHT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let lut = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("agx"),
+                size: wgpu::Extent3d { width: agx.size, height: agx.size, depth_or_array_layers: agx.size },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                // Half floats: filterable on every backend, and finer than the LUT's 16-bit code values need near 1.
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(
+                &agx.lut
+                    .iter()
+                    .map(|c| c.map(|v| half(v.clamp(0.0, 1.0))))
+                    .map(|[r, g, b]| [r, g, b, half(1.0)])
+                    .collect::<Vec<[u16; 4]>>(),
+            ),
+        );
+        let lut_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let column = |j: usize| [agx.rec709_to_egamut[0][j], agx.rec709_to_egamut[1][j], agx.rec709_to_egamut[2][j], 0.0];
+        let g = &options.grade;
+        let tone = ToneUniform {
+            egamut: [column(0), column(1), column(2)],
+            range: [agx.log2_range[0], agx.log2_range[1], curve(options.tone_map.as_deref()), agx.size as f32],
+            grade: [g.contrast, g.saturation, g.vignette, 0.0],
+            night: [
+                g.shadow_tint.extend(g.black_point).to_array(),
+                g.highlight_tint.extend(g.shadow_saturation).to_array(),
+                [g.grain, 0.0, 0.0, 0.0],
+            ],
+            remap: [if options.remap.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        };
+        let tone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tone"),
+            contents: bytemuck::bytes_of(&tone),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let unfiltered = wgpu::TextureSampleType::Float { filterable: false };
+        let tone_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tone"),
+            entries: &[
+                texture_entry(0, unfiltered, wgpu::TextureViewDimension::D2),
+                texture_entry(1, wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                texture_entry(4, unfiltered, wgpu::TextureViewDimension::D2),
+            ],
+        });
+        let tone_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tone"), source: wgpu::ShaderSource::Wgsl(TONE.into()) });
+        let tone_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tone"),
+            bind_group_layouts: &[Some(&tone_layout)],
+            immediate_size: 0,
+        });
+        let tone_pipeline = fullscreen(device, "tone", &tone_pipeline_layout, &tone_module, "fs", SHOWN);
+        let shown = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shown"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHOWN,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        // Where each shown pixel reads the drawn light: the lens's distortion, or a 1x1 stand-in when there is none.
+        let (remap_size, remap_data): ((u32, u32), Vec<[f32; 2]>) = match &options.remap {
+            Some(r) => (r.size(), r.points().to_vec()),
+            None => ((1, 1), vec![[0.0, 0.0]]),
+        };
+        let remap_view = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("remap"),
+                    size: wgpu::Extent3d { width: remap_size.0, height: remap_size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rg32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                bytemuck::cast_slice(&remap_data),
+            )
+            .create_view(&Default::default());
+        let shown_view = shown.create_view(&Default::default());
+        let row = aligned(size.0 * 4);
+        let yuv = (options.format != Format::Rgb).then(|| {
+            let plane = |label, format, size: (u32, u32)| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+            };
+            let luma = plane("luma", wgpu::TextureFormat::R8Unorm, size);
+            let chroma = plane("chroma", wgpu::TextureFormat::Rg8Unorm, (size.0 / 2, size.1 / 2));
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("yuv"), source: wgpu::ShaderSource::Wgsl(YUV.into()) });
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("yuv"),
+                entries: &[texture_entry(0, unfiltered, wgpu::TextureViewDimension::D2)],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("yuv"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("yuv"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&shown_view) }],
+            });
+            let (luma_row, chroma_row) = (aligned(size.0), aligned(size.0));
+            Yuv {
+                luma_view: luma.create_view(&Default::default()),
+                chroma_view: chroma.create_view(&Default::default()),
+                luma,
+                chroma,
+                luma_pipeline: fullscreen(device, "luma", &pipeline_layout, &module, "luma", wgpu::TextureFormat::R8Unorm),
+                chroma_pipeline: fullscreen(device, "chroma", &pipeline_layout, &module, "chroma", wgpu::TextureFormat::Rg8Unorm),
+                bind,
+                luma_row,
+                chroma_row,
+                chroma_at: u64::from(luma_row) * u64::from(size.1),
+            }
+        });
+        let readback_size = match &yuv {
+            Some(y) => y.chroma_at + u64::from(y.chroma_row) * u64::from(size.1 / 2),
+            None => u64::from(row) * u64::from(size.1),
+        };
+        let readback: Vec<wgpu::Buffer> = (0..2)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("readback"),
+                    size: readback_size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let light_view = light.create_view(&Default::default());
+        let lut_view = lut.create_view(&Default::default());
+        let tone_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tone"),
+            layout: &tone_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&light_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lut_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&lut_sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: tone_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&remap_view) },
+            ],
+        });
+        Ok(Output {
+            light,
+            tone,
+            tone_buffer,
+            tone_pipeline,
+            tone_bind,
+            shown,
+            shown_view,
+            yuv,
+            format: options.format,
+            size,
+            row,
+            ready: (0..readback.len()).map(|_| Arc::new(AtomicBool::new(false))).collect(),
+            submissions: vec![None; readback.len()],
+            readback,
+            next: 0,
+        })
+    }
+
+    /// Record the tone pass (and YUV), ending with the copy into the next readback buffer, whose index it returns.
+    pub(crate) fn encode(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) -> usize {
+        if self.tone.night[2][0] > 0.0 {
+            self.tone.night[2][1] = (self.tone.night[2][1] + 1.0) % 1024.0;
+            queue.write_buffer(&self.tone_buffer, 0, bytemuck::bytes_of(&self.tone));
+        }
+        let pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bind: &wgpu::BindGroup| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("output"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        };
+        pass(encoder, &self.shown_view, &self.tone_pipeline, &self.tone_bind);
+        let (width, height) = self.size;
+        let at = self.next;
+        self.next = (self.next + 1) % self.readback.len();
+        if let Some(yuv) = &self.yuv {
+            pass(encoder, &yuv.luma_view, &yuv.luma_pipeline, &yuv.bind);
+            pass(encoder, &yuv.chroma_view, &yuv.chroma_pipeline, &yuv.bind);
+            for (texture, offset, row, size) in [
+                (&yuv.luma, 0, yuv.luma_row, (width, height)),
+                (&yuv.chroma, yuv.chroma_at, yuv.chroma_row, (width / 2, height / 2)),
+            ] {
+                encoder.copy_texture_to_buffer(
+                    texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.readback[at],
+                        layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: Some(size.1) },
+                    },
+                    wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                );
+            }
+            return at;
+        }
+        encoder.copy_texture_to_buffer(
+            self.shown.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback[at],
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.row), rows_per_image: Some(height) },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        at
+    }
+
+    /// Readback buffer `at`'s frame went out in `index`: ask for it to be mapped once the GPU is done with it.
+    pub(crate) fn submitted(&mut self, at: usize, index: wgpu::SubmissionIndex) {
+        self.submissions[at] = Some(index);
+        let ready = Arc::clone(&self.ready[at]);
+        ready.store(false, Ordering::Release);
+        self.readback[at].slice(..).map_async(wgpu::MapMode::Read, move |_| ready.store(true, Ordering::Release));
+    }
+
+    /// Wait for readback buffer `at`'s frame alone (not frames submitted after it), until it is mapped.
+    pub(crate) fn wait(&self, device: &wgpu::Device, at: usize) -> Result<(), String> {
+        if let Some(index) = &self.submissions[at] {
+            device
+                .poll(wgpu::PollType::Wait { submission_index: Some(index.clone()), timeout: None })
+                .map_err(|e| e.to_string())?;
+        }
+        while !self.ready[at].load(Ordering::Acquire) {
+            device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The mapped readback buffer `at` into `out` (packed RGB, or the YUV planes; resized, reused), and unmapped.
+    pub(crate) fn take(&mut self, at: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        let (width, height) = self.size;
+        let buffer = &self.readback[at];
+        if let Some(yuv) = &self.yuv {
+            let (w, h) = (width as usize, height as usize);
+            let (half_w, half_h) = (w / 2, h / 2);
+            out.resize(w * h + 2 * half_w * half_h, 0);
+            {
+                let data = buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+                let (luma_plane, chroma_out) = out.split_at_mut(w * h);
+                for (line, row) in data.chunks(yuv.luma_row as usize).take(h).zip(luma_plane.chunks_exact_mut(w)) {
+                    row.copy_from_slice(&line[..w]);
+                }
+                let chroma = &data[yuv.chroma_at as usize..];
+                match self.format {
+                    Format::Nv12 => {
+                        for (line, row) in chroma.chunks(yuv.chroma_row as usize).take(half_h).zip(chroma_out.chunks_exact_mut(2 * half_w)) {
+                            row.copy_from_slice(&line[..2 * half_w]);
+                        }
+                    }
+                    _ => {
+                        let (u_plane, v_plane) = chroma_out.split_at_mut(half_w * half_h);
+                        for ((line, u), v) in chroma
+                            .chunks(yuv.chroma_row as usize)
+                            .take(half_h)
+                            .zip(u_plane.chunks_exact_mut(half_w))
+                            .zip(v_plane.chunks_exact_mut(half_w))
+                        {
+                            for ((pair, u), v) in line.as_chunks::<2>().0.iter().zip(u.iter_mut()).zip(v.iter_mut()) {
+                                *u = pair[0];
+                                *v = pair[1];
+                            }
+                        }
+                    }
+                }
+            }
+            buffer.unmap();
+            return Ok(());
+        }
+        out.resize((width * height * 3) as usize, 0);
+        {
+            let data = buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+            for (line, row) in data.chunks_exact(self.row as usize).take(height as usize).zip(out.chunks_exact_mut((width * 3) as usize)) {
+                for (pixel, to) in line.as_chunks::<4>().0.iter().zip(row.as_chunks_mut::<3>().0) {
+                    *to = [pixel[0], pixel[1], pixel[2]];
+                }
+            }
+        }
+        buffer.unmap();
+        Ok(())
+    }
+}

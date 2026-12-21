@@ -1,4 +1,4 @@
-//! usdcam: render a USD stage from a camera pose with wgpu, offscreen (Metal, Vulkan, GL; Mesa's lavapipe without a GPU). RGB, depth and per-pixel body ids, through a pinhole or an OpenCV-distorted lens.
+//! usdcam: render a USD stage from a camera pose with Bevy, offscreen (Metal, Vulkan, DX12, GL). RGB, depth and per-pixel body ids, through a pinhole or an OpenCV-distorted lens.
 //!
 //! ```no_run
 //! use usdcam::{Camera, Lens, Look, Pose, Stage};
@@ -29,13 +29,17 @@ pub use glam;
 
 pub mod ao;
 pub mod cache;
+pub mod gaussians;
 pub mod lens;
 pub mod look;
 pub mod lut;
+mod output;
 pub mod probe;
 pub mod render;
 pub mod scene;
+mod sky;
 pub mod splat;
+mod world;
 
 pub use lens::{Lens, Pinhole};
 pub use look::{Headlight, Look, ToneMap};
@@ -278,7 +282,7 @@ impl<'s> Camera<'s> {
     }
 }
 
-/// Several cameras on one stage drawn together: one command buffer and one submit for all of them, then each one's readback. Each camera keeps its own view state (culling, occlusion history, readback), so no view sees another's.
+/// Several cameras on one stage drawn together: one Bevy update and one submit for all of them, then each one's readback. Each camera keeps its own view state (culling, readback), so no view sees another's.
 pub struct Rig<'s> {
     pub cameras: Vec<Camera<'s>>,
     pending: Option<Vec<usize>>,
@@ -291,34 +295,18 @@ impl<'s> Rig<'s> {
     }
 
     fn submit(&mut self, poses: &[Pose]) -> Result<Vec<usize>, String> {
-        let (device, queue) = {
-            let first = self.cameras.first().ok_or("a rig with no cameras")?;
-            (first.renderer.device().clone(), first.renderer.queue().clone())
-        };
         if poses.len() != self.cameras.len() {
             return Err(format!("{} poses for {} cameras", poses.len(), self.cameras.len()));
         }
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let at: Vec<usize> = self
-            .cameras
-            .iter_mut()
-            .zip(poses)
-            .map(|(camera, pose)| {
-                camera.renderer.encode(&mut encoder, pose.eye, pose.optical, &camera.poses)
-            })
-            .collect();
-        let submitted = queue.submit([encoder.finish()]);
-        for (camera, &at) in self.cameras.iter_mut().zip(&at) {
-            camera.renderer.submitted(at, submitted.clone());
-            camera.renderer.map(at);
-        }
-        Ok(at)
+        let views: Vec<(Vec3, Mat3)> = poses.iter().map(|p| (p.eye, p.optical)).collect();
+        let bodies = self.cameras.first().map(|c| c.poses.clone()).unwrap_or_default();
+        let mut renderers: Vec<&mut render::Renderer> = self.cameras.iter_mut().map(|c| &mut c.renderer).collect();
+        render::Renderer::submit(&mut renderers, &views, &bodies)
     }
 
     fn collect(&mut self, at: &[usize], images: &mut [Vec<u8>]) -> Result<(), String> {
         for ((camera, &at), rgb) in self.cameras.iter_mut().zip(at).zip(images.iter_mut()) {
-            camera.renderer.wait(at)?;
-            camera.renderer.take(at, rgb)?;
+            camera.renderer.collect(at, rgb)?;
         }
         Ok(())
     }
