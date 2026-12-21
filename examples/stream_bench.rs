@@ -27,7 +27,9 @@ fn main() -> Result<(), String> {
     if let Ok(samples) = std::env::var("SAMPLES") {
         look.samples = samples.parse().map_err(|_| "SAMPLES")?;
     }
+    let opened = Instant::now();
     let stage = Stage::open(&args[1], &look, &Default::default())?;
+    let scene_seconds = opened.elapsed().as_secs_f64();
     let mut lens = Lens {
         pinhole: Pinhole { width: 1920, height: 1080, fx: 919.2276, fy: 919.1364, cx: 969.6527, cy: 549.2398 },
         distortion: vec![-0.032877057790756226, 0.035838861018419266, 0.00036155316047370434, 0.0004377869772724807, -0.012687630951404572],
@@ -43,6 +45,10 @@ fn main() -> Result<(), String> {
     }
     all.insert(0, first);
     let mut rig = Rig::new(all);
+    // The first frame (everything uploaded, every pipeline made) counts toward loading, not the frame times.
+    let warm: Vec<Pose> = (0..cameras).map(|_| poses[0]).collect();
+    rig.render(&warm)?;
+    let ready_seconds = opened.elapsed().as_secs_f64();
     let mut images = vec![Vec::new(); cameras];
     let mut times = Vec::new();
     let started = Instant::now();
@@ -71,7 +77,7 @@ fn main() -> Result<(), String> {
     let mut warm = times[10..].to_vec();
     warm.sort_by(f64::total_cmp);
     println!(
-        "{} camera(s) 1920x1080 {} {} samples={}: {:.1} fps per camera, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
+        "{} camera(s) 1920x1080 {} {} samples={}: {:.1} fps per camera, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms; scene {:.1} s, first frame at {:.1} s",
         cameras,
         if lens.distorted() { "distorted" } else { "pinhole" },
         if pipelined { "pipelined" } else { "sync" },
@@ -79,7 +85,9 @@ fn main() -> Result<(), String> {
         frames as f64 / wall,
         percentile(&warm, 0.5),
         percentile(&warm, 0.99),
-        warm[warm.len() - 1]
+        warm[warm.len() - 1],
+        scene_seconds,
+        ready_seconds
     );
     Ok(())
 }
