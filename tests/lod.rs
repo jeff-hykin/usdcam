@@ -59,3 +59,45 @@ fn a_look_the_stage_rebinds_draws_its_coarser_variants_with_the_stages_material(
     let [.., body, tyre] = colors(1.0e6);
     assert!(blue(body) && blue(tyre), "the coarser variant: all the stage's blue: {body:?} {tyre:?}");
 }
+
+/// lod_moving.usda drawn with its Agent a moving body posed at `agent` (world from body), seen from `eye` looking at `target`.
+fn moving(agent: usdcam::glam::Mat4, eye: [f32; 3], target: [f32; 3]) -> Vec<u8> {
+    use std::collections::{BTreeSet, HashMap};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lod_moving.usda");
+    let style = Default::default();
+    let body_of = |p: &str| (p == "/World/Agent").then_some((0, true));
+    let scene = usdcam::scene::load(path, &body_of, true, 4.0, &style).unwrap();
+    let lens = Lens::from_fovy(320, 240, 60.0);
+    let options = Look::default().options(&scene, lens.pinhole.clone(), &style);
+    let mut renderer =
+        usdcam::render::Renderer::new(&scene, &[0].into(), &BTreeSet::new(), &usdcam::Agx::builtin(), options).unwrap();
+    let view = Pose::look_at(eye, target, [0.0, 0.0, 1.0]);
+    renderer.render(view.eye, view.optical, &HashMap::from([(0, agent)])).unwrap()
+}
+
+fn count(image: &[u8], keep: fn([u8; 3]) -> bool) -> usize {
+    image.chunks_exact(3).filter(|p| keep([p[0], p[1], p[2]])).count()
+}
+
+fn green(c: [u8; 3]) -> bool {
+    c[1] > 60 && u16::from(c[1]) > 3 * u16::from(c[0].max(c[2]).max(10))
+}
+
+#[test]
+fn a_moving_body_changes_level_by_where_it_is_posed() {
+    use usdcam::glam::{Mat4, Vec3};
+    // authored 100 m out, posed 3 m from the camera: drawn as near (the most detailed level)
+    let near = moving(Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)), [-3.0, 0.0, 0.5], [0.0, 0.0, 0.5]);
+    assert!(count(&near, green) > 1000 && count(&near, red) < 50, "near: green {} red {}", count(&near, green), count(&near, red));
+    // posed far away: the coarser level
+    let far = moving(Mat4::from_translation(Vec3::new(40.0, 0.0, 0.0)), [-3.0, 0.0, 0.5], [40.0, 0.0, 0.5]);
+    assert!(count(&far, red) > 0 && count(&far, green) == 0, "far: green {} red {}", count(&far, green), count(&far, red));
+}
+
+#[test]
+fn an_extents_hint_sizes_its_lod_prim() {
+    use usdcam::glam::{Mat4, Vec3};
+    // Hinted, 25 m away, is a few pixels across, but its hint makes it 200 m across: the most detailed level
+    let image = moving(Mat4::from_translation(Vec3::new(1000.0, 0.0, 0.0)), [0.0, 75.0, 0.5], [0.0, 100.0, 0.5]);
+    assert!(count(&image, green) > 0 && count(&image, red) == 0, "green {} red {}", count(&image, green), count(&image, red));
+}

@@ -156,10 +156,13 @@ pub struct Placement {
 /// A prim with a `lod` variant set: each of its variants is a level, drawn by how large the prim looks.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LodGroup {
-    /// The bounding sphere of its most detailed level, in the world.
+    /// The bounding sphere of its most detailed level, in the world (in its body's frame when a body carries it).
     pub center: Vec3,
     pub radius: f32,
     pub levels: u8,
+    /// The body that carries it (a moving agent's look): its size on screen is judged where that body is posed.
+    #[serde(default)]
+    pub body: Option<usize>,
 }
 
 /// Triangles of one material, in the frame of the body that carries them (the world's when none moves them).
@@ -1352,6 +1355,7 @@ impl Gather {
             .collect();
         placements.retain(|p| p.lod.is_none_or(|(group, level)| rank[group as usize].contains_key(&level)));
         let mut bounds = vec![(Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)); groups];
+        let mut carriers: Vec<Option<usize>> = vec![None; groups];
         for p in &mut placements {
             if let Some((group, level)) = p.lod.as_mut() {
                 *level = rank[*group as usize].get(level).copied().unwrap_or(0);
@@ -1365,15 +1369,18 @@ impl Gather {
             if let Some((group, 0)) = p.lod {
                 let b = &mut bounds[group as usize];
                 *b = (b.0.min(l), b.1.max(h));
+                carriers[group as usize] = p.body;
             }
         }
         let lods = bounds
             .iter()
             .zip(&rank)
-            .map(|(&(l, h), levels)| LodGroup {
+            .zip(&carriers)
+            .map(|((&(l, h), levels), &body)| LodGroup {
                 center: (l + h) / 2.0,
                 radius: ((h - l).length() / 2.0).max(0.0),
                 levels: levels.len().max(1) as u8,
+                body,
             })
             .collect();
         // A group with one level has nothing to choose between.
@@ -1803,7 +1810,18 @@ pub fn load_with_layers(
         .iter()
         .map(|(_, selected, names)| names.iter().position(|n| n == selected).unwrap_or(0) as u8)
         .collect();
-    let (parts, meshes, placements, lods) = gather.finish(&authored, &mut low, &mut high);
+    let (parts, meshes, placements, mut lods) = gather.finish(&authored, &mut low, &mut high);
+    // A lod prim's authored extentsHint sizes it in place of its own geometry: the parts of one model on bodies of
+    // their own (a walker's limbs) that each hint the whole model's extent change level together.
+    for ((root, _, _), group) in lod_prims.iter().zip(lods.iter_mut()) {
+        let hint = root.attribute("extentsHint").get::<Vec<gf::Vec3f>>().ok().flatten().filter(|v| v.len() >= 2);
+        if let Some(v) = hint {
+            let size = (Vec3::new(v[1].x, v[1].y, v[1].z) - Vec3::new(v[0].x, v[0].y, v[0].z)).length() / 2.0;
+            let m = world(root)?;
+            let scale = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+            group.radius = size * scale as f32;
+        }
+    }
     let (tone_map, exposure) = settings
         .as_ref()
         .map_or((None, 1.0), |s| (tone_map(s), exposure_scale(&stage, s)));
