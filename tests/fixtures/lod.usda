@@ -1,0 +1,59 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    doc = "Two placements of lod_model.usda. Painted inherits a look class and is painted red through primvars:body_color (as a traffic car is): its coarser variant keeps its own materials. Rebound is bound by the stage to a blue material outside the model: its coarser variant, read alone, has no such binding, so it is drawn with that one."
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    class "car_look"
+    {
+        def Xform "model" (
+            prepend references = @./lod_model.usda@
+        )
+        {
+        }
+    }
+
+    def Xform "Painted" (
+        prepend inherits = </World/car_look>
+    )
+    {
+        color3f primvars:body_color = (0.8, 0.05, 0.05)
+        double3 xformOp:translate = (-1.5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Xform "Rebound" (
+        prepend references = @./lod_model.usda@
+    )
+    {
+        double3 xformOp:translate = (1.5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        over "high"
+        {
+            over "body"
+            {
+                rel material:binding = </World/Looks/Blue>
+            }
+        }
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Blue"
+        {
+            token outputs:surface.connect = </World/Looks/Blue/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.05, 0.1, 0.8)
+                token outputs:surface
+            }
+        }
+    }
+}

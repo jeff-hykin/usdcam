@@ -14,7 +14,7 @@
 
 //! What a camera draws of a composed USD stage, read with openusd (no pxr): its drawn gprims as triangles with their UsdPreviewSurface materials, each on the body that carries it, and its lights in the units lights.py gives MuJoCo.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{PI, TAU};
 
 use glam::{DMat4, DVec3, Mat3, Vec2, Vec3};
@@ -162,10 +162,13 @@ pub struct Placement {
 /// A prim with a `lod` variant set: each of its variants is a level, drawn by how large the prim looks.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LodGroup {
-    /// The bounding sphere of its most detailed level, in the world.
+    /// The bounding sphere of its most detailed level, in the world (in its body's frame when a body carries it).
     pub center: Vec3,
     pub radius: f32,
     pub levels: u8,
+    /// The body that carries it (a moving agent's look): its size on screen is judged where that body is posed.
+    #[serde(default)]
+    pub body: Option<usize>,
 }
 
 /// Triangles of one material, in the frame of the body that carries them (the world's when none moves them).
@@ -936,6 +939,8 @@ struct Materials<'a> {
     textures: bool,
     known: HashMap<String, usize>,
     list: Vec<Material>,
+    /// Each material's bound material prim, by its index in `list` (none for a displayColor).
+    bound: HashMap<usize, sdf::Path>,
     /// Each bound material's UsdPreviewSurface, read once (reading one resolves its texture's asset path on disk).
     surfaces: HashMap<sdf::Path, Option<ReadPreviewSurface>>,
 }
@@ -1102,6 +1107,9 @@ impl Materials<'_> {
             }
         }
         self.list.push(material);
+        if let Some(bound) = &bound {
+            self.bound.insert(self.list.len() - 1, bound.path().clone());
+        }
         self.known.insert(key, self.list.len() - 1);
         self.list.len() - 1
     }
@@ -1506,6 +1514,7 @@ impl Gather {
             .collect();
         placements.retain(|p| p.lod.is_none_or(|(group, level)| rank[group as usize].contains_key(&level)));
         let mut bounds = vec![(Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)); groups];
+        let mut carriers: Vec<Option<usize>> = vec![None; groups];
         for p in &mut placements {
             if let Some((group, level)) = p.lod.as_mut() {
                 *level = rank[*group as usize].get(level).copied().unwrap_or(0);
@@ -1519,15 +1528,18 @@ impl Gather {
             if let Some((group, 0)) = p.lod {
                 let b = &mut bounds[group as usize];
                 *b = (b.0.min(l), b.1.max(h));
+                carriers[group as usize] = p.body;
             }
         }
         let lods = bounds
             .iter()
             .zip(&rank)
-            .map(|(&(l, h), levels)| LodGroup {
+            .zip(&carriers)
+            .map(|((&(l, h), levels), &body)| LodGroup {
                 center: (l + h) / 2.0,
                 radius: ((h - l).length() / 2.0).max(0.0),
                 levels: levels.len().max(1) as u8,
+                body,
             })
             .collect();
         // A group with one level has nothing to choose between.
@@ -1652,6 +1664,7 @@ pub fn load_with_layers(
         textures,
         known: HashMap::new(),
         list: Vec::new(),
+        bound: HashMap::new(),
         surfaces: HashMap::new(),
     };
     let mut gather = Gather::default();
@@ -1836,14 +1849,20 @@ pub fn load_with_layers(
     }
     // Each lod group's other variants: its model read once per variant in a small stage of its own (the scene is never recomposed), placed where the group's prim is.
     let mut models: HashMap<(String, String, String), Option<Model>> = HashMap::new();
-    // Each group's material covering the most of its selected variant's triangles: what a coarser variant is drawn with when the stage's looks override materials under the group's prim (it is then no longer instanced), which a model read alone does not have.
+    // Each group's material covering the most of its selected variant's triangles: what a coarser variant is drawn with when the stage's looks override materials under the group's prim, which a model read alone does not have.
     let mut dominant: HashMap<u32, HashMap<usize, usize>> = HashMap::new();
+    // The groups whose selected variant has a gprim bound to a material outside the group's prim: the stage's looks override its materials. Inheriting or tinting a model (a traffic car's look, painted through a primvar) keeps its own materials, and its coarser variants are drawn with theirs.
+    let mut overridden: HashSet<u32> = HashSet::new();
+    let under: Vec<String> = lod_prims.iter().map(|(root, _, _)| format!("{}/", root.path())).collect();
     for p in &gather.placements {
         if let Some((group, level)) = p.lod {
             let (_, selected, names) = &lod_prims[group as usize];
             if names.get(level as usize) == Some(selected) {
                 *dominant.entry(group).or_default().entry(p.material).or_default() +=
                     gather.meshes[p.mesh].vertices.len();
+                if materials.bound.get(&p.material).is_some_and(|m| !m.to_string().starts_with(&under[group as usize])) {
+                    overridden.insert(group);
+                }
             }
         }
     }
@@ -1871,8 +1890,8 @@ pub fn load_with_layers(
             }
             at = here.parent();
         }
-        let overridden = !root.is_instanceable().unwrap_or(true);
         let material = overridden
+            .contains(&(group as u32))
             .then(|| dominant.get(&(group as u32)))
             .flatten()
             .and_then(|counts| counts.iter().max_by_key(|&(m, n)| (*n, std::cmp::Reverse(*m))).map(|(&m, _)| m));
@@ -1906,6 +1925,7 @@ pub fn load_with_layers(
                 textures,
                 known: std::mem::take(&mut known),
                 list: std::mem::take(&mut list),
+                bound: HashMap::new(),
                 surfaces: HashMap::new(),
             };
             let (mut model_hidden, mut model_bodies) = (HashMap::new(), HashMap::new());
@@ -1959,7 +1979,18 @@ pub fn load_with_layers(
         .iter()
         .map(|(_, selected, names)| names.iter().position(|n| n == selected).unwrap_or(0) as u8)
         .collect();
-    let (parts, meshes, placements, lods) = gather.finish(&authored, &mut low, &mut high);
+    let (parts, meshes, placements, mut lods) = gather.finish(&authored, &mut low, &mut high);
+    // A lod prim's authored extentsHint sizes it in place of its own geometry: the parts of one model on bodies of
+    // their own (a walker's limbs) that each hint the whole model's extent change level together.
+    for ((root, _, _), group) in lod_prims.iter().zip(lods.iter_mut()) {
+        let hint = root.attribute("extentsHint").get::<Vec<gf::Vec3f>>().ok().flatten().filter(|v| v.len() >= 2);
+        if let Some(v) = hint {
+            let size = (Vec3::new(v[1].x, v[1].y, v[1].z) - Vec3::new(v[0].x, v[0].y, v[0].z)).length() / 2.0;
+            let m = world(root)?;
+            let scale = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+            group.radius = size * scale as f32;
+        }
+    }
     let (tone_map, exposure) = settings
         .as_ref()
         .map_or((None, 1.0), |s| (tone_map(s), exposure_scale(&stage, s)));

@@ -1,0 +1,136 @@
+#usda 1.0
+(
+    defaultPrim = "model"
+    doc = "A car model with a lod variant set: a body painted through primvars:body_color (its paint material reads it) and a black tyre, each variant its own."
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "model" (
+    variants = {
+        string lod = "high"
+    }
+    prepend variantSets = "lod"
+)
+{
+    variantSet "lod" = {
+        "high" {
+            def Xform "high"
+            {
+                def Sphere "body" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    double radius = 0.5
+                    double3 xformOp:translate = (0, 0, 1.5)
+                    uniform token[] xformOpOrder = ["xformOp:translate"]
+                    rel material:binding = </model/high/Looks/Paint>
+                }
+
+                def Cube "tyre" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    double size = 1
+                    double3 xformOp:translate = (0, 0, 0.5)
+                    uniform token[] xformOpOrder = ["xformOp:translate"]
+                    rel material:binding = </model/high/Looks/Tyre>
+                }
+
+                def Scope "Looks"
+                {
+                    def Material "Paint"
+                    {
+                        token outputs:surface.connect = </model/high/Looks/Paint/Surface.outputs:surface>
+
+                        def Shader "Surface"
+                        {
+                            uniform token info:id = "UsdPreviewSurface"
+                            color3f inputs:diffuseColor.connect = </model/high/Looks/Paint/body_color.outputs:result>
+                            token outputs:surface
+                        }
+
+                        def Shader "body_color"
+                        {
+                            uniform token info:id = "UsdPrimvarReader_float3"
+                            color3f inputs:fallback = (0.8, 0.8, 0.8)
+                            token inputs:varname = "body_color"
+                            color3f outputs:result
+                        }
+                    }
+
+                    def Material "Tyre"
+                    {
+                        token outputs:surface.connect = </model/high/Looks/Tyre/Surface.outputs:surface>
+
+                        def Shader "Surface"
+                        {
+                            uniform token info:id = "UsdPreviewSurface"
+                            color3f inputs:diffuseColor = (0.02, 0.02, 0.02)
+                            token outputs:surface
+                        }
+                    }
+                }
+            }
+        }
+        "low" {
+            def Xform "low"
+            {
+                def Cube "body" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    double size = 1
+                    double3 xformOp:translate = (0, 0, 1.5)
+                    uniform token[] xformOpOrder = ["xformOp:translate"]
+                    rel material:binding = </model/low/Looks/Paint>
+                }
+
+                def Cube "tyre" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    double size = 1
+                    double3 xformOp:translate = (0, 0, 0.5)
+                    uniform token[] xformOpOrder = ["xformOp:translate"]
+                    rel material:binding = </model/low/Looks/Tyre>
+                }
+
+                def Scope "Looks"
+                {
+                    def Material "Paint"
+                    {
+                        token outputs:surface.connect = </model/low/Looks/Paint/Surface.outputs:surface>
+
+                        def Shader "Surface"
+                        {
+                            uniform token info:id = "UsdPreviewSurface"
+                            color3f inputs:diffuseColor.connect = </model/low/Looks/Paint/body_color.outputs:result>
+                            token outputs:surface
+                        }
+
+                        def Shader "body_color"
+                        {
+                            uniform token info:id = "UsdPrimvarReader_float3"
+                            color3f inputs:fallback = (0.8, 0.8, 0.8)
+                            token inputs:varname = "body_color"
+                            color3f outputs:result
+                        }
+                    }
+
+                    def Material "Tyre"
+                    {
+                        token outputs:surface.connect = </model/low/Looks/Tyre/Surface.outputs:surface>
+
+                        def Shader "Surface"
+                        {
+                            uniform token info:id = "UsdPreviewSurface"
+                            color3f inputs:diffuseColor = (0.02, 0.02, 0.02)
+                            token outputs:surface
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

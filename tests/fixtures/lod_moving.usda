@@ -1,0 +1,31 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    doc = "lod_levels.usda on a moving body authored 100 m out (Agent), and placed 100 m out still with an extentsHint 200 m across (Hinted)."
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    def Xform "Agent"
+    {
+        double3 xformOp:translate = (100, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Xform "look" (
+            prepend references = @./lod_levels.usda@
+        )
+        {
+        }
+    }
+
+    def Xform "Hinted" (
+        prepend references = @./lod_levels.usda@
+    )
+    {
+        float3[] extentsHint = [(-100, -100, -100), (100, 100, 100)]
+        double3 xformOp:translate = (0, 100, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}

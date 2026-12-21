@@ -2185,11 +2185,16 @@ impl Renderer {
     }
 
     /// This frame's instances: each lod group's level from how large it looks (a level coarser each time its size halves below `lod_pixels`, with hysteresis so it does not flicker), then each shared draw's placements at their level that the view can see.
-    fn place(&mut self, eye: Vec3, planes: &[glam::Vec4; 4]) {
+    fn place(&mut self, eye: Vec3, planes: &[glam::Vec4; 4], poses: &HashMap<usize, Mat4>) {
         let focal = self.options.lens.fy;
         let (threshold, slack) = (self.options.lod_pixels, self.options.lod_hysteresis);
         for (group, level) in self.lods.iter().zip(self.levels.iter_mut()) {
-            let distance = (group.center - eye).length().max(1e-3);
+            // a group a body carries is as far away as that body is posed now (its center is in the body's frame)
+            let center = match group.body.and_then(|b| poses.get(&b)) {
+                Some(pose) => pose.transform_point3(group.center),
+                None => group.center,
+            };
+            let distance = (center - eye).length().max(1e-3);
             let pixels = group.radius * focal / distance;
             let last = group.levels.saturating_sub(1);
             let wanted = |pixels: f32| -> u8 {
@@ -2429,7 +2434,7 @@ impl Renderer {
                 .write_buffer(&self.tone_buffer, 0, bytemuck::bytes_of(&self.tone));
         }
         let planes = frustum(projection * camera.inverse());
-        self.place(eye, &planes);
+        self.place(eye, &planes, poses);
         let encoder = &mut *encoder;
         let size = self.shadow.size();
         if let Some(static_shadow) = &self.static_shadow {
