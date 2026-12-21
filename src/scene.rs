@@ -14,7 +14,7 @@
 
 //! What a camera draws of a composed USD stage, read with openusd (no pxr): its drawn gprims as triangles with their UsdPreviewSurface materials, each on the body that carries it, and its lights in the units lights.py gives MuJoCo.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{PI, TAU};
 
 use glam::{DMat4, DVec3, Mat3, Vec2, Vec3};
@@ -792,6 +792,8 @@ struct Materials<'a> {
     textures: bool,
     known: HashMap<String, usize>,
     list: Vec<Material>,
+    /// Each material's bound material prim, by its index in `list` (none for a displayColor).
+    bound: HashMap<usize, sdf::Path>,
     /// Each bound material's UsdPreviewSurface, read once (reading one resolves its texture's asset path on disk).
     surfaces: HashMap<sdf::Path, Option<ReadPreviewSurface>>,
 }
@@ -943,6 +945,9 @@ impl Materials<'_> {
             }
         }
         self.list.push(material);
+        if let Some(bound) = &bound {
+            self.bound.insert(self.list.len() - 1, bound.path().clone());
+        }
         self.known.insert(key, self.list.len() - 1);
         self.list.len() - 1
     }
@@ -1493,6 +1498,7 @@ pub fn load_with_layers(
         textures,
         known: HashMap::new(),
         list: Vec::new(),
+        bound: HashMap::new(),
         surfaces: HashMap::new(),
     };
     let mut gather = Gather::default();
@@ -1667,14 +1673,20 @@ pub fn load_with_layers(
     }
     // Each lod group's other variants: its model read once per variant in a small stage of its own (the scene is never recomposed), placed where the group's prim is.
     let mut models: HashMap<(String, String, String), Option<Model>> = HashMap::new();
-    // Each group's material covering the most of its selected variant's triangles: what a coarser variant is drawn with when the stage's looks override materials under the group's prim (it is then no longer instanced), which a model read alone does not have.
+    // Each group's material covering the most of its selected variant's triangles: what a coarser variant is drawn with when the stage's looks override materials under the group's prim, which a model read alone does not have.
     let mut dominant: HashMap<u32, HashMap<usize, usize>> = HashMap::new();
+    // The groups whose selected variant has a gprim bound to a material outside the group's prim: the stage's looks override its materials. Inheriting or tinting a model (a traffic car's look, painted through a primvar) keeps its own materials, and its coarser variants are drawn with theirs.
+    let mut overridden: HashSet<u32> = HashSet::new();
+    let under: Vec<String> = lod_prims.iter().map(|(root, _, _)| format!("{}/", root.path())).collect();
     for p in &gather.placements {
         if let Some((group, level)) = p.lod {
             let (_, selected, names) = &lod_prims[group as usize];
             if names.get(level as usize) == Some(selected) {
                 *dominant.entry(group).or_default().entry(p.material).or_default() +=
                     gather.meshes[p.mesh].vertices.len();
+                if materials.bound.get(&p.material).is_some_and(|m| !m.to_string().starts_with(&under[group as usize])) {
+                    overridden.insert(group);
+                }
             }
         }
     }
@@ -1702,8 +1714,8 @@ pub fn load_with_layers(
             }
             at = here.parent();
         }
-        let overridden = !root.is_instanceable().unwrap_or(true);
         let material = overridden
+            .contains(&(group as u32))
             .then(|| dominant.get(&(group as u32)))
             .flatten()
             .and_then(|counts| counts.iter().max_by_key(|&(m, n)| (*n, std::cmp::Reverse(*m))).map(|(&m, _)| m));
@@ -1737,6 +1749,7 @@ pub fn load_with_layers(
                 textures,
                 known: std::mem::take(&mut known),
                 list: std::mem::take(&mut list),
+                bound: HashMap::new(),
                 surfaces: HashMap::new(),
             };
             let (mut model_hidden, mut model_bodies) = (HashMap::new(), HashMap::new());
