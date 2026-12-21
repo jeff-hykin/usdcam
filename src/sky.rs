@@ -22,14 +22,14 @@ use bevy::{
 
 use crate::scene::Scene;
 
-/// The textured dome as a cubemap (half floats, linear, in usdcam's radiance units): its latlong texture above the
+/// The textured dome as cubemaps (half floats, linear, in usdcam's radiance units): its latlong texture above the
 /// horizon (looked up as usdcam 0.1's sky pass did, Hydra Storm's latlong through the dome's world-to-dome rotation),
 /// and below it, when the look layer gives `groundAlbedo`, a ground of that albedo lit by the sky's cosine-weighted
 /// mean, in place of the texture's lower half (often a bright band added to carry ambient light, which shiny
 /// surfaces would otherwise reflect). None without a textured dome.
 /// Also the texture's mean radiance over the whole sphere (each row weighted by the solid angle it spans), the uniform
 /// ambient usdcam 0.1 lit every surface with.
-pub(crate) fn cubemap(world: &mut World, scene: &Scene) -> Option<(Handle<Image>, Vec3)> {
+pub(crate) fn cubemap(world: &mut World, scene: &Scene) -> Option<Dome> {
     let dome = scene.dome.as_ref()?;
     let (file, dome_from_world) = dome.texture.as_ref()?;
     let img = match image::open(file) {
@@ -81,6 +81,21 @@ pub(crate) fn cubemap(world: &mut World, scene: &Scene) -> Option<(Handle<Image>
     });
     // A face as many texels across as the latlong has per quarter turn.
     let size = (w / 4).clamp(16, 1024);
+    let sky = cube(size, &look, None);
+    let reflected = if ground.is_some() { cube(size, &look, ground) } else { sky.clone() };
+    let mut images = world.resource_mut::<Assets<Image>>();
+    Some(Dome { sky: images.add(sky), reflected: images.add(reflected), mean })
+}
+
+/// The skybox (the texture all round) and what surfaces reflect (the ground below the horizon when there is one), and the texture's mean radiance over the sphere.
+pub(crate) struct Dome {
+    pub sky: Handle<Image>,
+    pub reflected: Handle<Image>,
+    pub mean: Vec3,
+}
+
+/// A cubemap of `look` (a direction's radiance), with `ground` below the horizon when given.
+fn cube(size: u32, look: &dyn Fn(Vec3) -> Vec3, ground: Option<Vec3>) -> Image {
     let mut data: Vec<u8> = Vec::with_capacity((size * size * 6 * 8) as usize);
     // wgpu's cube faces: +X, -X, +Y, -Y, +Z, -Z, each seen from the centre with its own (u, v) axes. Bevy's world is y up; the stage's z is.
     let faces: [(Vec3, Vec3, Vec3); 6] = [
@@ -116,5 +131,5 @@ pub(crate) fn cubemap(world: &mut World, scene: &Scene) -> Option<(Handle<Image>
         RenderAssetUsages::RENDER_WORLD,
     );
     cube.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..default() });
-    Some((world.resource_mut::<Assets<Image>>().add(cube), mean))
+    cube
 }

@@ -21,12 +21,15 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bevy::{
+    anti_alias::smaa::Smaa,
+    pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion},
+    post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter},
     asset::AssetPath,
     pbr::{generate::RenderEnvironmentMap, ExtendedMaterial, MaterialExtension},
     render::render_resource::AsBindGroup,
     shader::ShaderRef,
     app::{AppLabel, PluginsState, SubApps, TerminalCtrlCHandlerPlugin},
-    camera::{CameraProjection, Exposure, Hdr, ManualTextureViewHandle, RenderTarget},
+    camera::{visibility::RenderLayers, CameraProjection, Exposure, Hdr, ManualTextureViewHandle, RenderTarget},
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
     light::{EnvironmentMapLight, GeneratedEnvironmentMapLight, Skybox},
     log::LogPlugin,
@@ -184,10 +187,17 @@ pub(crate) struct Engine {
     built: crate::world::Built,
     /// Each camera's entity, by its index.
     cameras: Vec<Entity>,
-    splats: bool,
+    /// The splat clouds' twins in the position pass, and the camera that draws it (made on first use).
+    splats: Vec<crate::gaussians::DepthCloud>,
+    depth: Option<DepthPass>,
     /// The lod rule's focal length (the first camera's), threshold and hysteresis.
     lod: (f32, f32, f32),
     environment: Environment,
+    /// How many lamps cast shadows.
+    lamp_shadows: usize,
+    /// The splats' sort buffers were in place after the last update, and before the one before it (see `settle_splats`).
+    splats_ready: bool,
+    splats_settled: bool,
 }
 
 /// Where the sky's environment map is in being made (see `Engine::settle_environment`).
@@ -245,11 +255,11 @@ impl Engine {
         let built = crate::world::build(world, scene, moving, hidden, options);
         let splats = crate::gaussians::spawn(world, scene);
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating })
+        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, lamp_shadows: options.grade.night.lamp_shadows as usize, splats_ready: false, splats_settled: false })
     }
 
     /// A camera drawing into `output`'s light target as `options` say; its index.
-    fn add_camera(&mut self, output: &Output, options: &Options, scene: &Scene) -> usize {
+    fn add_camera(&mut self, output: &Output, options: &Options) -> usize {
         let index = self.cameras.len();
         let world = self.apps.main.world_mut();
         let handle = ManualTextureViewHandle(index as u32);
@@ -280,21 +290,61 @@ impl Engine {
                 clear_color: ClearColorConfig::Custom(Color::linear_rgb(clear.x, clear.y, clear.z)),
                 ..default()
             },
-            if options.samples > 1 { Msaa::Sample4 } else { Msaa::Off },
             Transform::IDENTITY,
         ));
+        // Ambient occlusion (Bevy's screen-space AO, its radius the look's) needs one sample a pixel: SMAA smooths the edges then.
+        let occlusion = options.grade.occlusion;
+        if occlusion.on() {
+            camera.insert((
+                Msaa::Off,
+                Smaa::default(),
+                ScreenSpaceAmbientOcclusion { radius: occlusion.radius.max(1e-3), ..default() },
+            ));
+        } else {
+            camera.insert(if options.samples > 1 { Msaa::Sample4 } else { Msaa::Off });
+        }
+        let night = options.grade.night;
+        if night.fog_density > 0.0 {
+            let fog = night.fog_color.map_or(self.built.ambient, |c| bevy::math::Vec3::from_array(c.to_array()));
+            camera.insert(DistanceFog {
+                color: Color::linear_rgb(fog.x, fog.y, fog.z),
+                falloff: FogFalloff::Exponential { density: night.fog_density },
+                ..default()
+            });
+        }
+        if night.bloom > 0.0 {
+            // Added on top of the light (a lamp's glow), not mixed into it (Bevy's energy-conserving default dims what it spreads from).
+            camera.insert(Bloom {
+                intensity: night.bloom,
+                prefilter: BloomPrefilter { threshold: night.bloom_threshold, threshold_softness: 0.0 },
+                composite_mode: BloomCompositeMode::Additive,
+                ..Bloom::NATURAL
+            });
+        }
         if let Some(sky) = &self.built.sky {
             self.environment = Environment::Generating;
             camera.insert((
-                Skybox { image: Some(sky.clone()), brightness: 1.0, ..default() },
-                GeneratedEnvironmentMapLight { environment_map: sky.clone(), intensity: 1.0, ..default() },
+                Skybox { image: Some(sky.sky.clone()), brightness: 1.0, ..default() },
+                GeneratedEnvironmentMapLight { environment_map: sky.reflected.clone(), intensity: 1.0, ..default() },
             ));
         }
         let entity = camera.id();
-        if self.splats {
-            crate::gaussians::camera(world, entity, index, scene);
+        if !self.splats.is_empty() {
+            crate::gaussians::camera(world, entity, index);
         }
         self.cameras.push(entity);
+        (self.splats_ready, self.splats_settled) = (false, false);
+        // The splat plugin indexes its cameras by order: the position pass's camera stays after every view's.
+        if let Some(pass) = &self.depth {
+            let order = self.cameras.len();
+            let world = self.apps.main.world_mut();
+            if let Some(mut c) = world.get_mut::<Camera>(pass.camera) {
+                c.order = order as isize;
+            }
+            if let Some(mut s) = world.get_mut::<bevy_gaussian_splatting::sort::SortTrigger>(pass.camera) {
+                s.camera_index = order;
+            }
+        }
         index
     }
 
@@ -344,6 +394,24 @@ impl Engine {
                 }
             }
         }
+        // The few lamps brightest at the (first) camera cast shadows.
+        if let (Some(&(_, eye, _)), true) = (views.first(), self.lamp_shadows > 0) {
+            let mut order: Vec<(f32, Entity)> = self
+                .built
+                .lamps
+                .iter()
+                .map(|l| (l.peak / (l.position - eye).length_squared().max(1e-6), l.entity))
+                .collect();
+            order.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (rank, (_, entity)) in order.into_iter().enumerate() {
+                let wanted = rank < self.lamp_shadows;
+                if let Some(mut light) = world.get_mut::<PointLight>(entity) {
+                    if light.shadow_maps_enabled != wanted {
+                        light.shadow_maps_enabled = wanted;
+                    }
+                }
+            }
+        }
         // MuJoCo's headlight shines along the (first) camera's view.
         if let (Some(light), Some(&(_, _, optical))) = (self.built.headlight, views.first()) {
             if let Some(mut t) = world.get_mut::<Transform>(light) {
@@ -356,7 +424,7 @@ impl Engine {
         // leaves things out, and one drawn before its environment map was made whole lights it otherwise: draw it
         // again until neither is so.
         for _ in 0..MAX_REDRAWS {
-            let settling = self.settle_environment();
+            let settling = self.settle_environment() | self.settle_splats();
             if !settling && !self.waiting() {
                 return;
             }
@@ -406,6 +474,39 @@ impl Engine {
         }
     }
 
+    /// Whether the splats need the frame drawn again: the plugin gives each cloud its sort buffers (sized for every
+    /// camera) during an update, and a cloud is drawn only from the update after that. Settled once the buffers were
+    /// in place when an update began.
+    fn settle_splats(&mut self) -> bool {
+        if self.splats.is_empty() || self.splats_settled {
+            return false;
+        }
+        let world = self.apps.main.world_mut();
+        let cameras = world.query::<&bevy_gaussian_splatting::GaussianCamera>().iter(world).count();
+        let handles: Vec<Option<AssetId<bevy_gaussian_splatting::sort::SortedEntries>>> = world
+            .query_filtered::<Option<&bevy_gaussian_splatting::sort::SortedEntriesHandle>, With<bevy_gaussian_splatting::PlanarGaussian3dHandle>>()
+            .iter(world)
+            .map(|h| h.map(|h| h.0.id()))
+            .collect();
+        let depth_active = self.depth.as_ref().is_some_and(|d| world.get::<Camera>(d.camera).is_some_and(|c| c.is_active));
+        let entries = world.resource::<Assets<bevy_gaussian_splatting::sort::SortedEntries>>();
+        let sized = handles.iter().all(|h| h.and_then(|id| entries.get(id)).is_some_and(|e| e.camera_count == cameras));
+        // and the plugin's sort has what it runs with (its bind groups for each cloud a camera sees, made a frame after the buffers):
+        // the clouds, and their position-pass twins while that pass draws.
+        let wanted = if depth_active { 2 * self.splats.len() } else { self.splats.len() };
+        let sortable = self.apps.sub_apps.get_mut(&RenderApp.intern()).is_some_and(|r| {
+            let render = r.world_mut();
+            render.query::<&bevy_gaussian_splatting::sort::radix::RadixBindGroup>().iter(render).count() >= wanted
+        });
+        let ready = sized && sortable;
+        if ready && self.splats_ready {
+            self.splats_settled = true;
+            return false;
+        }
+        self.splats_ready = ready;
+        true
+    }
+
     /// Whether any active camera has the sky's environment map still to filter.
     fn cameras_with_sky(&mut self) -> bool {
         let world = self.apps.main.world_mut();
@@ -436,6 +537,138 @@ fn camera_transform(eye: Vec3, optical: Mat3) -> Transform {
     ))
 }
 
+/// The splats' position pass: a camera on the depth layer drawing into a float target of the drawn pinhole's size, and its readback.
+struct DepthPass {
+    camera: Entity,
+    lens: crate::lens::Pinhole,
+    target: wgpu::Texture,
+    readback: wgpu::Buffer,
+    row: u32,
+}
+
+impl Engine {
+    /// Per pixel of `lens` (rows top down) the splats' depth along the optical axis from `eye` (each cloud's
+    /// opacity-weighted depth, the nearest cloud's where several cover a pixel; 0 where none covers half of it).
+    /// None when the stage has no splats.
+    fn splat_depth(&mut self, lens: crate::lens::Pinhole, near: f32, eye: Vec3, optical: Mat3) -> Result<Option<Vec<f32>>, String> {
+        if self.splats.is_empty() {
+            return Ok(None);
+        }
+        if self.depth.as_ref().is_none_or(|d| d.lens != lens) {
+            self.depth_pass(lens, near);
+        }
+        let Some(pass) = &self.depth else { return Ok(None) };
+        let (camera, row, (w, h)) = (pass.camera, pass.row, (lens.width as usize, lens.height as usize));
+        let forward = optical.z_axis;
+        let mut depth = vec![0.0f32; w * h];
+        let twins: Vec<(Entity, glam::Vec3, glam::Vec3)> = self.splats.iter().map(|c| (c.entity, c.low, c.size)).collect();
+        for &(entity, low, size) in &twins {
+            {
+                let world = self.apps.main.world_mut();
+                for &(other, _, _) in &twins {
+                    if let Some(mut v) = world.get_mut::<Visibility>(other) {
+                        *v = if other == entity { Visibility::Inherited } else { Visibility::Hidden };
+                    }
+                }
+                if let Some(mut t) = world.get_mut::<Transform>(camera) {
+                    *t = camera_transform(eye, optical);
+                }
+                if let Some(mut c) = world.get_mut::<Camera>(camera) {
+                    c.is_active = true;
+                }
+            }
+            self.update(&[], &HashMap::new());
+            let Some(pass) = &self.depth else { return Ok(None) };
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                pass.target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &pass.readback,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h as u32) },
+                },
+                wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
+            );
+            let index = self.queue.submit([encoder.finish()]);
+            let slice = pass.readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            self.device
+                .poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None })
+                .map_err(|e| e.to_string())?;
+            let rgba: Vec<[f32; 4]> = {
+                let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
+                data.chunks(row as usize).take(h).flat_map(|line| bytemuck::cast_slice::<u8, [f32; 4]>(&line[..w * 16]).to_vec()).collect()
+            };
+            pass.readback.unmap();
+            for (d, cloud) in depth.iter_mut().zip(crate::splat::depth_from_positions(&rgba, low, size, eye, forward)) {
+                if cloud > 0.0 && (*d == 0.0 || cloud < *d) {
+                    *d = cloud;
+                }
+            }
+        }
+        let world = self.apps.main.world_mut();
+        if let Some(mut c) = world.get_mut::<Camera>(camera) {
+            c.is_active = false;
+        }
+        Ok(Some(depth))
+    }
+
+    /// The position pass's camera for `lens`, replacing any for another lens.
+    fn depth_pass(&mut self, lens: crate::lens::Pinhole, near: f32) {
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("splat positions"),
+            size: wgpu::Extent3d { width: lens.width, height: lens.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let row = (lens.width * 16).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splat positions"),
+            size: u64::from(row) * u64::from(lens.height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let order = self.cameras.len();
+        let world = self.apps.main.world_mut();
+        if let Some(old) = self.depth.take() {
+            world.despawn(old.camera);
+        }
+        let handle = ManualTextureViewHandle(DEPTH_TARGET);
+        world.resource_mut::<ManualTextureViews>().insert(
+            handle,
+            ManualTextureView {
+                texture_view: target.create_view(&Default::default()).into(),
+                size: UVec2::new(lens.width, lens.height),
+                view_format: wgpu::TextureFormat::Rgba32Float,
+            },
+        );
+        let camera = world
+            .spawn((
+                Camera3d::default(),
+                RenderTarget::TextureView(handle),
+                Projection::custom(PinholeProjection { lens, near }),
+                Hdr,
+                Tonemapping::None,
+                DebandDither::Disabled,
+                Exposure { ev100: -(1.2f32.log2()) },
+                Camera { order: order as isize, is_active: false, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
+                Msaa::Off,
+                RenderLayers::layer(crate::gaussians::DEPTH_LAYER),
+                Transform::IDENTITY,
+            ))
+            .id();
+        crate::gaussians::camera(world, camera, order);
+        (self.splats_ready, self.splats_settled) = (false, false);
+        self.depth = Some(DepthPass { camera, lens, target, readback, row });
+    }
+}
+
+/// The position pass's target among the cameras' (theirs are numbered by camera from 0).
+const DEPTH_TARGET: u32 = u32::MAX;
+
 fn locked(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
     engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -463,11 +696,11 @@ impl Renderer {
         Renderer::on(engine, scene, agx, &options)
     }
 
-    fn on(engine: Arc<Mutex<Engine>>, scene: &Scene, agx: &Agx, options: &Options) -> Result<Renderer, String> {
+    fn on(engine: Arc<Mutex<Engine>>, _scene: &Scene, agx: &Agx, options: &Options) -> Result<Renderer, String> {
         let (output, camera, adapter) = {
             let mut e = locked(&engine);
             let output = Output::new(&e.device, &e.queue, agx, options)?;
-            let camera = e.add_camera(&output, options, scene);
+            let camera = e.add_camera(&output, options);
             (output, camera, e.adapter.clone())
         };
         Ok(Renderer { engine, camera, output, pending: None, adapter })
@@ -531,6 +764,11 @@ impl Renderer {
         let device = locked(&self.engine).device.clone();
         self.output.wait(&device, at)?;
         self.output.take(at, out)
+    }
+
+    /// The stage's splats' depth along the optical axis per pixel of `lens` from `eye` (None when it has none): see `Engine::splat_depth`.
+    pub fn splat_depth(&mut self, lens: crate::lens::Pinhole, near: f32, eye: Vec3, optical: Mat3) -> Result<Option<Vec<f32>>, String> {
+        locked(&self.engine).splat_depth(lens, near, eye, optical)
     }
 
     /// The image handed back, width and height.

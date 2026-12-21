@@ -124,3 +124,37 @@ fn a_stage_without_splats_has_none() {
     let stage = Stage::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/scene.usda"), &Look::default(), &Default::default()).unwrap();
     assert!(stage.scene.splats.is_empty());
 }
+
+/// A wall of opaque splats: a 2 m square at y = 0 facing -y, dense enough to cover every pixel it spans.
+fn wall() -> Splats {
+    let mut s = Splats { degree: 0, ..Default::default() };
+    for i in 0..60 {
+        for j in 0..60 {
+            s.positions.push([-1.0 + 2.0 * i as f32 / 59.0, 0.0, -1.0 + 2.0 * j as f32 / 59.0]);
+            s.rotations.push([1.0, 0.0, 0.0, 0.0]);
+            s.scales.push([0.03, 0.002, 0.03]);
+            s.opacities.push(0.99);
+            // SH degree 0: a bright orange (3DGS's color is 0.5 + 0.2821 dc).
+            s.sh.push([1.5, 0.3, -1.0]);
+        }
+    }
+    s
+}
+
+#[test]
+fn a_splat_cloud_draws_and_its_depth_joins_the_meshes() {
+    let ply = scratch("wall.ply");
+    wall().write_ply(&ply).unwrap();
+    let stage = Stage::open(&ply, &Look::default(), &Default::default()).unwrap();
+    let lens = usdcam::Lens::from_fovy(160, 120, 50.0);
+    let pose = usdcam::Pose::look_at([0.0, -4.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let mut camera = usdcam::Camera::new(&stage, lens, Look::default()).unwrap();
+    let image = camera.render(&pose).unwrap();
+    let middle = ((60 * 160 + 80) * 3) as usize;
+    let [r, g, b] = [image.data[middle], image.data[middle + 1], image.data[middle + 2]];
+    assert!(r > 100 && r > g && g > b, "the wall's orange in the middle, got {:?}", [r, g, b]);
+    let depth = camera.render_depth(&pose).unwrap();
+    let m = depth.meters[60 * 160 + 80];
+    assert!((m - 4.0).abs() < 0.05, "the wall is 4 m along the axis, got {m}");
+    assert_eq!(depth.meters[0], 0.0, "nothing in the corner");
+}

@@ -225,6 +225,49 @@ pub struct Grade {
     /// `dimos:look:groundAlbedo`: what lies below the horizon in reflections and lights downward faces (a ground of this albedo under the sky), in place of the dome texture's lower half.
     #[serde(default)]
     pub ground_albedo: Option<Vec3>,
+    /// The lamps at night, bloom and fog (`dimos:look:*`, see `Night`).
+    #[serde(default)]
+    pub night: Night,
+}
+
+/// How a night is lit beyond the lamps themselves: the few lamps that cast shadows, bright light blooming, and fog thickening toward the ground (`dimos:look:*` on the RenderSettings).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Night {
+    /// `lampShadows`: how many lamps (the brightest at the camera) cast shadows, 0 none.
+    pub lamp_shadows: u32,
+    /// `lampShadowSize`: texels on a side of each lamp's shadow map.
+    pub lamp_shadow_size: u32,
+    /// `lampShadowRange`: meters from a lamp its shadow reaches.
+    pub lamp_shadow_range: f32,
+    /// `bloom`: how much of the light above the threshold spreads around it (0: none).
+    pub bloom: f32,
+    /// `bloomThreshold`: the linear light it starts at.
+    pub bloom_threshold: f32,
+    /// `fogDensity`: extinction per meter at `fogBase` height (0: no fog).
+    pub fog_density: f32,
+    /// `fogFalloff`: per meter of height, how fast the fog thins above `fogBase`.
+    pub fog_falloff: f32,
+    /// `fogBase`: meters.
+    pub fog_base: f32,
+    /// `fogColor`: the fog's radiance; None: the mean of the dome's sky.
+    pub fog_color: Option<Vec3>,
+}
+
+impl Default for Night {
+    fn default() -> Self {
+        Night {
+            lamp_shadows: 2,
+            lamp_shadow_size: 1024,
+            lamp_shadow_range: 30.0,
+            bloom: 0.0,
+            bloom_threshold: 1.0,
+            fog_density: 0.0,
+            fog_falloff: 0.0,
+            fog_base: 0.0,
+            fog_color: None,
+        }
+    }
 }
 
 impl Default for Grade {
@@ -240,6 +283,7 @@ impl Default for Grade {
             grain: 0.0,
             occlusion: crate::ao::Occlusion::default(),
             ground_albedo: None,
+            night: Night::default(),
         }
     }
 }
@@ -2025,6 +2069,20 @@ pub fn load_with_layers(
             contact_distance: graded("dimos:look:contactDistance", 1.5),
         },
         ground_albedo: settings.as_ref().and_then(|s| color(s, "dimos:look:groundAlbedo")),
+        night: {
+            let d = Night::default();
+            Night {
+                lamp_shadows: graded("dimos:look:lampShadows", d.lamp_shadows as f32).max(0.0) as u32,
+                lamp_shadow_size: graded("dimos:look:lampShadowSize", d.lamp_shadow_size as f32).max(1.0) as u32,
+                lamp_shadow_range: graded("dimos:look:lampShadowRange", d.lamp_shadow_range).max(0.1),
+                bloom: graded("dimos:look:bloom", d.bloom),
+                bloom_threshold: graded("dimos:look:bloomThreshold", d.bloom_threshold),
+                fog_density: graded("dimos:look:fogDensity", d.fog_density),
+                fog_falloff: graded("dimos:look:fogFalloff", d.fog_falloff),
+                fog_base: graded("dimos:look:fogBase", d.fog_base),
+                fog_color: settings.as_ref().and_then(|s| color(s, "dimos:look:fogColor")),
+            }
+        },
     };
     // The camera's exposure scales every light it sees.
     if let Some(sun) = &mut sun {

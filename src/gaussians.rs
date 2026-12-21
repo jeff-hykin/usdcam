@@ -21,10 +21,10 @@
 //! - a `SortTrigger` seeded with each camera's position: its first sort is from (0, 0, 0) and it re-sorts only when a camera moves, so a still camera keeps a wrong order.
 //! - `Camera.order` running 0..N-1 over the `GaussianCamera`s: the plugin indexes its per-camera sort buffers by it.
 
-use bevy::prelude::*;
+use bevy::{camera::primitives::Aabb, camera::visibility::RenderLayers, prelude::*};
 use bevy_gaussian_splatting::{
     gaussian::f32::{PositionVisibility, Rotation, ScaleOpacity},
-    gaussian::settings::GaussianColorSpace,
+    gaussian::settings::{GaussianColorSpace, RasterizeMode},
     sort::SortTrigger,
     CloudSettings, Gaussian3d, GaussianCamera, PlanarGaussian3d, PlanarGaussian3dHandle, SphericalHarmonicCoefficients,
 };
@@ -70,26 +70,53 @@ pub(crate) fn add(app: &mut App) {
     app.insert_resource(bevy_gaussian_splatting::sort::SortConfig { period_ms: 0 });
 }
 
-/// An entity per splat cloud, placed by its prim's world transform; whether there were any. Their colors are taken as sRGB and blended in the camera's linear light (before its tone curve), like any other surface.
-pub(crate) fn spawn(world: &mut World, scene: &Scene) -> bool {
+/// The render layer the splats' position pass is drawn on (the clouds again, seen by the depth camera alone).
+pub(crate) const DEPTH_LAYER: usize = 1;
+
+/// A cloud's twin in the position pass: its entity and the box its positions are encoded in (the plugin writes
+/// `(world position - low) / size`, `low` and `size` the entity's Aabb, which this sets).
+pub(crate) struct DepthCloud {
+    pub entity: Entity,
+    pub low: glam::Vec3,
+    pub size: glam::Vec3,
+}
+
+/// An entity per splat cloud, placed by its prim's world transform, and its twin in the position pass. Their colors are taken as sRGB and blended in the camera's linear light (before its tone curve), like any other surface.
+pub(crate) fn spawn(world: &mut World, scene: &Scene) -> Vec<DepthCloud> {
+    let mut twins = Vec::new();
     for cloud in scene.splats.iter().filter(|c| !c.splats.is_empty()) {
         let handle = world.resource_mut::<Assets<PlanarGaussian3d>>().add(planar(&cloud.splats));
-        world.spawn((
-            PlanarGaussian3dHandle(handle),
-            CloudSettings {
-                color_space: GaussianColorSpace::SrgbRec709Display,
-                // The plugin's opacity-adaptive quad shrinks the splat's falloff with it (its OBB path assumes 3 sigma); a fixed 3-sigma quad keeps the falloff right.
-                opacity_adaptive_radius: false,
-                ..default()
-            },
-            Transform::from_matrix(Mat4::from_cols_array(&cloud.transform.to_cols_array())),
-        ));
+        let transform = Transform::from_matrix(Mat4::from_cols_array(&cloud.transform.to_cols_array()));
+        let settings = CloudSettings {
+            color_space: GaussianColorSpace::SrgbRec709Display,
+            // The plugin's opacity-adaptive quad shrinks the splat's falloff with it (its OBB path assumes 3 sigma); a fixed 3-sigma quad keeps the falloff right.
+            opacity_adaptive_radius: false,
+            ..default()
+        };
+        world.spawn((PlanarGaussian3dHandle(handle.clone()), settings.clone(), transform));
+        let (mut low, mut high) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+        for p in &cloud.splats.positions {
+            low = low.min(glam::Vec3::from(*p));
+            high = high.max(glam::Vec3::from(*p));
+        }
+        // A flat cloud still spans a little in each axis, so its encoding divides by something.
+        let size = (high - low).max(glam::Vec3::splat(1e-3));
+        let entity = world
+            .spawn((
+                PlanarGaussian3dHandle(handle),
+                CloudSettings { rasterize_mode: RasterizeMode::Position, ..settings },
+                transform,
+                RenderLayers::layer(DEPTH_LAYER),
+                Aabb::from_min_max(Vec3::from_array(low.to_array()), Vec3::from_array((low + size).to_array())),
+            ))
+            .id();
+        twins.push(DepthCloud { entity, low, size });
     }
-    scene.splats.iter().any(|c| !c.splats.is_empty())
+    twins
 }
 
 /// Camera `entity` (its `Camera.order` is `index`) made the plugin's, its first sort from where it is.
-pub(crate) fn camera(world: &mut World, entity: Entity, index: usize, _scene: &Scene) {
+pub(crate) fn camera(world: &mut World, entity: Entity, index: usize) {
     let eye = world.get::<Transform>(entity).map_or(Vec3::ZERO, |t| t.translation);
     world.entity_mut(entity).insert((
         GaussianCamera::default(),

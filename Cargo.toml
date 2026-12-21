@@ -57,6 +57,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "bevy_material",
     "bevy_color",
     "bevy_mikktspace",
+    "pbr_light_textures",
     "tonemapping_luts",
     "smaa_luts",
     "ktx2",

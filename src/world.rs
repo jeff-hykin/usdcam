@@ -26,10 +26,8 @@ use std::collections::{BTreeSet, HashMap};
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
-    light::{
-        CascadeShadowConfigBuilder, DirectionalLightShadowMap, GlobalAmbientLight,
-        PointLightShadowMap,
-    },
+    camera::primitives::CubemapLayout,
+    light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, GlobalAmbientLight, PointLightShadowMap, PointLightTexture},
     math::Affine2,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
@@ -49,13 +47,66 @@ pub(crate) struct Carried {
 /// What a scene put in the world: the entities moving bodies carry, the sky image (a cubemap, also the environment light) and the headlight.
 pub(crate) struct Built {
     pub carried: Vec<Carried>,
-    pub sky: Option<Handle<Image>>,
+    pub sky: Option<crate::sky::Dome>,
     /// The sky's colour behind everything when the dome has no texture (linear, usdcam's radiance).
     pub clear: Vec3,
     pub headlight: Option<Entity>,
     pub lods: Vec<Lod>,
     /// The uniform ambient radiance every surface's diffuse sees.
     pub ambient: Vec3,
+    pub lamps: Vec<Lamp>,
+}
+
+/// A lamp's light, where it is and its intensity (usdcam's units), to choose which few cast shadows.
+pub(crate) struct Lamp {
+    pub entity: Entity,
+    pub position: glam::Vec3,
+    pub peak: f32,
+}
+
+/// A one-sided lamp's light by direction, for a point light's texture (Bevy's `SequenceHorizontal` cubemap: faces
+/// +x, -x, +y, -y, -z, +z side by side, each read as `pbr_lighting.wesl`'s `cubemap_uv` reads it): cos(angle) off the
+/// light's -z, times UsdLux shaping's cone (`cone` its half-angle's cosine, -1 none) with its outer `softness` fading,
+/// as usdcam 0.1 shaded a lamp.
+fn lamp_mask(cone: f32, softness: f32) -> Image {
+    // Fine enough that a texel spans under a degree: the cone's edge and the falloff stay smooth.
+    let size = 128u32;
+    let mut data = vec![0u8; (size * 6 * size * 4) as usize];
+    for face in 0..6u32 {
+        for y in 0..size {
+            for x in 0..size {
+                let (s, t) = ((x as f32 + 0.5) / size as f32 * 2.0 - 1.0, (y as f32 + 0.5) / size as f32 * 2.0 - 1.0);
+                let d = match face {
+                    0 => Vec3::new(1.0, -t, s),
+                    1 => Vec3::new(-1.0, -t, -s),
+                    2 => Vec3::new(s, 1.0, -t),
+                    3 => Vec3::new(s, -1.0, t),
+                    4 => Vec3::new(s, -t, -1.0),
+                    _ => Vec3::new(s, t, 1.0),
+                }
+                .normalize();
+                let off_axis = -d.z;
+                let mut light = off_axis.max(0.0);
+                if cone > -1.0 {
+                    let (edge, full) = (cone, cone + (1.0 - cone) * softness.clamp(0.0, 1.0) + 1e-4);
+                    let f = ((off_axis - edge) / (full - edge)).clamp(0.0, 1.0);
+                    light *= f * f * (3.0 - 2.0 * f);
+                }
+                let at = ((y * size * 6 + face * size + x) * 4) as usize;
+                let v = (light * 255.0).round() as u8;
+                data[at..at + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+    }
+    let mut image = Image::new(
+        Extent3d { width: size * 6, height: size, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.sampler = ImageSampler::linear();
+    image
 }
 
 /// A prim with a `lod` variant set: its bounding sphere (in its body's frame when a body carries it), its level now, and each level's entities.
@@ -428,7 +479,8 @@ pub(crate) fn build(
 
     // Lights.
     let pi = std::f32::consts::PI;
-    let (sky, sky_mean) = crate::sky::cubemap(world, scene).unzip();
+    let sky = crate::sky::cubemap(world, scene);
+    let sky_mean = sky.as_ref().map(|d| d.mean);
     let dome = scene.dome.as_ref().map_or(Vec3::ZERO, |d| vec3(d.radiance));
     let lamps_on = options.lamps && !scene.lamps.is_empty();
     let lit_by_stage = scene.sun.is_some() || scene.dome.is_some() || lamps_on;
@@ -470,8 +522,10 @@ pub(crate) fn build(
             ))
             .id()
     });
+    let mut lamps = Vec::new();
     if lamps_on {
-        world.insert_resource(PointLightShadowMap { size: 1024 });
+        world.insert_resource(PointLightShadowMap { size: options.grade.night.lamp_shadow_size as usize });
+        let mut masks: HashMap<(u32, u32), Handle<Image>> = HashMap::new();
         for l in &scene.lamps {
             let peak = l.intensity.max_element();
             if peak <= 0.0 {
@@ -482,25 +536,26 @@ pub(crate) fn build(
             // Its reach: where a white surface facing it shows the darkest 8-bit code above black (1/255 of sRGB's
             // range is 1/(255 * 12.92) linear): past that it changes no pixel.
             let range = (peak * 255.0 * 12.92).sqrt();
-            let at = Transform::from_translation(vec3(l.position));
-            if l.omni {
-                world.spawn((PointLight { intensity: lumens, color, range, shadow_maps_enabled: false, ..default() }, at));
-                continue;
-            }
-            // A one-sided emitter (RectLight, DiskLight) falls off as cos(angle) off its axis: a spot light open to
-            // the horizon fades as smoothstep(cos), within 8% of it everywhere. UsdLux shaping narrows the cone.
-            let (outer, inner) = if l.cone > -1.0 {
-                let outer = l.cone.clamp(-1.0, 1.0).acos().min(pi / 2.0);
-                (outer, outer * (1.0 - l.softness.clamp(0.0, 1.0)))
-            } else {
-                (pi / 2.0, 0.0)
-            };
             let axis = vec3(l.axis).normalize_or(Vec3::NEG_Z);
-            world.spawn((
-                SpotLight { intensity: lumens, color, range, outer_angle: outer, inner_angle: inner, shadow_maps_enabled: false, ..default() },
-                at.looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z }),
-            ));
+            let at = Transform::from_translation(vec3(l.position)).looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z });
+            let mut e = world.spawn((PointLight { intensity: lumens, color, range, shadow_maps_enabled: false, ..default() }, at));
+            // A one-sided emitter (RectLight, DiskLight) falls off as cos(angle) off its axis, UsdLux shaping narrowing
+            // it to a cone: a point light seen through that mask (in the light's frame, its axis -z).
+            if !l.omni {
+                let key = (l.cone.to_bits(), l.softness.to_bits());
+                let mask = match masks.get(&key) {
+                    Some(m) => m.clone(),
+                    None => {
+                        let image = lamp_mask(l.cone, l.softness);
+                        let id = e.world_scope(|w| w.resource_mut::<Assets<Image>>().add(image));
+                        masks.insert(key, id.clone());
+                        id
+                    }
+                };
+                e.insert(PointLightTexture { image: mask, cubemap_layout: CubemapLayout::SequenceHorizontal });
+            }
+            lamps.push(Lamp { entity: e.id(), position: l.position, peak });
         }
     }
-    Built { carried, lods, ambient, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight }
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight }
 }

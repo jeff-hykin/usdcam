@@ -267,7 +267,18 @@ impl<'s> Camera<'s> {
                     .insert(probe::Probe::new(&self.stage.scene, drawn, self.look.near)?)
             }
         };
-        let (meters, bodies) = probe.render(pose.eye, pose.optical)?;
+        let (mut meters, bodies) = probe.render(pose.eye, pose.optical)?;
+        // Splats (which the probe does not draw): their depth where they are nearer than any mesh, as the stage's own (body 0).
+        let drawn = self.remap.as_ref().map_or(self.lens.pinhole, |r| r.source);
+        let mut bodies = bodies;
+        if let Some(splats) = self.renderer.splat_depth(drawn, self.look.near, pose.eye, pose.optical)? {
+            for ((m, b), s) in meters.iter_mut().zip(bodies.iter_mut()).zip(splats) {
+                if s > 0.0 && (*m == 0.0 || s < *m) {
+                    *m = s;
+                    *b = 0;
+                }
+            }
+        }
         let p = self.lens.pinhole;
         let (meters, bodies) = match &self.remap {
             Some(remap) => (remap.nearest(&meters), remap.nearest(&bodies)),
