@@ -389,6 +389,8 @@ pub(crate) fn build(
                 base_color_texture: tex,
                 normal_map_texture: normal,
                 metallic_roughness_texture: metal_rough_texture,
+                clearcoat: m.clearcoat,
+                clearcoat_perceptual_roughness: m.clearcoat_roughness,
                 perceptual_roughness: m.roughness_map.as_ref().map_or(m.roughness, factor),
                 metallic: m.metallic_map.as_ref().map_or(m.metallic.unwrap_or(0.0), factor),
                 // usdcam 0.1's diffuse-only materials (no metallic input): Bevy's dielectric 4% reflectance stays.
@@ -496,7 +498,7 @@ pub(crate) fn build(
     let peak = ambient.max_element();
     world.insert_resource(GlobalAmbientLight {
         color: if peak > 0.0 { Color::linear_rgb(ambient.x / peak, ambient.y / peak, ambient.z / peak) } else { Color::BLACK },
-        brightness: if sky.is_some() { 0.0 } else { peak },
+        brightness: if sky.is_some() { peak * options.grade.ambient_fill } else { peak },
         affects_lightmapped_meshes: false,
     });
     if let Some(sun) = &scene.sun {

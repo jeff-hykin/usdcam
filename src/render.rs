@@ -202,6 +202,7 @@ pub(crate) struct Engine {
     /// The lod rule's focal length (the first camera's), threshold and hysteresis.
     lod: (f32, f32, f32),
     environment: Environment,
+    directional_sky: bool,
     /// How many lamps cast shadows.
     lamp_shadows: usize,
     /// The splats' sort buffers were in place after the last update, and before the one before it (see `settle_splats`).
@@ -264,7 +265,7 @@ impl Engine {
         let built = crate::world::build(world, scene, moving, hidden, options);
         let splats = crate::gaussians::spawn(world, scene);
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, lamp_shadows: options.grade.night.lamp_shadows as usize, splats_ready: false, splats_settled: false })
+        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, splats_ready: false, splats_settled: false })
     }
 
     /// A camera drawing into `output`'s light target as `options` say; its index.
@@ -473,6 +474,14 @@ impl Engine {
                 if !filtered {
                     // Nothing to filter (no sky) or not yet: only a camera with a sky waits for it.
                     return self.built.sky.is_some() && self.cameras_with_sky();
+                }
+                if self.directional_sky {
+                    // Keep Bevy's filtered irradiance; stop regenerating the static environment.
+                    let world = self.apps.main.world_mut();
+                    let filtered: Vec<Entity> = world.query_filtered::<Entity, With<GeneratedEnvironmentMapLight>>().iter(world).collect();
+                    for e in filtered { world.entity_mut(e).remove::<GeneratedEnvironmentMapLight>(); }
+                    self.environment = Environment::Done;
+                    return true;
                 }
                 let a = self.built.ambient;
                 let world = self.apps.main.world_mut();

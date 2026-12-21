@@ -96,6 +96,11 @@ pub struct Material {
     /// A texture file multiplying `color`, decoded from sRGB unless its shader says raw.
     pub texture: Option<(String, bool)>,
     pub roughness: f32,
+    /// UsdPreviewSurface clearcoat weight and perceptual roughness.
+    #[serde(default)]
+    pub clearcoat: f32,
+    #[serde(default)]
+    pub clearcoat_roughness: f32,
     pub opacity: f32,
     pub emission: [f32; 3],
     /// The diffuse texture's UsdUVTexture scale and bias (rgb, alpha) and wrap modes.
@@ -225,6 +230,12 @@ pub struct Grade {
     /// `dimos:look:groundAlbedo`: what lies below the horizon in reflections and lights downward faces (a ground of this albedo under the sky), in place of the dome texture's lower half.
     #[serde(default)]
     pub ground_albedo: Option<Vec3>,
+    /// Keep the dome's directional irradiance instead of legacy uniform ambient.
+    #[serde(default)]
+    pub directional_sky: bool,
+    /// Optional ambient fill as a fraction of the dome mean, for indirect-light approximation.
+    #[serde(default)]
+    pub ambient_fill: f32,
     /// The lamps at night, bloom and fog (`dimos:look:*`, see `Night`).
     #[serde(default)]
     pub night: Night,
@@ -297,6 +308,8 @@ impl Default for Grade {
             grain: 0.0,
             occlusion: crate::ao::Occlusion::default(),
             ground_albedo: None,
+            directional_sky: false,
+            ambient_fill: 0.0,
             night: Night::default(),
         }
     }
@@ -1053,6 +1066,8 @@ impl Materials<'_> {
             color: shown.into(),
             texture: None,
             roughness: 0.5,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.01,
             opacity,
             emission: [0.0; 3],
             texture_scale: [1.0; 4],
@@ -1071,6 +1086,8 @@ impl Materials<'_> {
             if let Some(mut surface) = surface {
                 let shader = self.stage.prim(surface.shader.clone()).ok();
                 if let Some(shader) = &shader {
+                    material.clearcoat = number(shader, "inputs:clearcoat").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                    material.clearcoat_roughness = number(shader, "inputs:clearcoatRoughness").unwrap_or(0.01).clamp(0.0, 1.0) as f32;
                     if !surface.diffuse_color.is_set() {
                         if let Some(vt::Value::Vec3f(c)) =
                             connected(self.stage, shader, "inputs:diffuseColor")
@@ -2089,6 +2106,8 @@ pub fn load_with_layers(
             contact: graded("dimos:look:contactShadow", 0.0),
             contact_distance: graded("dimos:look:contactDistance", 1.5),
         },
+        ambient_fill: graded("dimos:look:ambientFill", 0.0).clamp(0.0, 1.0),
+        directional_sky: settings.as_ref().and_then(|s| flag(s, "dimos:look:directionalSky")).unwrap_or(false),
         ground_albedo: settings.as_ref().and_then(|s| color(s, "dimos:look:groundAlbedo")),
         night: {
             let d = Night::default();

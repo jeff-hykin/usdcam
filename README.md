@@ -107,3 +107,8 @@ macOS (Metal) and Linux (Vulkan, or GL). On a Linux machine with no GPU, install
 ## License
 
 Apache-2.0. This code was first written for [dimos](https://github.com/dimensionalOS/dimos)'s simulated cameras, Copyright 2026 Dimensional Inc.
+
+### Automotive finish and directional sky
+
+UsdPreviewSurface scalar `clearcoat` and `clearcoatRoughness` feed Bevy's dielectric clearcoat lobe (zero coat remains the default). `dimos:look:directionalSky = true` on RenderSettings keeps the dome's filtered directional diffuse irradiance instead of replacing it with the legacy uniform ambient. This is opt-in: existing scenes retain their lighting. It does not bake scene reflections or add indirect bounce lighting.
+`dimos:look:ambientFill` (0–1, default 0) adds a bounded fraction of the dome mean as fill; useful as an explicit approximation while indirect light is not baked. It is not global illumination.
