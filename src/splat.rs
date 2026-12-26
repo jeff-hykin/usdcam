@@ -174,6 +174,36 @@ impl Splats {
         Ok(splats)
     }
 
+    /// Read a splat file by its extension: a 3DGS .ply (`read_ply`) or an antimatter15 .splat (`parse_splat`).
+    pub fn read(path: impl AsRef<Path>) -> Result<Splats, String> {
+        let path = path.as_ref();
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("splat")) {
+            return Splats::read_ply(path);
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Splats::parse_splat(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// An antimatter15 .splat's bytes: 32 per splat, position (3 f32), linear scale (3 f32), sRGB color and opacity
+    /// (4 u8, color = 0.5 + C0 * f_dc as 3DGS's degree 0), rotation (4 u8, w x y z, each 128 + 128 * q).
+    pub fn parse_splat(bytes: &[u8]) -> Result<Splats, String> {
+        if bytes.len() % 32 != 0 {
+            return Err(format!("{} bytes is not a whole number of 32-byte splats", bytes.len()));
+        }
+        let f32_at = |b: &[u8], i: usize| f32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let mut splats = Splats { degree: 0, ..Default::default() };
+        for b in bytes.chunks_exact(32) {
+            splats.positions.push([f32_at(b, 0), f32_at(b, 4), f32_at(b, 8)]);
+            splats.scales.push([f32_at(b, 12), f32_at(b, 16), f32_at(b, 20)]);
+            splats.sh.push([0, 1, 2].map(|c| (b[24 + c] as f32 / 255.0 - 0.5) / SH_C0));
+            splats.opacities.push(b[27] as f32 / 255.0);
+            let q = Quat::from_xyzw(b[29] as f32 - 128.0, b[30] as f32 - 128.0, b[31] as f32 - 128.0, b[28] as f32 - 128.0);
+            let q = if q.length_squared() > 0.0 { q.normalize() } else { Quat::IDENTITY };
+            splats.rotations.push([q.w, q.x, q.y, q.z]);
+        }
+        Ok(splats)
+    }
+
     /// Write them as a 3DGS .ply (the inverse of `read_ply`).
     pub fn write_ply(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
@@ -227,16 +257,18 @@ pub struct SplatCloud {
     pub file: Option<String>,
 }
 
+/// The degree-0 spherical-harmonic basis, a constant.
+pub const SH_C0: f32 = 0.282_094_8;
+
 /// The 3DGS spherical-harmonic bases (Sloan's real SH with the reference implementation's signs) up to degree 3 along unit `d`.
 pub fn sh_bases(d: Vec3) -> [f32; 16] {
     let (x, y, z) = (d.x, d.y, d.z);
     let (xx, yy, zz) = (x * x, y * y, z * z);
-    const C0: f32 = 0.282_094_8;
     const C1: f32 = 0.488_602_5;
     const C2: [f32; 5] = [1.092_548_4, -1.092_548_4, 0.315_391_57, -1.092_548_4, 0.546_274_2];
     const C3: [f32; 7] = [-0.590_043_6, 2.890_611_4, -0.457_045_8, 0.373_176_33, -0.457_045_8, 1.445_305_7, -0.590_043_6];
     [
-        C0,
+        SH_C0,
         -C1 * y,
         C1 * z,
         -C1 * x,

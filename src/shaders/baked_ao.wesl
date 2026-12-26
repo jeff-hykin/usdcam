@@ -25,8 +25,23 @@ import bevy_pbr::{
     ssr::raymarch,
 };
 
+@if(BINDLESS)
+import bevy_pbr::render::mesh_bindings::mesh;
+
 // How much of the ambient a surface loses with something straight above it (the look's contactShadow).
-@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> contact: vec4<f32>;
+struct BakedOcclusionUniform {
+    contact: vec4<f32>,
+}
+@if(BINDLESS) {
+struct BakedOcclusionIndices {
+    material: u32,
+}
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage> occlusion_indices: array<BakedOcclusionIndices>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage> occlusion_array: array<BakedOcclusionUniform>;
+}
+@else {
+@group(constants::MATERIAL_BIND_GROUP) @binding(50) var<uniform> occlusion_uniform: BakedOcclusionUniform;
+}
 
 // How open the way straight up from `p` is (1: nothing within the ray, 0: something), as Bevy's contact shadow
 // marches it, without its jitter (a still has no frames after it to average a jitter out).
@@ -55,6 +70,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.specular_occlusion *= in.uv_b.x;
     }
     @if(!PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS) {
+        @if(BINDLESS)
+        let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+        @if(BINDLESS)
+        let contact = occlusion_array[occlusion_indices[slot].material].contact;
+        @else
+        let contact = occlusion_uniform.contact;
         if contact.x > 0.0 {
             // usdcam's world is z up.
             let open = open_above(pbr_input.world_position.xyz);

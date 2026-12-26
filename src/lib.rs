@@ -60,7 +60,7 @@ impl Stage {
     /// Compose and read the stage at `path` (its sublayers, references, payloads and variants; a 3DGS .ply is a stage of its splats alone), as `look` (textures, sun strength) and `style` draw it; from the cache (see `cache`) when no layer changed since.
     pub fn open(path: impl AsRef<Path>, look: &Look, style: &Style) -> Result<Stage, String> {
         let path = path.as_ref().to_string_lossy().into_owned();
-        if path.to_ascii_lowercase().ends_with(".ply") {
+        if [".ply", ".splat"].iter().any(|e| path.to_ascii_lowercase().ends_with(e)) {
             return Ok(Stage { scene: Scene::of_splats(&path)?, style: style.clone() });
         }
         let scene = cache::load(&path, &|_| None, "", look.textures, look.sun_strength, style)?;

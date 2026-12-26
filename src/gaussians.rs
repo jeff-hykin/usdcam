@@ -81,16 +81,43 @@ pub(crate) struct DepthCloud {
     pub size: glam::Vec3,
 }
 
-/// An entity per splat cloud, placed by its prim's world transform, and its twin in the position pass. Their colors are taken as sRGB and blended in the camera's linear light (before its tone curve), like any other surface.
-pub(crate) fn spawn(world: &mut World, scene: &Scene) -> Vec<DepthCloud> {
+/// `splats` lit as a surface of their color: each splat's color (sRGB) taken as its albedo, times `light` at its
+/// position in the world (`transform` places the cloud), and written back as sRGB. The view-dependent harmonics
+/// scale with the base color, so a splat keeps its sheen.
+pub fn lit(splats: &Splats, transform: glam::Mat4, light: impl Fn(glam::Vec3) -> glam::Vec3) -> Splats {
+    let to_linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let to_srgb = |c: f32| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let per = splats.coefficients();
+    let mut out = splats.clone();
+    for i in 0..splats.len() {
+        let e = light(transform.transform_point3(glam::Vec3::from(splats.positions[i])));
+        let dc = splats.sh[i * per];
+        for c in 0..3 {
+            // The color seen from every way at once: 0.5 plus the constant harmonic.
+            let base = (0.5 + crate::splat::SH_C0 * dc[c]).max(1e-4);
+            let k = to_srgb(to_linear(base) * e[c]) / base;
+            out.sh[i * per][c] = (k * base - 0.5) / crate::splat::SH_C0;
+            for j in 1..per {
+                out.sh[i * per + j][c] *= k;
+            }
+        }
+    }
+    out
+}
+
+/// An entity per splat cloud, placed by its prim's world transform, and its twin in the position pass. Their colors are lit by the stage's light at each splat (`light`, see `lit`), taken as sRGB and blended in the camera's linear light (before its tone curve), like any other surface.
+pub(crate) fn spawn(world: &mut World, scene: &Scene, light: impl Fn(glam::Vec3) -> glam::Vec3) -> Vec<DepthCloud> {
     let mut twins = Vec::new();
     for cloud in scene.splats.iter().filter(|c| !c.splats.is_empty()) {
-        let handle = world.resource_mut::<Assets<PlanarGaussian3d>>().add(planar(&cloud.splats));
+        let handle = world.resource_mut::<Assets<PlanarGaussian3d>>().add(planar(&lit(&cloud.splats, cloud.transform, &light)));
         let transform = Transform::from_matrix(Mat4::from_cols_array(&cloud.transform.to_cols_array()));
         let settings = CloudSettings {
             color_space: GaussianColorSpace::SrgbRec709Display,
             // The plugin's opacity-adaptive quad shrinks the splat's falloff with it (its OBB path assumes 3 sigma); a fixed 3-sigma quad keeps the falloff right.
             opacity_adaptive_radius: false,
+            // The sort key is distance squared's float bits: 24 of them keep 15 bits of mantissa (a tenth of a
+            // millimeter at 10 m), as good an order as 32, in three radix passes instead of four.
+            radix_sort_depth_bits: bevy_gaussian_splatting::gaussian::settings::RadixSortDepthBits::Bits24,
             ..default()
         };
         world.spawn((PlanarGaussian3dHandle(handle.clone()), settings.clone(), transform));

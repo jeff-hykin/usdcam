@@ -130,10 +130,23 @@ impl MaterialHandle {
 
 /// A mesh's `primvars:ao` (its second uv set's x) and the look's contact occlusion on the ambient and environment light.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[data(50, BakedOcclusionUniform, binding_array(101))]
+#[bindless(index_table(range(50..51), binding(100)))]
 pub(crate) struct BakedOcclusion {
     /// x: how much of the ambient a surface loses with something straight above it.
-    #[uniform(100)]
     contact: bevy::math::Vec4,
+}
+
+/// `BakedOcclusion` as its bindless slot holds it, so every material draws in one batch (a plain uniform made each its own).
+#[derive(Clone, Default, bevy::render::render_resource::ShaderType)]
+pub(crate) struct BakedOcclusionUniform {
+    contact: bevy::math::Vec4,
+}
+
+impl From<&BakedOcclusion> for BakedOcclusionUniform {
+    fn from(value: &BakedOcclusion) -> Self {
+        Self { contact: value.contact }
+    }
 }
 
 impl MaterialExtension for BakedOcclusion {
@@ -263,7 +276,14 @@ impl Engine {
         let adapter: wgpu::AdapterInfo = (**render.resource::<RenderAdapterInfo>()).clone();
         let world = apps.main.world_mut();
         let built = crate::world::build(world, scene, moving, hidden, options);
-        let splats = crate::gaussians::spawn(world, scene);
+        // A stage lit by the headlight alone (none of its own lights) shows its splats as captured.
+        let (ambient, lamps_on, as_captured) = (built.ambient, options.lamps && !scene.lamps.is_empty(), built.headlight.is_some());
+        let splats = crate::gaussians::spawn(world, scene, |p| {
+            if as_captured {
+                return glam::Vec3::ONE;
+            }
+            crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
+        });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
         Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, splats_ready: false, splats_settled: false })
     }
@@ -286,6 +306,7 @@ impl Engine {
         let mut camera = world.spawn((
             Camera3d::default(),
             RenderTarget::TextureView(handle),
+            RenderLayers::from_layers(&[0, crate::world::STILL_LAYER]),
             Projection::custom(PinholeProjection { lens: options.lens, near: options.near }),
             Hdr,
             // usdcam's own tone curves and grade follow (output.rs) on Bevy's linear light; Bevy's own curves when the look names one.

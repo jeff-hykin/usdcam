@@ -39,6 +39,12 @@ fn main() -> Result<(), String> {
             println!("{n:5} {k}");
         }
     }
+    if std::env::var_os("USDCAM_LAMPS").is_some() {
+        println!("dome {:?} sun {:?}", s.dome.as_ref().map(|d| d.radiance), s.sun.as_ref().map(|x| x.irradiance));
+        for l in &s.lamps {
+            println!("lamp at {:?} intensity {:?} omni {} cone {:.3}", l.position, l.intensity, l.omni, l.cone);
+        }
+    }
     if std::env::var_os("USDCAM_DEBUG").is_some() {
         for p in s.placements.iter().take(40) {
             println!("mesh {} ({} tris) lod {:?} at {:?}", p.mesh, s.meshes[p.mesh].vertices.len() / 3, p.lod, p.transform.w_axis);

@@ -426,7 +426,7 @@ fn splat_cloud(
         .filter(|f| !f.is_empty())
         .map(|f| f.resolved_path().unwrap_or(f.asset_path()).to_string());
     let splats = match &file {
-        Some(file) => match crate::splat::Splats::read_ply(file) {
+        Some(file) => match crate::splat::Splats::read(file) {
             Ok(splats) => {
                 files.push(file.clone());
                 splats
@@ -445,7 +445,7 @@ fn splat_cloud(
 impl Scene {
     /// A stage of splats alone (no meshes or lights): the 3DGS .ply at `path`, unmoved.
     pub fn of_splats(path: &str) -> Result<Scene, String> {
-        let splats = crate::splat::Splats::read_ply(path)?;
+        let splats = crate::splat::Splats::read(path)?;
         let (low, high) = splats.positions.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), p| {
             (low.min(Vec3::from(*p)), high.max(Vec3::from(*p)))
         });

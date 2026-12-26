@@ -50,6 +50,10 @@ fn main() -> Result<(), String> {
     rig.render(&warm)?;
     let ready_seconds = opened.elapsed().as_secs_f64();
     let mut images = vec![Vec::new(); cameras];
+    let capture = std::env::var_os("USDCAM_BENCH_CAPTURE").map(std::path::PathBuf::from);
+    if let Some(dir) = &capture {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     let mut times = Vec::new();
     let started = Instant::now();
     for i in 0..frames {
@@ -69,6 +73,12 @@ fn main() -> Result<(), String> {
             for (rgb, image) in rig.render(&views)?.into_iter().zip(images.iter_mut()) {
                 *image = rgb.data;
             }
+        }
+        // Diagnostic capture only: encoding is included in timing, so do not use
+        // captured runs as throughput benchmarks.
+        if let Some(dir) = capture.as_ref().filter(|_| !images[0].is_empty()) {
+            image::save_buffer(dir.join(format!("{i:05}.jpg")), &images[0], 1920, 1080, image::ColorType::Rgb8)
+                .map_err(|e| e.to_string())?;
         }
         std::hint::black_box(&images);
         times.push(begun.elapsed().as_secs_f64() * 1000.0);

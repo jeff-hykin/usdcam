@@ -158,3 +158,81 @@ fn a_splat_cloud_draws_and_its_depth_joins_the_meshes() {
     assert!((m - 4.0).abs() < 0.05, "the wall is 4 m along the axis, got {m}");
     assert_eq!(depth.meters[0], 0.0, "nothing in the corner");
 }
+
+/// An antimatter15 .splat (32 bytes a splat) as its writer quantizes 3DGS's: color and opacity to 8 bits, the rotation to 8 bits a component.
+fn splat_bytes(s: &Splats) -> Vec<u8> {
+    let c0 = 0.282_094_8f32;
+    let mut out = Vec::new();
+    for i in 0..s.len() {
+        for v in s.positions[i].iter().chain(s.scales[i].iter()) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let dc = s.sh[i * s.coefficients()];
+        for c in dc {
+            out.push(((0.5 + c0 * c).clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+        out.push((s.opacities[i] * 255.0).round() as u8);
+        for q in s.rotations[i] {
+            out.push((q * 128.0 + 128.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_splat_file_reads_as_its_quantized_splats() {
+    let splats = cloud(64);
+    let path = scratch("cloud.splat");
+    std::fs::write(&path, splat_bytes(&splats)).unwrap();
+    let read = Splats::read(&path).unwrap();
+    assert_eq!((read.len(), read.degree), (64, 0));
+    let c0 = 0.282_094_8f32;
+    for i in 0..64 {
+        assert_eq!(read.positions[i], splats.positions[i]);
+        assert_eq!(read.scales[i], splats.scales[i]);
+        assert!((read.opacities[i] - splats.opacities[i]).abs() <= 0.5 / 255.0 + 1e-6);
+        let (a, b) = (Quat::from_array([read.rotations[i][1], read.rotations[i][2], read.rotations[i][3], read.rotations[i][0]]), Quat::from_array([splats.rotations[i][1], splats.rotations[i][2], splats.rotations[i][3], splats.rotations[i][0]]));
+        assert!(a.dot(b).abs() > 0.995, "rotation {i}: {a} vs {b}");
+        for c in 0..3 {
+            let (got, want) = (0.5 + c0 * read.sh[i][c], (0.5 + c0 * splats.sh[i * 16][c]).clamp(0.0, 1.0));
+            assert!((got - want).abs() <= 0.5 / 255.0 + 1e-5, "color {i}.{c}: {got} vs {want}");
+        }
+    }
+    // A stage of the .splat alone.
+    let stage = Stage::open(path.to_str().unwrap(), &Look::default(), &Default::default()).unwrap();
+    assert_eq!(stage.scene.splats[0].splats.len(), 64);
+    assert!(Splats::parse_splat(&[0u8; 33]).is_err());
+}
+
+#[test]
+fn splats_are_lit_as_surfaces_of_their_color() {
+    let srgb = |c: f32| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let c0 = 0.282_094_8f32;
+    let splats = cloud(8);
+    // The light at a splat: brighter the further along x.
+    let light = |p: Vec3| Vec3::new(0.5, 1.0, 2.0) * (1.0 + p.x);
+    let placed = Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0));
+    let lit = usdcam::gaussians::lit(&splats, placed, light);
+    for i in 0..8 {
+        let e = light(placed.transform_point3(Vec3::from(splats.positions[i])));
+        for c in 0..3 {
+            let base = 0.5 + c0 * splats.sh[i * 16][c];
+            let shown = 0.5 + c0 * lit.sh[i * 16][c];
+            if base > 1e-3 {
+                // Its color seen from every way at once, in linear light, is its own times the light.
+                assert!((linear(shown) - linear(base) * e[c]).abs() < 1e-4 * (1.0 + linear(base) * e[c]), "splat {i} channel {c}");
+                // The view-dependent harmonics scale with it.
+                let k = srgb(linear(base) * e[c]) / base;
+                assert!((lit.sh[i * 16 + 5][c] - k * splats.sh[i * 16 + 5][c]).abs() < 1e-4);
+            }
+        }
+    }
+    // A light of one changes nothing.
+    let same = usdcam::gaussians::lit(&splats, placed, |_| Vec3::ONE);
+    for (a, b) in same.sh.iter().zip(&splats.sh) {
+        for c in 0..3 {
+            assert!((a[c] - b[c]).abs() < 1e-4);
+        }
+    }
+}

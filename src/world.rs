@@ -34,6 +34,8 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 
+use bevy::camera::visibility::RenderLayers;
+
 use crate::render::Options;
 use crate::scene::{Map, Scene, Vertex, Wrap};
 
@@ -68,6 +70,86 @@ pub(crate) struct Lamp {
 /// +x, -x, +y, -y, -z, +z side by side, each read as `pbr_lighting.wesl`'s `cubemap_uv` reads it): cos(angle) off the
 /// light's -z, times UsdLux shaping's cone (`cone` its half-angle's cosine, -1 none) with its outer `softness` fading,
 /// as usdcam 0.1 shaded a lamp.
+/// A lamp's reach: where a white surface facing it shows the darkest 8-bit code above black (1/255 of sRGB's range
+/// is 1/(255 * 12.92) linear); past that it changes no pixel.
+fn lamp_reach(peak: f32) -> f32 {
+    if peak <= 0.0 { 0.0 } else { (peak * 255.0 * 12.92).sqrt() }
+}
+
+/// A one-sided lamp's share of its axis' light `off_axis` (the cosine) away from it: cos(angle), narrowed to its UsdLux cone.
+fn lamp_shaping(off_axis: f32, cone: f32, softness: f32) -> f32 {
+    let mut light = off_axis.max(0.0);
+    if cone > -1.0 {
+        let (edge, full) = (cone, cone + (1.0 - cone) * softness.clamp(0.0, 1.0) + 1e-4);
+        let f = ((off_axis - edge) / (full - edge)).clamp(0.0, 1.0);
+        light *= f * f * (3.0 - 2.0 * f);
+    }
+    light
+}
+
+/// The light at `p` in usdcam's units (what a white surface facing each light shows), as the meshes' lights give it
+/// without shadows: `ambient`, the sun, and when `lamps_on` each lamp's intensity over distance squared, shaped as
+/// its point light's mask and faded out at its range as Bevy fades a point light.
+pub(crate) fn light_at(scene: &Scene, ambient: glam::Vec3, lamps_on: bool, p: glam::Vec3) -> glam::Vec3 {
+    let mut light = ambient + scene.sun.as_ref().map_or(glam::Vec3::ZERO, |s| s.irradiance);
+    for l in scene.lamps.iter().filter(|_| lamps_on) {
+        let peak = l.intensity.max_element();
+        let to = p - l.position;
+        let d2 = to.length_squared().max(1e-4);
+        let range2 = peak * 255.0 * 12.92;
+        if peak <= 0.0 || d2 >= range2 {
+            continue;
+        }
+        let shaping = if l.omni { 1.0 } else { lamp_shaping(to.normalize().dot(l.axis.normalize_or(glam::Vec3::NEG_Z)), l.cone, l.softness) };
+        let window = (1.0 - (d2 / range2).powi(2)).clamp(0.0, 1.0).powi(2);
+        light += l.intensity * shaping * window / d2;
+    }
+    light
+}
+
+/// The render layer the cameras see the stage's still geometry on (cameras see layer 0 and this one). Still
+/// geometry is on it rather than on 0, so a lamp (its layers 0 and its own) lights every camera but takes as
+/// shadow casters only what moves (layer 0) and the still meshes its light reaches (its own layer).
+pub(crate) const STILL_LAYER: usize = 2;
+/// Lamp `i` of the stage's (its index in `Scene.lamps`) has render layer `LAMP_LAYERS + i`.
+const LAMP_LAYERS: usize = 16;
+
+/// Whether a sphere (`center`, `radius`) reaches where lamp `l` sheds light: within its reach and, for a one-sided
+/// lamp, inside its cone (its UsdLux cone, or the hemisphere it faces) where its mask is above zero. Nothing outside
+/// that can block its light, so nothing outside it casts its shadow.
+fn lit_by(l: &crate::scene::Lamp, reach: f32, center: glam::Vec3, radius: f32) -> bool {
+    let v = center - l.position;
+    let distance = v.length();
+    if distance - radius > reach {
+        return false;
+    }
+    if l.omni || distance <= radius {
+        return true;
+    }
+    let cos = if l.cone > -1.0 { l.cone.clamp(-1.0, 1.0) } else { 0.0 };
+    let sin = (1.0 - cos * cos).max(0.0).sqrt();
+    let along = v.dot(l.axis.normalize_or(glam::Vec3::NEG_Z));
+    let across = (distance * distance - along * along).max(0.0).sqrt();
+    // The sphere's center's distance to the cone's surface (to its apex when it lies behind it).
+    let outside = if along * cos + across * sin < 0.0 { distance } else { across * cos - along * sin };
+    outside <= radius
+}
+
+/// The bounding sphere of `positions` placed by `transform`.
+fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]>, transform: glam::Mat4) -> (glam::Vec3, f32) {
+    let (mut low, mut high) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+    for p in positions {
+        low = low.min(glam::Vec3::from(p));
+        high = high.max(glam::Vec3::from(p));
+    }
+    if low.x > high.x {
+        return (transform.w_axis.truncate(), 0.0);
+    }
+    let center = transform.transform_point3((low + high) / 2.0);
+    let scale = transform.x_axis.truncate().length().max(transform.y_axis.truncate().length()).max(transform.z_axis.truncate().length());
+    (center, (high - low).length() / 2.0 * scale)
+}
+
 fn lamp_mask(cone: f32, softness: f32) -> Image {
     // Fine enough that a texel spans under a degree: the cone's edge and the falloff stay smooth.
     let size = 128u32;
@@ -85,13 +167,7 @@ fn lamp_mask(cone: f32, softness: f32) -> Image {
                     _ => Vec3::new(s, t, 1.0),
                 }
                 .normalize();
-                let off_axis = -d.z;
-                let mut light = off_axis.max(0.0);
-                if cone > -1.0 {
-                    let (edge, full) = (cone, cone + (1.0 - cone) * softness.clamp(0.0, 1.0) + 1e-4);
-                    let f = ((off_axis - edge) / (full - edge)).clamp(0.0, 1.0);
-                    light *= f * f * (3.0 - 2.0 * f);
-                }
+                let light = lamp_shaping(-d.z, cone, softness);
                 let at = ((y * size * 6 + face * size + x) * 4) as usize;
                 let v = (light * 255.0).round() as u8;
                 data[at..at + 4].copy_from_slice(&[v, v, v, 255]);
@@ -446,12 +522,30 @@ pub(crate) fn build(
             })
             .collect()
     };
-    for (mesh, material, body, baked) in part_meshes {
+    // Which lamps' shadows a still mesh casts (see `STILL_LAYER`): only when lamps cast shadows at all.
+    let lamps_on = options.lamps && !scene.lamps.is_empty();
+    let reaches: Vec<f32> = scene.lamps.iter().map(|l| lamp_reach(l.intensity.max_element())).collect();
+    let still_layers = |positions: &mut dyn Iterator<Item = [f32; 3]>, transform: glam::Mat4| -> Option<RenderLayers> {
+        if !lamps_on || options.grade.night.lamp_shadows == 0 {
+            return None;
+        }
+        let (center, radius) = bounding_sphere(positions, transform);
+        let mut layers = RenderLayers::layer(STILL_LAYER);
+        for (i, l) in scene.lamps.iter().enumerate() {
+            if reaches[i] > 0.0 && lit_by(l, reaches[i], center, radius) {
+                layers = layers.with(LAMP_LAYERS + i);
+            }
+        }
+        Some(layers)
+    };
+    for ((mesh, material, body, baked), part) in part_meshes.into_iter().zip(scene.parts.iter().filter(|p| drawn(p.body) && !p.vertices.is_empty() && scene.materials[p.material].opacity > 0.0)) {
         let handle = materials.get(world, material, baked);
         let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
         handle.insert(&mut e);
         if let Some(b) = carried_by(body) {
             carried.push(Carried { body: b, entity: e.id(), local: Mat4::IDENTITY });
+        } else if let Some(layers) = still_layers(&mut part.vertices.iter().map(|v| v.position), glam::Mat4::IDENTITY) {
+            e.insert(layers);
         }
     }
     let mut lods: Vec<Lod> = scene
@@ -467,6 +561,8 @@ pub(crate) fn build(
         handle.insert(&mut e);
         if let Some(b) = carried_by(p.body) {
             carried.push(Carried { body: b, entity: e.id(), local });
+        } else if let Some(layers) = still_layers(&mut scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform) {
+            e.insert(layers);
         }
         if let Some((group, level)) = p.lod {
             if let Some(g) = lods.get_mut(group as usize) {
@@ -486,7 +582,6 @@ pub(crate) fn build(
     let sky = crate::sky::cubemap(world, scene);
     let sky_mean = sky.as_ref().map(|d| d.mean);
     let dome = scene.dome.as_ref().map_or(Vec3::ZERO, |d| vec3(d.radiance));
-    let lamps_on = options.lamps && !scene.lamps.is_empty();
     let lit_by_stage = scene.sun.is_some() || scene.dome.is_some() || lamps_on;
     let headlight_on = options.headlight.unwrap_or(!lit_by_stage);
     // The dome lights every surface evenly (Bevy's ambient light is radiance, as the dome is): its radiance, times its
@@ -515,6 +610,8 @@ pub(crate) fn build(
             },
             // The cascades reach across the whole stage and no further: nothing past it casts or catches a shadow.
             CascadeShadowConfigBuilder { maximum_distance: (high - low).length().max(1.0), ..default() }.build(),
+            // Everything casts the sun's shadow, still geometry too.
+            RenderLayers::from_layers(&[0, STILL_LAYER]),
             Transform::IDENTITY.looking_to(d, if d.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z }),
         ));
     }
@@ -523,6 +620,7 @@ pub(crate) fn build(
             .spawn((
                 DirectionalLight { illuminance: pi * options.style.headlight_diffuse, shadow_maps_enabled: false, ..default() },
                 Transform::IDENTITY,
+                RenderLayers::from_layers(&[0, STILL_LAYER]),
             ))
             .id()
     });
@@ -539,19 +637,22 @@ pub(crate) fn build(
     if lamps_on {
         world.insert_resource(PointLightShadowMap { size: options.grade.night.lamp_shadow_size as usize });
         let mut masks: HashMap<(u32, u32), Handle<Image>> = HashMap::new();
-        for l in &scene.lamps {
+        for (index, l) in scene.lamps.iter().enumerate() {
             let peak = l.intensity.max_element();
             if peak <= 0.0 {
                 continue;
             }
             let color = Color::linear_rgb(l.intensity.x / peak, l.intensity.y / peak, l.intensity.z / peak);
             let lumens = 4.0 * pi * pi * peak;
-            // Its reach: where a white surface facing it shows the darkest 8-bit code above black (1/255 of sRGB's
-            // range is 1/(255 * 12.92) linear): past that it changes no pixel.
-            let range = (peak * 255.0 * 12.92).sqrt();
+            let range = lamp_reach(peak);
             let axis = vec3(l.axis).normalize_or(Vec3::NEG_Z);
             let at = Transform::from_translation(vec3(l.position)).looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z });
-            let mut e = world.spawn((PointLight { intensity: lumens, color, range, shadow_maps_enabled: false, ..default() }, at));
+            let mut e = world.spawn((
+                PointLight { intensity: lumens, color, range, shadow_maps_enabled: false, ..default() },
+                at,
+                // Every camera's (layer 0), and its own: its shadow casters are what moves and the still meshes it reaches.
+                RenderLayers::from_layers(&[0, LAMP_LAYERS + index]),
+            ));
             // Lighting the haze (only while it casts shadows, which Bevy's volumetric light marches through).
             if options.grade.night.volumetric > 0.0 {
                 e.insert(VolumetricLight);
@@ -575,4 +676,56 @@ pub(crate) fn build(
         }
     }
     Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn downlight(cone: f32) -> crate::scene::Lamp {
+        crate::scene::Lamp { position: glam::Vec3::new(0.0, 0.0, 10.0), axis: glam::Vec3::NEG_Z, intensity: glam::Vec3::splat(100.0), omni: false, cone, softness: 0.0 }
+    }
+
+    #[test]
+    fn a_lamp_reaches_what_its_cone_lights() {
+        // A 60 degree half-angle cone 10 m up meets the ground 17.3 m out.
+        let l = downlight(60f32.to_radians().cos());
+        let reach = lamp_reach(100.0);
+        assert!(lit_by(&l, reach, glam::Vec3::new(0.0, 0.0, 0.0), 0.1));
+        assert!(lit_by(&l, reach, glam::Vec3::new(17.0, 0.0, 0.0), 0.1));
+        assert!(!lit_by(&l, reach, glam::Vec3::new(18.0, 0.0, 0.0), 0.1));
+        // A sphere reaching into the cone counts.
+        assert!(lit_by(&l, reach, glam::Vec3::new(18.0, 0.0, 0.0), 1.0));
+        // Above the lamp, and past its reach, nothing.
+        assert!(!lit_by(&l, reach, glam::Vec3::new(0.0, 0.0, 12.0), 1.0));
+        assert!(!lit_by(&l, reach, glam::Vec3::new(0.0, 0.0, 10.0 - reach - 2.0), 1.0));
+        // One without a cone lights the half it faces; one shining every way, everything in reach.
+        assert!(lit_by(&downlight(-1.0), reach, glam::Vec3::new(50.0, 0.0, 9.0), 0.1));
+        assert!(!lit_by(&downlight(-1.0), reach, glam::Vec3::new(50.0, 0.0, 11.0), 0.1));
+        assert!(lit_by(&crate::scene::Lamp { omni: true, ..downlight(0.9) }, reach, glam::Vec3::new(0.0, 0.0, 20.0), 0.1));
+    }
+
+    #[test]
+    fn a_splat_is_lit_by_the_lamp_it_stands_under() {
+        let scene = Scene {
+            materials: Vec::new(),
+            parts: Vec::new(),
+            meshes: Vec::new(),
+            placements: Vec::new(),
+            lods: Vec::new(),
+            sun: None,
+            dome: None,
+            lamps: vec![downlight(60f32.to_radians().cos())],
+            tone_map: None,
+            scene_lamps: None,
+            grade: Default::default(),
+            bounds: (glam::Vec3::ZERO, glam::Vec3::ONE),
+            splats: Vec::new(),
+        };
+        let under = light_at(&scene, glam::Vec3::splat(0.05), true, glam::Vec3::new(0.0, 0.0, 0.0));
+        let beside = light_at(&scene, glam::Vec3::splat(0.05), true, glam::Vec3::new(30.0, 0.0, 0.0));
+        assert!((under.x - (0.05 + 100.0 / 100.0)).abs() < 0.01, "{under}");
+        assert!((beside.x - 0.05).abs() < 1e-6, "{beside}");
+        assert_eq!(light_at(&scene, glam::Vec3::splat(0.05), false, glam::Vec3::ZERO), glam::Vec3::splat(0.05));
+    }
 }

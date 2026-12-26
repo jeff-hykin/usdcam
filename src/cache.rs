@@ -123,7 +123,7 @@ fn read(file: &Path) -> Option<Scene> {
     let mut splats = Vec::with_capacity(header.splats.len());
     for (count, degree, transform, file) in &header.splats {
         let data = match file {
-            Some(file) => crate::splat::Splats::read_ply(file).ok()?,
+            Some(file) => crate::splat::Splats::read(file).ok()?,
             None => {
                 let per = ((degree + 1) * (degree + 1)) as usize;
                 let mut take = |bytes: usize| -> Option<&[u8]> {
