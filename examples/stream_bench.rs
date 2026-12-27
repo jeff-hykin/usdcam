@@ -90,7 +90,8 @@ fn main() -> Result<(), String> {
         }
     }
     let wall = started.elapsed().as_secs_f64();
-    let mut warm = times[10..].to_vec();
+    // Past the first ten frames (warming up), or all of a shorter run.
+    let mut warm = times[10.min(times.len() - 1)..].to_vec();
     warm.sort_by(f64::total_cmp);
     println!(
         "{} camera(s) 1920x1080 {} {} samples={}: {:.1} fps per camera, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms; scene {:.1} s, first frame at {:.1} s",
