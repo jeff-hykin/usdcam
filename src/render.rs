@@ -31,7 +31,7 @@ use bevy::{
     pbr::{generate::RenderEnvironmentMap, ExtendedMaterial, MaterialExtension},
     render::render_resource::AsBindGroup,
     shader::ShaderRef,
-    app::{AppLabel, PluginsState, SubApps, TerminalCtrlCHandlerPlugin},
+    app::{AppLabel, PluginsState, SubApps, TaskPoolThreadAssignmentPolicy, TerminalCtrlCHandlerPlugin},
     camera::{visibility::RenderLayers, CameraProjection, Exposure, Hdr, ManualTextureViewHandle, RenderTarget},
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
     light::{EnvironmentMapLight, GeneratedEnvironmentMapLight, Skybox},
@@ -285,6 +285,16 @@ enum Environment {
 }
 
 /// The tracing subscriber, Ctrl-C handler, window loop and render thread are the host's or not wanted: Bevy's own are left out.
+/// Ask the OS to run the calling thread as user-interactive work (macOS: Apple silicon's performance cores; a busy
+/// machine otherwise moves a frame's work onto efficiency cores and it misses its rate).
+pub(crate) fn interactive_thread() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: sets the calling thread's own QoS class; no memory is touched.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
 fn headless() -> Result<SubApps, String> {
     let mut app = App::new();
     let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
@@ -304,7 +314,14 @@ fn headless() -> Result<SubApps, String> {
             .disable::<WinitPlugin>()
             .disable::<LogPlugin>()
             .disable::<TerminalCtrlCHandlerPlugin>()
-            .disable::<PipelinedRenderingPlugin>(),
+            .disable::<PipelinedRenderingPlugin>()
+            // A frame waits on its slowest system: the threads that run them ask for the performance cores.
+            .set(TaskPoolPlugin {
+                task_pool_options: TaskPoolOptions {
+                    compute: TaskPoolThreadAssignmentPolicy { on_thread_spawn: Some(Arc::new(interactive_thread)), ..TaskPoolOptions::default().compute },
+                    ..default()
+                },
+            }),
     );
     bevy::asset::embedded_asset!(app, "shaders/baked_ao.wesl");
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusion>>::default());
@@ -326,6 +343,8 @@ fn headless() -> Result<SubApps, String> {
 
 impl Engine {
     fn new(scene: &Scene, moving: &BTreeSet<usize>, hidden: &BTreeSet<usize>, options: &Options) -> Result<Engine, String> {
+        // The thread that makes the engine is the one that draws with it.
+        interactive_thread();
         let mut apps = headless()?;
         let render = apps.sub_apps.get(&RenderApp.intern()).ok_or("no render app")?.world();
         let device = render.resource::<RenderDevice>().wgpu_device().clone();
@@ -861,6 +880,21 @@ impl Renderer {
         };
         self.collect(last, rgb)?;
         Ok(true)
+    }
+
+    /// Streaming several renderers on one engine (the others made with `view`) in one Bevy update and one submit:
+    /// start each one's frame from its view and fill `images` (one per renderer, reused) with the frames started on
+    /// the call before; false on the first call.
+    pub fn render_all_into(renderers: &mut [&mut Renderer], views: &[(Vec3, Mat3)], poses: &HashMap<usize, Mat4>, images: &mut [Vec<u8>]) -> Result<bool, String> {
+        let at = Renderer::submit(renderers, views, poses)?;
+        let mut ready = true;
+        for ((renderer, at), image) in renderers.iter_mut().zip(at).zip(images.iter_mut()) {
+            match renderer.pending.replace(at) {
+                Some(last) => renderer.collect(last, image)?,
+                None => ready = false,
+            }
+        }
+        Ok(ready)
     }
 
     /// The last frame `render_into` started, waited for (true when there was one).

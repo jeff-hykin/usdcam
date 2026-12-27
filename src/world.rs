@@ -34,7 +34,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 
-use bevy::camera::visibility::RenderLayers;
+use bevy::camera::visibility::{NoCpuCulling, RenderLayers};
 
 use crate::render::Options;
 use crate::scene::{Map, Scene, Vertex, Wrap};
@@ -703,7 +703,9 @@ pub(crate) fn build(
                 e.insert(layers);
             }
             if !still_casts {
-                e.insert(NotShadowCaster);
+                // Nothing it would shadow draws a shadow: not a caster, and culled to the cameras on the GPU (Bevy's
+                // GPU preprocessing), instead of tested on the CPU against every view each frame.
+                e.insert((NotShadowCaster, NoCpuCulling));
             }
             if let Some(slot) = &slot {
                 e.insert(tag(slot));
@@ -732,7 +734,9 @@ pub(crate) fn build(
                 e.insert(layers);
             }
             if !still_casts {
-                e.insert(NotShadowCaster);
+                // Nothing it would shadow draws a shadow: not a caster, and culled to the cameras on the GPU (Bevy's
+                // GPU preprocessing), instead of tested on the CPU against every view each frame.
+                e.insert((NotShadowCaster, NoCpuCulling));
             }
             if let (Some(slot), Some(_)) = (slot, &shared_lit[p.mesh]) {
                 e.insert(tag(slot));

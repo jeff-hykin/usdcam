@@ -5639,6 +5639,7 @@ dependencies = [
  "glam 0.30.10",
  "half",
  "image",
+ "libc",
  "obvhs",
  "openusd",
  "openusd-schemas",
