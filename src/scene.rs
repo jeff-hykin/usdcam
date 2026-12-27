@@ -264,8 +264,11 @@ fn default_bake_texels() -> f32 {
 pub struct Night {
     /// `lampShadows`: how many lamps (the brightest at the camera) cast shadows, 0 none.
     pub lamp_shadows: u32,
-    /// `lampShadowSize`: texels on a side of each lamp's shadow map.
+    /// `lampShadowSize`: texels on a side of each face of a point lamp's shadow map.
     pub lamp_shadow_size: u32,
+    /// `spotShadowSize`: texels on a side of a spot lamp's shadow map. Its one view spans the whole cone (a street
+    /// lamp's is about 145 degrees), so it takes more texels than a point lamp's 90-degree faces for as sharp a shadow.
+    pub spot_shadow_size: u32,
     /// Legacy `lampShadowRange`, retained for API/cache compatibility; no longer clamps lamp ranges.
     pub lamp_shadow_range: f32,
     /// `bloom`: how much of the light above the threshold spreads around it (0: none).
@@ -296,6 +299,7 @@ impl Default for Night {
         Night {
             lamp_shadows: 2,
             lamp_shadow_size: 1024,
+            spot_shadow_size: 4096,
             lamp_shadow_range: 30.0,
             bloom: 0.0,
             bloom_threshold: 1.0,
@@ -2138,6 +2142,7 @@ pub fn load_with_layers(
             Night {
                 lamp_shadows: graded("dimos:look:lampShadows", d.lamp_shadows as f32).max(0.0) as u32,
                 lamp_shadow_size: graded("dimos:look:lampShadowSize", d.lamp_shadow_size as f32).max(1.0) as u32,
+                spot_shadow_size: graded("dimos:look:spotShadowSize", d.spot_shadow_size as f32).max(1.0) as u32,
                 lamp_shadow_range: graded("dimos:look:lampShadowRange", d.lamp_shadow_range).max(0.1),
                 bloom: graded("dimos:look:bloom", d.bloom),
                 bloom_threshold: graded("dimos:look:bloomThreshold", d.bloom_threshold),

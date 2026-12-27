@@ -843,6 +843,9 @@ pub(crate) fn build(
     let mut lamps = Vec::new();
     if lamps_on {
         world.insert_resource(PointLightShadowMap { size: options.grade.night.lamp_shadow_size as usize });
+        // Bevy sizes a spot light's shadow map as the sun's (DirectionalLightShadowMap): the larger of the two.
+        let sun_size = world.get_resource::<DirectionalLightShadowMap>().map_or(0, |m| m.size);
+        world.insert_resource(DirectionalLightShadowMap { size: sun_size.max(options.grade.night.spot_shadow_size as usize) });
         let mut masks: HashMap<(u32, u32), Handle<Image>> = HashMap::new();
         let mut spot_masks: HashMap<(u32, u32), Handle<Image>> = HashMap::new();
         for (index, l) in scene.lamps.iter().enumerate() {
