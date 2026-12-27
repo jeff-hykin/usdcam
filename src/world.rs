@@ -27,7 +27,7 @@ use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     camera::primitives::CubemapLayout,
-    light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, FogVolume, GlobalAmbientLight, PointLightShadowMap, PointLightTexture, VolumetricLight},
+    light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, FogVolume, GlobalAmbientLight, NotShadowCaster, PointLightShadowMap, PointLightTexture, SpotLight, SpotLightTexture, VolumetricLight},
     math::Affine2,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
@@ -155,6 +155,37 @@ pub(crate) fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]>, transfo
     let center = transform.transform_point3((low + high) / 2.0);
     let scale = transform.x_axis.truncate().length().max(transform.y_axis.truncate().length()).max(transform.z_axis.truncate().length());
     (center, (high - low).length() / 2.0 * scale)
+}
+
+/// The widest cone a lamp is drawn as a spot light (Bevy's spot shadow is a perspective of twice its outer angle).
+const SPOT_WIDEST: f32 = 80.0 * std::f32::consts::PI / 180.0;
+/// How far past the cone a spot light's outer angle reaches, radians: its own falloff then sits where the mask is 0.
+const SPOT_EDGE: f32 = 0.02;
+
+/// A one-sided lamp's light by direction for a spot light's texture, `lamp_shaping` as `lamp_mask` holds it: Bevy
+/// samples it at (x, y) / (-z tan(outer)) of the light's frame, mapped from [-1, 1] to [0, 1].
+fn spot_mask(cone: f32, softness: f32, outer: f32) -> Image {
+    let size = 256u32;
+    let reach = outer.tan();
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let (s, t) = ((x as f32 + 0.5) / size as f32 * 2.0 - 1.0, (y as f32 + 0.5) / size as f32 * 2.0 - 1.0);
+            let d = Vec3::new(s * reach, t * reach, -1.0).normalize();
+            let v = (lamp_shaping(-d.z, cone, softness) * 255.0).round() as u8;
+            let at = ((y * size + x) * 4) as usize;
+            data[at..at + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let mut image = Image::new(
+        Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.sampler = ImageSampler::linear();
+    image
 }
 
 fn lamp_mask(cone: f32, softness: f32) -> Image {
@@ -655,6 +686,10 @@ pub(crate) fn build(
         }
         Some(layers)
     };
+    // A still mesh casts no shadow at all when no light it could shadow draws one (no shadowed sun; lamps shadowless or
+    // baked): Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
+    let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows))
+        || (lamps_on && options.grade.night.lamp_shadows > 0 && baked.is_none());
     for (mesh, material, body, ao, index, slot) in part_meshes {
         let handle = materials.get(world, material, ao);
         let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
@@ -664,6 +699,9 @@ pub(crate) fn build(
         } else {
             if let Some(layers) = still_layers(&mut scene.parts[index].vertices.iter().map(|v| v.position), glam::Mat4::IDENTITY) {
                 e.insert(layers);
+            }
+            if !still_casts {
+                e.insert(NotShadowCaster);
             }
             if let Some(slot) = &slot {
                 e.insert(tag(slot));
@@ -690,6 +728,9 @@ pub(crate) fn build(
         } else {
             if let Some(layers) = still_layers(&mut scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform) {
                 e.insert(layers);
+            }
+            if !still_casts {
+                e.insert(NotShadowCaster);
             }
             if let (Some(slot), Some(_)) = (slot, &shared_lit[p.mesh]) {
                 e.insert(tag(slot));
@@ -766,6 +807,7 @@ pub(crate) fn build(
     if lamps_on {
         world.insert_resource(PointLightShadowMap { size: options.grade.night.lamp_shadow_size as usize });
         let mut masks: HashMap<(u32, u32), Handle<Image>> = HashMap::new();
+        let mut spot_masks: HashMap<(u32, u32), Handle<Image>> = HashMap::new();
         for (index, l) in scene.lamps.iter().enumerate() {
             let peak = l.intensity.max_element();
             if peak <= 0.0 {
@@ -776,12 +818,40 @@ pub(crate) fn build(
             let range = lamp_reach(peak);
             let axis = vec3(l.axis).normalize_or(Vec3::NEG_Z);
             let at = Transform::from_translation(vec3(l.position)).looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z });
+            // Every camera's (layer 0), and its own: its shadow casters are what moves and the still meshes it reaches.
+            let layers = RenderLayers::from_layers(&[0, LAMP_LAYERS + index]);
+            // A lamp whose cone opens under SPOT_WIDEST is a spot light through the same mask: its shadow is one view,
+            // not a point light's six. Its own falloff is 1 inside the cone (inner angle), where the mask holds the shape.
+            if !l.omni && l.cone > SPOT_WIDEST.cos() {
+                let inner = l.cone.clamp(-1.0, 1.0).acos();
+                let outer = (inner + SPOT_EDGE).min(SPOT_WIDEST);
+                let key = (l.cone.to_bits(), l.softness.to_bits());
+                let mask = match spot_masks.get(&key) {
+                    Some(m) => m.clone(),
+                    None => {
+                        let id = world.resource_mut::<Assets<Image>>().add(spot_mask(l.cone, l.softness, outer));
+                        spot_masks.insert(key, id.clone());
+                        id
+                    }
+                };
+                let mut e = world.spawn((
+                    // Where the bake holds its light (still surfaces), the shader keeps only its highlights.
+                    SpotLight { intensity: lumens, color, range, shadow_maps_enabled: false, inner_angle: inner, outer_angle: outer, ..default() },
+                    SpotLightTexture { image: mask },
+                    at,
+                    layers,
+                ));
+                if options.grade.night.volumetric > 0.0 {
+                    e.insert(VolumetricLight);
+                }
+                lamps.push(Lamp { entity: e.id(), position: l.position, peak });
+                continue;
+            }
             let mut e = world.spawn((
                 // Where the bake holds its light (still surfaces), the shader keeps only its highlights.
                 PointLight { intensity: lumens, color, range, shadow_maps_enabled: false, ..default() },
                 at,
-                // Every camera's (layer 0), and its own: its shadow casters are what moves and the still meshes it reaches.
-                RenderLayers::from_layers(&[0, LAMP_LAYERS + index]),
+                layers,
             ));
             // Lighting the haze (only while it casts shadows, which Bevy's volumetric light marches through).
             if options.grade.night.volumetric > 0.0 {

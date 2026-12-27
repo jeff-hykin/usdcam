@@ -868,8 +868,7 @@ dependencies = [
 [[package]]
 name = "bevy_gaussian_splatting"
 version = "9.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82d99942f8119378c522a855dba160c67b020f608018df375c2e7343968490bf"
+source = "git+https://github.com/jeff-hykin/bevy_gaussian_splatting?branch=cull-offscreen-clouds-9.0.1#52f0688201c00a32f035064f7bede5fc0646ca4d"
 dependencies = [
  "base64 0.22.1",
  "bevy",

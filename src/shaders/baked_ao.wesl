@@ -98,12 +98,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let contact = occlusion_array[occlusion_indices[slot].material].contact;
         @else
         let contact = occlusion_uniform.contact;
-        if contact.x > 0.0 {
-            // usdcam's world is z up.
+        // The ray straight up stands for the light from straight above, which a surface takes as much as it faces up
+        // (Lambert): a wall or a leg takes none of it, the ground all. usdcam's world is z up.
+        let facing = max(pbr_input.N.z, 0.0);
+        // What faces sideways or down loses nothing, so it marches no ray.
+        if contact.x > 0.0 && facing > 0.0 {
             let open = open_above(pbr_input.world_position.xyz);
-            // The ray straight up stands for the light from straight above, which a surface takes as much as it faces up
-            // (Lambert): a wall or a leg takes none of it, the ground all.
-            let facing = max(pbr_input.N.z, 0.0);
             kept = 1.0 - contact.x * facing * (1.0 - open);
             pbr_input.diffuse_occlusion *= kept;
             pbr_input.specular_occlusion *= kept;

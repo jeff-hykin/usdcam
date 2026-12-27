@@ -274,6 +274,9 @@ fn headless() -> Result<SubApps, String> {
     }
     app.finish();
     app.cleanup();
+    // Bevy 0.20.1's GPU light clustering drops a spot light pointing (near) straight down from every cluster, so
+    // usdcam's down-facing lamps would light nothing: lights are clustered on the CPU (a few lamps, cheap).
+    app.world_mut().resource_mut::<bevy::light::cluster::GlobalClusterSettings>().gpu_clustering = None;
     if app.get_sub_app(RenderApp).is_none() {
         return Err("no GPU adapter: Bevy's renderer did not start".into());
     }
@@ -470,6 +473,11 @@ impl Engine {
                 // Keep the lamp's range fixed: the shadow-range clamp introduced in 0.2.0
                 // triggers intermittent mesh/material corruption on Metal. Full-range shadows cost more draw work.
                 if let Some(mut light) = world.get_mut::<PointLight>(entity) {
+                    if light.shadow_maps_enabled != wanted {
+                        light.shadow_maps_enabled = wanted;
+                    }
+                }
+                if let Some(mut light) = world.get_mut::<bevy::light::SpotLight>(entity) {
                     if light.shadow_maps_enabled != wanted {
                         light.shadow_maps_enabled = wanted;
                     }

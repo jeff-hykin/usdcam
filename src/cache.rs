@@ -319,6 +319,13 @@ pub fn baked(key: u64, make: impl FnOnce() -> crate::bake::Baked) -> crate::bake
         let _ = std::fs::File::options().append(true).open(&file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
         return baked;
     }
+    // One process bakes a key at a time (a robot's cameras start together): the others wait, then read its bake.
+    let _baking = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::File::create(file.with_extension("bake.lock")))
+        .and_then(|lock| lock.lock().map(|_| lock));
+    if let Some(baked) = read_bake(&file) {
+        return baked;
+    }
     let baked = make();
     if let Err(error) = write_bake(&file, &baked) {
         tracing::warn!(%error, file = %file.display(), "the bake could not be cached");
