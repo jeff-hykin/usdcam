@@ -246,12 +246,19 @@ pub struct Grade {
     /// what moves live.
     #[serde(default)]
     pub bake: bool,
+    /// `dimos:look:normalMaps`: shade with the materials' normal maps (on by default; off to compare without them).
+    #[serde(default = "default_normal_maps")]
+    pub normal_maps: bool,
     /// `dimos:look:bakeTexelsPerMeter`: the bake's lightmap texels per meter of surface.
     #[serde(default = "default_bake_texels")]
     pub bake_texels_per_meter: f32,
     /// The lamps at night, bloom and fog (`dimos:look:*`, see `Night`).
     #[serde(default)]
     pub night: Night,
+}
+
+fn default_normal_maps() -> bool {
+    true
 }
 
 fn default_bake_texels() -> f32 {
@@ -332,6 +339,7 @@ impl Default for Grade {
             directional_sky: false,
             ambient_fill: 0.0,
             bake: false,
+            normal_maps: true,
             bake_texels_per_meter: default_bake_texels(),
             night: Night::default(),
         }
@@ -2135,6 +2143,7 @@ pub fn load_with_layers(
         ambient_fill: graded("dimos:look:ambientFill", 0.0).clamp(0.0, 1.0),
         directional_sky: settings.as_ref().and_then(|s| flag(s, "dimos:look:directionalSky")).unwrap_or(false),
         bake: settings.as_ref().and_then(|s| flag(s, "dimos:look:bake")).unwrap_or(false),
+        normal_maps: settings.as_ref().and_then(|s| flag(s, "dimos:look:normalMaps")).unwrap_or(true),
         bake_texels_per_meter: graded("dimos:look:bakeTexelsPerMeter", default_bake_texels()).max(0.01),
         ground_albedo: settings.as_ref().and_then(|s| color(s, "dimos:look:groundAlbedo")),
         night: {

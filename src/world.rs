@@ -539,7 +539,7 @@ pub(crate) fn build(
             let standard = StandardMaterial {
                 base_color: Color::linear_rgba(m.color[0] * s[0], m.color[1] * s[1], m.color[2] * s[2], m.opacity),
                 base_color_texture: tex,
-                normal_map_texture: normal,
+                normal_map_texture: normal.filter(|_| options.grade.normal_maps),
                 metallic_roughness_texture: metal_rough_texture,
                 clearcoat: m.clearcoat,
                 clearcoat_perceptual_roughness: m.clearcoat_roughness,
