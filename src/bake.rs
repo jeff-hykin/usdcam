@@ -47,11 +47,22 @@ pub struct Settings {
     /// lands, times that surface's color); 0 for direct light alone.
     #[serde(default)]
     pub bounce_rays: u32,
+    /// How many of the lamps lighting a texel its shadowmask keeps apart (1 to `MAX_SLOTS`, Unity's 4): the renderer
+    /// lights those per pixel (normal maps, live shadows near the camera), the rest are in its baked light.
+    #[serde(default = "default_slot_lamps")]
+    pub slot_lamps: u32,
 }
+
+fn default_slot_lamps() -> u32 {
+    MAX_SLOTS as u32
+}
+
+/// The most lamps a texel's shadowmask keeps (two bytes each: the lamp plus one, how much of it is unshadowed).
+pub const MAX_SLOTS: usize = 4;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8 }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, slot_lamps: MAX_SLOTS as u32 }
     }
 }
 
@@ -80,12 +91,12 @@ pub struct Baked {
     pub page_size: u32,
     /// Per page, its texels' light (linear rgb, usdcam's units) row by row from the top, a = 1 where a surface covers it.
     pub pages: Vec<Vec<[half::f16; 4]>>,
-    /// Per page, the lamps the renderer lights its texels with live (a shadowmask, as games bake one): the two that
-    /// light it most, each as its index plus one (0: none) and how much of it still geometry leaves unshadowed (0 to
+    /// Per page, the lamps the renderer lights its texels with live (a shadowmask, as games bake one): the
+    /// `Settings::slot_lamps` that light it most (up to `MAX_SLOTS`), each as its index plus one (0: none) and how much of it still geometry leaves unshadowed (0 to
     /// 255), so their light (its cone, fade and distance, computed per pixel) follows a normal map exactly, and a lamp
     /// near the camera can take its live shadow instead. Their light is not in `pages`; other lamps' is.
     #[serde(default)]
-    pub slots: Vec<Vec<[u8; 4]>>,
+    pub slots: Vec<Vec<[u8; 2 * MAX_SLOTS]>>,
     /// Per shared mesh: its triangle soup's lightmap uv per vertex (None: no still instance of it is baked).
     pub mesh_uvs: Vec<Option<Vec<[f32; 2]>>>,
     /// Per shared mesh: its lightmap uv in [0, 1] spans this many texels (times 2^`Slot::scale_exponent`).
@@ -162,7 +173,7 @@ pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, 
 }
 
 /// Changes whenever this module's bake would differ for the same inputs.
-const VERSION: u32 = 16;
+const VERSION: u32 = 17;
 
 /// A mesh's lightmap layout: its triangle soup's uv per vertex in its own meters, and the layout's size in meters.
 struct Layout {
@@ -557,12 +568,12 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
     // Every instance's texels, lit.
     let pages_data: Vec<std::sync::Mutex<Vec<[half::f16; 4]>>> =
         (0..pages).map(|_| std::sync::Mutex::new(vec![[half::f16::ZERO; 4]; (page * page) as usize])).collect();
-    let slots_data: Vec<std::sync::Mutex<Vec<[u8; 4]>>> = (0..pages).map(|_| std::sync::Mutex::new(vec![[0u8; 4]; (page * page) as usize])).collect();
+    let slots_data: Vec<std::sync::Mutex<Vec<[u8; 2 * MAX_SLOTS]>>> = (0..pages).map(|_| std::sync::Mutex::new(vec![[0u8; 2 * MAX_SLOTS]; (page * page) as usize])).collect();
     instances.par_iter().enumerate().for_each(|(i, (_, _, inst))| {
         let (page_index, ox, oy) = placed[i];
         let (w, h) = inst.texels;
         let mut lit = vec![[0.0f32; 4]; (w * h) as usize];
-        let mut slots = vec![[0u8; 4]; (w * h) as usize];
+        let mut slots = vec![[0u8; 2 * MAX_SLOTS]; (w * h) as usize];
         let mut texels: Vec<(usize, Vec3, Vec3, Vec3)> = Vec::new();
         let uv = &layouts[inst.layout].uv;
         let normal_matrix = inst.transform.inverse().transpose();
@@ -612,7 +623,7 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
             }
         }
         // Lit in parallel themselves, so a large instance (a street's ground) is not one thread's work.
-        let light_of: Vec<(Vec3, [u8; 4])> = texels
+        let light_of: Vec<(Vec3, [u8; 2 * MAX_SLOTS])> = texels
             .par_iter()
             .map(|&(at, point, nrm, face)| {
                 let point = unocclude(point, face, 1.0 / inst.density.max(1e-6));
@@ -783,7 +794,7 @@ enum Kind {
 /// The light at a texel: each lamp's (its intensity through its cone mask and range fade, over distance squared,
 /// times the cosine at the surface) where nothing still lies between, and the sky's through the rays that leave
 /// the stage (cosine weighted, so their mean is what the surface shows). The two lamps that light it most (of the
-/// first `SLOT_LAMPS`) are left out of it, as its slots (`Baked::slots`), for the renderer to light it with.
+/// first `SLOT_LAMPS`, `Settings::slot_lamps` of them) are left out of it, as its slots (`Baked::slots`), for the renderer to light it with.
 #[allow(clippy::too_many_arguments)]
 fn texel_light(
     point: Vec3,
@@ -797,7 +808,7 @@ fn texel_light(
     open: &dyn Fn(Vec3, Vec3, f32) -> bool,
     sky_open: &dyn Fn(Vec3, Vec3) -> bool,
     bounced: &dyn Fn(Vec3, Vec3) -> Vec3,
-) -> (Vec3, [u8; 4]) {
+) -> (Vec3, [u8; 2 * MAX_SLOTS]) {
     // Off the surface by a little more than the float error of its distance from the origin.
     let from = point + face * (1e-3 + point.abs().max_element() * 2e-6);
     let luminance = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
@@ -823,14 +834,15 @@ fn texel_light(
             reaching.push((i, incoming, shaping * window, open(from, l.position, settings.lamp_near)));
         }
     }
-    // The brightest two (unshadowed, so a shadow is in its slot) go in the slots, the rest in the light.
+    // The brightest (unshadowed, so a shadow is in its slot) go in the slots, the rest in the light.
     reaching.sort_by(|a, b| luminance(b.1 * b.2).total_cmp(&luminance(a.1 * a.2)));
-    let mut slots = [0u8; 4];
+    let mut slots = [0u8; 2 * MAX_SLOTS];
+    let keep = (settings.slot_lamps as usize).clamp(1, MAX_SLOTS);
     let mut e = Vec3::ZERO;
     let mut taken = 0;
     for &(i, incoming, shaped, unshadowed) in &reaching {
         let shown = if unshadowed { shaped } else { 0.0 };
-        if taken < 2 && i < SLOT_LAMPS {
+        if taken < keep && i < SLOT_LAMPS {
             slots[2 * taken] = (i + 1) as u8;
             slots[2 * taken + 1] = if unshadowed { 255 } else { 0 };
             taken += 1;
@@ -880,7 +892,7 @@ fn texel_light(
 pub const SLOT_LAMPS: usize = 64;
 
 /// `dilate` for the slots: an uncovered texel takes a covered neighbor's (lamp indices are not averaged).
-fn dilate_nearest(slots: &mut [[u8; 4]], mut covered: Vec<bool>, w: u32, h: u32) {
+fn dilate_nearest(slots: &mut [[u8; 2 * MAX_SLOTS]], mut covered: Vec<bool>, w: u32, h: u32) {
     for _ in 0..GUTTER_TEXELS as u32 + 1 {
         let before = covered.clone();
         for y in 0..h as i64 {

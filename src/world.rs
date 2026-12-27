@@ -584,7 +584,7 @@ pub(crate) fn build(
             }
         };
         let lamps: &[crate::scene::Lamp] = if lamps_on { &scene.lamps } else { &[] };
-        let settings = crate::bake::Settings { texels_per_meter: options.grade.bake_texels_per_meter, ..Default::default() };
+        let settings = crate::bake::Settings { texels_per_meter: options.grade.bake_texels_per_meter, slot_lamps: options.grade.bake_lamps_per_texel, ..Default::default() };
         let light = crate::bake::Light { lamps, sky: &sky };
         let key = crate::bake::key(scene, &still, &light, &settings);
         let baked = crate::cache::baked(key, || crate::bake::bake(scene, &still, &light, &settings));
@@ -621,26 +621,31 @@ pub(crate) fn build(
             RenderAssetUsages::RENDER_WORLD,
         );
         image.sampler = ImageSampler::linear();
-        // The lamps each texel is lit by live, laid out alike (rgba8, read texel by texel: lamp indices do not blend).
-        let mut slots = vec![0u8; (width * down * size * 4) as usize];
-        for (k, texels) in b.slots.iter().enumerate() {
-            let (px, py) = (k as u32 % across * size, k as u32 / across * size);
-            for y in 0..size {
-                let at = (((py + y) * width + px) * 4) as usize;
-                slots[at..at + size as usize * 4].copy_from_slice(bytemuck::cast_slice(&texels[(y * size) as usize..((y + 1) * size) as usize]));
+        // The lamps each texel is lit by live, laid out alike: two lamps (bytes `from..from + 4` of its slots) in an
+        // rgba8 texel, read texel by texel (lamp indices do not blend); a 1x1 blank when the bake keeps fewer.
+        let slot_image = |from: usize| {
+            let used = 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize > from;
+            let (w, h) = if used { (width, down * size) } else { (1, 1) };
+            let mut slots = vec![0u8; (w * h * 4) as usize];
+            if used {
+                for (k, texels) in b.slots.iter().enumerate() {
+                    let (px, py) = (k as u32 % across * size, k as u32 / across * size);
+                    for y in 0..size {
+                        for x in 0..size {
+                            let at = (((py + y) * width + px + x) * 4) as usize;
+                            slots[at..at + 4].copy_from_slice(&texels[(y * size + x) as usize][from..from + 4]);
+                        }
+                    }
+                }
             }
-        }
-        let mut slot_image = Image::new(
-            Extent3d { width, height: down * size, depth_or_array_layers: 1 },
-            TextureDimension::D2,
-            slots,
-            TextureFormat::Rgba8Unorm,
-            RenderAssetUsages::RENDER_WORLD,
-        );
-        slot_image.sampler = ImageSampler::nearest();
+            let mut image = Image::new(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, slots, TextureFormat::Rgba8Unorm, RenderAssetUsages::RENDER_WORLD);
+            image.sampler = ImageSampler::nearest();
+            image
+        };
+        let (slots, more_slots) = (slot_image(0), slot_image(4));
         let lamps = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
         let mut images = world.resource_mut::<Assets<Image>>();
-        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slot_image), across, page: size, lamps }
+        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slots), more_slots: images.add(more_slots), across, page: size, lamps }
     });
     // A baked instance's tag: its page and its texels' corner there (see `render::BAKED_TAG`).
     let page_size = baked.as_ref().map_or(1, |b| b.page_size) as f32;

@@ -54,6 +54,8 @@ struct BakedOcclusionIndices {
     lightmap_sampler: u32,
     slots_texture: u32,
     slots_sampler: u32,
+    more_slots_texture: u32,
+    more_slots_sampler: u32,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage> occlusion_indices: array<BakedOcclusionIndices>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage> occlusion_array: array<BakedOcclusionUniform>;
@@ -64,6 +66,8 @@ struct BakedOcclusionIndices {
 @group(constants::MATERIAL_BIND_GROUP) @binding(52) var lightmap_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(53) var slots_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(54) var slots_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(55) var more_slots_texture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(56) var more_slots_sampler: sampler;
 }
 
 // A mesh instance's tag when it is baked (render.rs BAKED_TAG): this bit, its page (bits 0..4), its texels' corner
@@ -191,7 +195,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let lightmap_sampler_used = lightmap_sampler;
             let scale = exp2(f32(i32((tag >> 28u) & 0x7u) - 4));
             let uv = (corner + in.uv_b * scale) / vec2<f32>(textureDimensions(texture));
-            // The lamps the bake left to the renderer (a shadowmask): each texel names two and how much of each its
+            // The lamps the bake left to the renderer (a shadowmask): each texel names up to four and how much of each its
             // still geometry leaves unshadowed. Their light (cone, fade, distance, and the surface's own normal-mapped
             // normal) is lit here, per lamp once, its unshadowed share blended over the four texels around as the
             // atlas's light is; a lamp drawing a live shadow takes that in place of the bake's.
@@ -199,19 +203,31 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let slots = bindless_textures_2d[occlusion_indices[slot2].slots_texture];
             @else
             let slots = slots_texture;
+            @if(BINDLESS)
+            let more_slots = bindless_textures_2d[occlusion_indices[slot2].more_slots_texture];
+            @else
+            let more_slots = more_slots_texture;
+            // The next two only where the bake keeps more than two (its texture is the atlas's size).
+            let more = all(textureDimensions(more_slots) == textureDimensions(slots));
             let texel = uv * vec2<f32>(textureDimensions(slots)) - 0.5;
             let corner_texel = vec2<i32>(floor(texel));
             let blend = texel - floor(texel);
-            var names = array<u32, 8>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-            var shares = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-            var covered = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            var names: array<u32, 16>;
+            var shares: array<f32, 16>;
+            var covered: array<f32, 16>;
             var count = 0u;
             for (var c = 0u; c < 4u; c++) {
                 let offset = vec2<i32>(i32(c & 1u), i32(c >> 1u));
                 let weight = select(1.0 - blend.x, blend.x, offset.x == 1) * select(1.0 - blend.y, blend.y, offset.y == 1);
-                let s = textureLoad(slots, corner_texel + offset, 0) * 255.0;
-                for (var k = 0u; k < 2u; k++) {
-                    let lamp = u32(round(s[2u * k]));
+                let first = textureLoad(slots, corner_texel + offset, 0) * 255.0;
+                var next = vec4<f32>(0.0);
+                if more {
+                    next = textureLoad(more_slots, corner_texel + offset, 0) * 255.0;
+                }
+                for (var k = 0u; k < 4u; k++) {
+                    let s = select(next, first, k < 2u);
+                    let at_k = 2u * (k & 1u);
+                    let lamp = u32(round(s[at_k]));
                     if lamp == 0u || lamp > 64u {
                         continue;
                     }
@@ -223,7 +239,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                         names[j] = lamp;
                         count++;
                     }
-                    shares[j] += weight * s[2u * k + 1u] / 255.0;
+                    shares[j] += weight * s[at_k + 1u] / 255.0;
                     covered[j] += weight;
                 }
             }

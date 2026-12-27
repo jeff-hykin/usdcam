@@ -121,11 +121,12 @@ impl MaterialHandle {
                 contact: bevy::math::Vec4::new(contact, 0.0, across, page),
                 lightmap: lightmap.map(|l| l.atlas.clone()),
                 slots: lightmap.map(|l| l.slots.clone()),
+                more_slots: lightmap.map(|l| l.more_slots.clone()),
                 lamps: lightmap.map_or_else(Vec::new, |l| l.lamps.clone()),
             };
             if still {
-                let BakedOcclusion { contact, lightmap, slots, lamps } = extension;
-                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, lamps } };
+                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps } = extension;
+                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps } };
                 return MaterialHandle::Still(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().add(extended));
             }
             let extended = ExtendedMaterial { base: material, extension };
@@ -147,7 +148,7 @@ impl MaterialHandle {
 /// A mesh's `primvars:ao` (its second uv set's x) and the look's contact occlusion on the ambient and environment light.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
-#[bindless(index_table(range(50..55), binding(100)))]
+#[bindless(index_table(range(50..57), binding(100)))]
 pub(crate) struct BakedOcclusion {
     /// x: how much of the ambient a surface loses with something straight above it; z: the bake's atlas pages
     /// across; w: texels on a side of a page.
@@ -157,10 +158,14 @@ pub(crate) struct BakedOcclusion {
     #[texture(51)]
     #[sampler(52)]
     lightmap: Option<Handle<Image>>,
-    /// The lamps each texel of the atlas is lit by live (`bake::Baked::slots`, rgba8: lamp plus one, its share, twice).
+    /// The lamps each texel of the atlas is lit by live (`bake::Baked::slots`, rgba8: lamp plus one and how much of it
+    /// is unshadowed, twice), its first two and its next two.
     #[texture(53)]
     #[sampler(54)]
     slots: Option<Handle<Image>>,
+    #[texture(55)]
+    #[sampler(56)]
+    more_slots: Option<Handle<Image>>,
     /// The slots' lamps (`LAMP_TABLE`).
     lamps: Vec<bevy::math::Vec4>,
 }
@@ -170,6 +175,7 @@ pub(crate) struct BakedOcclusion {
 pub(crate) struct Lightmap {
     pub(crate) atlas: Handle<Image>,
     pub(crate) slots: Handle<Image>,
+    pub(crate) more_slots: Handle<Image>,
     /// Pages across the atlas, and a page's texels on a side.
     pub(crate) across: u32,
     pub(crate) page: u32,
@@ -246,7 +252,7 @@ impl MaterialExtension for BakedOcclusion {
 /// shades (its sky rays see every still occluder): only moving meshes, whose occlusion the bake cannot hold, are in it.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
-#[bindless(index_table(range(50..55), binding(100)))]
+#[bindless(index_table(range(50..57), binding(100)))]
 pub(crate) struct StillOcclusion {
     contact: bevy::math::Vec4,
     #[texture(51)]
@@ -255,6 +261,9 @@ pub(crate) struct StillOcclusion {
     #[texture(53)]
     #[sampler(54)]
     slots: Option<Handle<Image>>,
+    #[texture(55)]
+    #[sampler(56)]
+    more_slots: Option<Handle<Image>>,
     lamps: Vec<bevy::math::Vec4>,
 }
 
