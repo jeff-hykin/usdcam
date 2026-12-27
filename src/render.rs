@@ -123,10 +123,14 @@ impl MaterialHandle {
                 slots: lightmap.map(|l| l.slots.clone()),
                 more_slots: lightmap.map(|l| l.more_slots.clone()),
                 lamps: lightmap.map_or_else(Vec::new, |l| l.lamps.clone()),
+                still: lightmap.and_then(|l| l.still.clone()),
+                still_views: Default::default(),
+                still_lamps: bevy::math::Vec4::splat(-1.0),
+                still_texels: bevy::math::Vec4::ZERO,
             };
             if still {
-                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps } = extension;
-                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps } };
+                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still, still_views, still_lamps, still_texels } = extension;
+                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps, still, still_views, still_lamps, still_texels } };
                 return MaterialHandle::Still(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().add(extended));
             }
             let extended = ExtendedMaterial { base: material, extension };
@@ -148,7 +152,7 @@ impl MaterialHandle {
 /// A mesh's `primvars:ao` (its second uv set's x) and the look's contact occlusion on the ambient and environment light.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
-#[bindless(index_table(range(50..57), binding(100)))]
+#[bindless(index_table(range(50..59), binding(100)))]
 pub(crate) struct BakedOcclusion {
     /// x: how much of the ambient a surface loses with something straight above it; y: how far a lamp's live shadow
     /// reaches (`Lightmap::shadow_range`); z: the bake's atlas pages across; w: texels on a side of a page.
@@ -168,6 +172,15 @@ pub(crate) struct BakedOcclusion {
     more_slots: Option<Handle<Image>>,
     /// The slots' lamps (`LAMP_TABLE`).
     lamps: Vec<bevy::math::Vec4>,
+    /// The kept still shadows of the lamps drawing live ones (`still_shadow`): their picture, each slot's view (clip
+    /// from world) and lamp (scene index, -1 none).
+    #[texture(57)]
+    #[sampler(58)]
+    still: Option<Handle<Image>>,
+    still_views: [bevy::math::Mat4; crate::still_shadow::STILL_SLOTS],
+    still_lamps: bevy::math::Vec4,
+    /// Per slot: a texel of its picture's width a meter away, meters (its view's spread).
+    still_texels: bevy::math::Vec4,
 }
 
 /// The bake as materials take it.
@@ -183,6 +196,8 @@ pub(crate) struct Lightmap {
     pub(crate) lamps: Vec<bevy::math::Vec4>,
     /// How far from a lamp its live shadow reaches (look `lampShadowRange`); the bake's shadow beyond.
     pub(crate) shadow_range: f32,
+    /// The kept still lamp shadows' picture (`still_shadow`), when kept.
+    pub(crate) still: Option<Handle<Image>>,
 }
 
 /// Vec4s in the lamp table, three per lamp.
@@ -215,27 +230,31 @@ pub(crate) const BAKED_TAG: u32 = 1 << 31;
 pub(crate) struct BakedOcclusionUniform {
     contact: bevy::math::Vec4,
     lamps: [bevy::math::Vec4; LAMP_TABLE],
+    still_views: [bevy::math::Mat4; crate::still_shadow::STILL_SLOTS],
+    still_lamps: bevy::math::Vec4,
+    /// Per slot: a texel of its picture's width a meter away, meters (its view's spread).
+    still_texels: bevy::math::Vec4,
 }
 
 impl BakedOcclusionUniform {
-    fn of(contact: bevy::math::Vec4, lamps: &[bevy::math::Vec4]) -> Self {
+    fn of(contact: bevy::math::Vec4, lamps: &[bevy::math::Vec4], still_views: [bevy::math::Mat4; crate::still_shadow::STILL_SLOTS], still_lamps: bevy::math::Vec4, still_texels: bevy::math::Vec4) -> Self {
         let mut table = [bevy::math::Vec4::ZERO; LAMP_TABLE];
         for (t, l) in table.iter_mut().zip(lamps) {
             *t = *l;
         }
-        Self { contact, lamps: table }
+        Self { contact, lamps: table, still_views, still_lamps, still_texels }
     }
 }
 
 impl Default for BakedOcclusionUniform {
     fn default() -> Self {
-        Self::of(bevy::math::Vec4::ZERO, &[])
+        Self::of(bevy::math::Vec4::ZERO, &[], Default::default(), bevy::math::Vec4::splat(-1.0), bevy::math::Vec4::ZERO)
     }
 }
 
 impl From<&BakedOcclusion> for BakedOcclusionUniform {
     fn from(value: &BakedOcclusion) -> Self {
-        Self::of(value.contact, &value.lamps)
+        Self::of(value.contact, &value.lamps, value.still_views, value.still_lamps, value.still_texels)
     }
 }
 
@@ -254,7 +273,7 @@ impl MaterialExtension for BakedOcclusion {
 /// shades (its sky rays see every still occluder): only moving meshes, whose occlusion the bake cannot hold, are in it.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
-#[bindless(index_table(range(50..57), binding(100)))]
+#[bindless(index_table(range(50..59), binding(100)))]
 pub(crate) struct StillOcclusion {
     contact: bevy::math::Vec4,
     #[texture(51)]
@@ -267,11 +286,18 @@ pub(crate) struct StillOcclusion {
     #[sampler(56)]
     more_slots: Option<Handle<Image>>,
     lamps: Vec<bevy::math::Vec4>,
+    #[texture(57)]
+    #[sampler(58)]
+    still: Option<Handle<Image>>,
+    still_views: [bevy::math::Mat4; crate::still_shadow::STILL_SLOTS],
+    still_lamps: bevy::math::Vec4,
+    /// Per slot: a texel of its picture's width a meter away, meters (its view's spread).
+    still_texels: bevy::math::Vec4,
 }
 
 impl From<&StillOcclusion> for BakedOcclusionUniform {
     fn from(value: &StillOcclusion) -> Self {
-        Self::of(value.contact, &value.lamps)
+        Self::of(value.contact, &value.lamps, value.still_views, value.still_lamps, value.still_texels)
     }
 }
 
@@ -350,6 +376,8 @@ pub(crate) struct Engine {
     lamp_shadows: usize,
     /// The lamps (scene indices) casting them now, as the baked materials' lamp tables have it.
     live_lamps: Vec<usize>,
+    /// The kept still lamp shadows (`still_shadow`), in a baked stage whose lamps draw live shadows.
+    still: Option<crate::still_shadow::StillShadows>,
     /// The splats' sort buffers were in place after the last update, and before the one before it (see `settle_splats`).
     splats_ready: bool,
     splats_settled: bool,
@@ -430,7 +458,8 @@ impl Engine {
         let queue: wgpu::Queue = (**render.resource::<RenderQueue>()).clone();
         let adapter: wgpu::AdapterInfo = (**render.resource::<RenderAdapterInfo>()).clone();
         let world = apps.main.world_mut();
-        let built = crate::world::build(world, scene, moving, hidden, options);
+        let mut built = crate::world::build(world, scene, moving, hidden, options);
+        let still = built.still.take().map(|(casters, image)| crate::still_shadow::StillShadows::new(&device, &queue, casters, image));
         // A stage lit by the headlight alone (none of its own lights) shows its splats as captured.
         let (ambient, lamps_on, as_captured) = (built.ambient, options.lamps && !scene.lamps.is_empty(), built.headlight.is_some());
         let splats = crate::gaussians::spawn(world, scene, |p| {
@@ -440,7 +469,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), splats_ready: false, splats_settled: false })
+        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false })
     }
 
     /// A camera drawing into `output`'s light target as `options` say; its index.
@@ -611,11 +640,19 @@ impl Engine {
             let mut live: Vec<usize> = order.iter().take(self.lamp_shadows).map(|o| o.2).collect();
             live.sort_unstable();
             if live != self.live_lamps {
+                // The kept still shadows follow the live lamps: a lamp new among them has its slot drawn (below).
+                let still = self.still.as_mut().and_then(|s| s.assign(&live).then(|| s.uniform()));
                 for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().iter_mut() {
                     set_live(&mut m.extension.lamps, &live);
+                    if let Some((views, lamps, texels)) = still {
+                        (m.extension.still_views, m.extension.still_lamps, m.extension.still_texels) = (views, lamps, texels);
+                    }
                 }
                 for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().iter_mut() {
                     set_live(&mut m.extension.lamps, &live);
+                    if let Some((views, lamps, texels)) = still {
+                        (m.extension.still_views, m.extension.still_lamps, m.extension.still_texels) = (views, lamps, texels);
+                    }
                 }
                 self.live_lamps = live;
             }
@@ -642,18 +679,28 @@ impl Engine {
                 *t = Transform::IDENTITY.looking_to(forward, if forward.z.abs() > 0.99 { bevy::math::Vec3::Y } else { bevy::math::Vec3::Z });
             }
         }
+        // Drawn before the frame when it can be (it needs its picture and textures on the GPU, a frame after they are made).
+        let _ = self.draw_still();
         self.apps.update();
         // A frame drawn before every pipeline it needs exists (a shader still loading, a pipeline still compiling)
         // leaves things out, and one drawn before its environment map was made whole lights it otherwise: draw it
         // again until neither is so.
         for _ in 0..MAX_REDRAWS {
-            let settling = self.settle_environment() | self.settle_splats();
+            let settling = self.settle_environment() | self.settle_splats() | self.draw_still();
             if !settling && !self.waiting() {
                 return;
             }
             self.apps.update();
         }
         tracing::warn!("pipelines still waiting after {MAX_REDRAWS} redraws of a frame");
+    }
+
+    /// Draw the kept still shadows a lamp new among the live ones needs, once their picture and textures are on the
+    /// GPU. Whether the frame is to be drawn again (one still waits, or was drawn after it).
+    fn draw_still(&mut self) -> bool {
+        let Some(still) = self.still.as_mut() else { return false };
+        let Some(render) = self.apps.sub_apps.get(&RenderApp.intern()).map(|r| r.world()) else { return false };
+        still.draw(render, &self.device, &self.queue)
     }
 
     /// The environment map's progress, after an update: once Bevy has filtered it (its reflections), its diffuse

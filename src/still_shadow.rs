@@ -1,0 +1,427 @@
+// Copyright 2026 Dimensional Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A spot lamp's shadow of still geometry, drawn once and kept, as games cache a lamp's static shadow map: while a
+//! lamp draws a live shadow (one of the few nearest the camera, in a baked stage), what never moves is drawn into a
+//! picture from the lamp of how far it sees, once, when the lamp becomes one of them; Bevy's shadow of the lamp then
+//! draws only what moves, and `shaders/baked_ao.wesl` takes the darker of the two.
+
+use std::sync::Arc;
+
+use bevy::{
+    asset::RenderAssetUsages,
+    image::{ImageSampler, ImageSamplerDescriptor},
+    prelude::*,
+    render::{render_asset::RenderAssets, render_resource::TextureUsages, texture::GpuImage},
+};
+use glam::{Mat4, Vec3};
+
+/// Lamps whose still shadow is kept at once (side by side in one picture): the most `lampShadows` asks for.
+pub(crate) const STILL_SLOTS: usize = 4;
+
+/// A still mesh's triangles that cast lamp shadows: corners as x, y, z, u, v (the world's, uv as the mesh's).
+pub(crate) enum Corners {
+    /// Its own (a baked part's tile, or the rest of a part).
+    Own(Arc<Vec<[f32; 5]>>),
+    /// A shared mesh's (`StillCasters::meshes`), placed.
+    Placed { mesh: usize, transform: Mat4 },
+}
+
+pub(crate) struct Caster {
+    pub material: usize,
+    pub center: Vec3,
+    pub radius: f32,
+    pub corners: Corners,
+}
+
+/// How a material's surface lets light through: its base color texture's alpha (as Bevy's shadow pass reads it).
+#[derive(Clone)]
+pub(crate) struct CasterLook {
+    pub texture: Option<Handle<Image>>,
+    /// Base color alpha.
+    pub alpha: f32,
+    /// Below this alpha it lets light through (-1: never).
+    pub cutoff: f32,
+    /// The material's uv transform (columns of a 2x3 matrix).
+    pub uv: [[f32; 2]; 3],
+}
+
+/// The still geometry that casts lamp shadows, and the lamps.
+pub(crate) struct StillCasters {
+    pub casters: Vec<Caster>,
+    pub meshes: Vec<Arc<Vec<[f32; 5]>>>,
+    pub looks: Vec<CasterLook>,
+    pub lamps: Vec<crate::scene::Lamp>,
+    /// How far from a lamp its live shadow reaches (look `lampShadowRange`).
+    pub range: f32,
+    /// Texels on a side of a lamp's picture (look `spotShadowSize`).
+    pub size: u32,
+}
+
+impl StillCasters {
+    /// Whether lamp `i`'s still shadow is kept (a spot lamp; an omni lamp's stays Bevy's).
+    pub(crate) fn keeps(lamps: &[crate::scene::Lamp], i: usize) -> bool {
+        lamps.get(i).is_some_and(|l| !l.omni && l.cone > -1.0)
+    }
+}
+
+/// The pictures, and which lamp each slot holds.
+pub(crate) struct StillShadows {
+    casters: StillCasters,
+    /// The pictures side by side (R16Float, the lamp's distance to what it sees), as materials bind it.
+    pub(crate) image: Handle<Image>,
+    depth: wgpu::TextureView,
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    blank: wgpu::TextureView,
+    /// Per slot: the lamp (scene index) whose still shadow it holds, and whether it is drawn yet.
+    slots: [Option<(usize, bool)>; STILL_SLOTS],
+}
+
+/// A lamp's view: clip from world, as the shader projects a point into its picture.
+pub(crate) fn lamp_view(l: &crate::scene::Lamp, range: f32) -> Mat4 {
+    let axis = l.axis.normalize_or(Vec3::NEG_Z);
+    let up = if axis.z.abs() > 0.9 { Vec3::X } else { Vec3::Z };
+    Mat4::perspective_rh(2.0 * half_angle(l), 1.0, NEAR, range.max(2.0 * NEAR)) * Mat4::look_to_rh(l.position, axis, up)
+}
+
+/// How close to a lamp something may be and still cast no shadow of it, meters: its own fixture around its light (a
+/// lamp head's glowing sphere), as Bevy's spot shadow's near plane (`SpotLight::shadow_map_near_z`) and the bake
+/// (`bake::Settings::lamp_near`) leave it out.
+const NEAR: f32 = 0.1;
+
+/// Half the angle a lamp's picture spans: its cone's (at most 85 degrees).
+fn half_angle(l: &crate::scene::Lamp) -> f32 {
+    l.cone.clamp(-1.0, 1.0).acos().clamp(0.05, 85f32.to_radians())
+}
+
+const SHADER: &str = r#"
+struct View { clip_from_world: mat4x4<f32>, lamp: vec4<f32>, uv0: vec4<f32>, uv1: vec4<f32>, alpha: vec4<f32> }
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var color: texture_2d<f32>;
+@group(0) @binding(2) var color_sampler: sampler;
+struct Out { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) uv: vec2<f32> }
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>) -> Out {
+    var out: Out;
+    out.clip = view.clip_from_world * vec4<f32>(p, 1.0);
+    out.world = p;
+    // As the mesh's uv (v flipped, world.rs mesh_of) through the material's transform.
+    let flipped = vec2<f32>(uv.x, 1.0 - uv.y);
+    out.uv = view.uv0.xy * flipped.x + view.uv0.zw * flipped.y + view.uv1.xy;
+    return out;
+}
+@fragment fn fs(in: Out) -> @location(0) vec4<f32> {
+    if view.alpha.y >= 0.0 && view.alpha.x * textureSample(color, color_sampler, in.uv).a < view.alpha.y {
+        discard;
+    }
+    return vec4<f32>(distance(in.world, view.lamp.xyz), 0.0, 0.0, 1.0);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ViewUniform {
+    clip_from_world: [[f32; 4]; 4],
+    lamp: [f32; 4],
+    uv0: [f32; 4],
+    uv1: [f32; 4],
+    alpha: [f32; 4],
+}
+
+/// What the pictures hold where nothing is: farther than any lamp reaches (half's largest).
+const NOTHING: f64 = 65504.0;
+
+/// The pictures of `STILL_SLOTS` lamps side by side, `size` texels on a side each, as materials bind them.
+pub(crate) fn image(world: &mut World, size: u32) -> Handle<Image> {
+    let size = size.max(1);
+    let mut image = Image::new_fill(
+        bevy::render::render_resource::Extent3d { width: size * STILL_SLOTS as u32, height: size, depth_or_array_layers: 1 },
+        bevy::render::render_resource::TextureDimension::D2,
+        &half::f16::from_f64(NOTHING).to_le_bytes(),
+        bevy::render::render_resource::TextureFormat::R16Float,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST;
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
+    world.resource_mut::<Assets<Image>>().add(image)
+}
+
+impl StillShadows {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, casters: StillCasters, image: Handle<Image>) -> StillShadows {
+        let size = casters.size.max(1);
+        let depth = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("still shadow depth"),
+                // As large as the picture (a pass's attachments are one size); each slot uses its square.
+                size: wgpu::Extent3d { width: size * STILL_SLOTS as u32, height: size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let blank = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("still shadow blank"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(blank.as_image_copy(), &[255; 4], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("still shadow"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("still shadow"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("still shadow"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("still shadow"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 20,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+                })],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::R16Float.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        StillShadows { casters, image, depth, pipeline, layout, sampler, blank: blank.create_view(&Default::default()), slots: [None; STILL_SLOTS] }
+    }
+
+    /// Give the lamps drawing live shadows (`live`, scene indices) slots, keeping a lamp's where it already has one.
+    /// Per slot, the lamp it holds; true when that changed.
+    pub(crate) fn assign(&mut self, live: &[usize]) -> bool {
+        let wanted: Vec<usize> = live.iter().copied().filter(|&i| StillCasters::keeps(&self.casters.lamps, i)).take(STILL_SLOTS).collect();
+        let mut changed = false;
+        for slot in &mut self.slots {
+            if slot.is_some_and(|(lamp, _)| !wanted.contains(&lamp)) {
+                *slot = None;
+                changed = true;
+            }
+        }
+        for lamp in wanted {
+            if self.slots.iter().any(|s| s.is_some_and(|(l, _)| l == lamp)) {
+                continue;
+            }
+            if let Some(free) = self.slots.iter_mut().find(|s| s.is_none()) {
+                *free = Some((lamp, false));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Per slot: its view (`lamp_view`), lamp (scene index, -1 none) and a texel's width a meter away, as materials
+    /// take them.
+    pub(crate) fn uniform(&self) -> ([bevy::math::Mat4; STILL_SLOTS], bevy::math::Vec4, bevy::math::Vec4) {
+        let mut views = [bevy::math::Mat4::IDENTITY; STILL_SLOTS];
+        let (mut lamps, mut texels) = ([-1.0f32; STILL_SLOTS], [0.0f32; STILL_SLOTS]);
+        for (k, slot) in self.slots.iter().enumerate() {
+            if let Some((lamp, _)) = slot {
+                let l = &self.casters.lamps[*lamp];
+                views[k] = bevy::math::Mat4::from_cols_array(&lamp_view(l, self.casters.range).to_cols_array());
+                lamps[k] = *lamp as f32;
+                texels[k] = 2.0 * half_angle(l).tan() / self.casters.size.max(1) as f32;
+            }
+        }
+        (views, bevy::math::Vec4::from_array(lamps), bevy::math::Vec4::from_array(texels))
+    }
+
+    /// Whether a slot's lamp is not drawn yet.
+    pub(crate) fn pending(&self) -> bool {
+        self.slots.iter().any(|s| s.is_some_and(|(_, drawn)| !drawn))
+    }
+
+    /// Draw the slots not drawn yet, once their picture and the casters' textures are on the GPU (`render`, the render
+    /// world). Whether a frame drawn before this one lacks them (one is still waiting, or was drawn just now).
+    pub(crate) fn draw(&mut self, render: &World, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if !self.pending() {
+            return false;
+        }
+        let images = render.resource::<RenderAssets<GpuImage>>();
+        let Some(target) = images.get(&self.image) else { return true };
+        let looks: Vec<Option<wgpu::TextureView>> = self
+            .casters
+            .looks
+            .iter()
+            .map(|l| match &l.texture {
+                Some(t) if l.cutoff >= 0.0 => images.get(t).map(|g| (*g.texture_view).clone()),
+                _ => Some(self.blank.clone()),
+            })
+            .collect();
+        if looks.iter().any(Option::is_none) {
+            return true;
+        }
+        let size = self.casters.size.max(1);
+        for k in 0..STILL_SLOTS {
+            let Some((lamp, false)) = self.slots[k] else { continue };
+            let l = &self.casters.lamps[lamp];
+            let view = lamp_view(l, self.casters.range);
+            // What lies within the lamp's live-shadow range, by material.
+            let mut by_look: Vec<Vec<[f32; 5]>> = vec![Vec::new(); self.casters.looks.len()];
+            for c in &self.casters.casters {
+                if c.center.distance(l.position) - c.radius >= self.casters.range {
+                    continue;
+                }
+                let out = &mut by_look[c.material];
+                match &c.corners {
+                    Corners::Own(corners) => out.extend_from_slice(corners),
+                    Corners::Placed { mesh, transform } => out.extend(self.casters.meshes[*mesh].iter().map(|v| {
+                        let p = transform.transform_point3(Vec3::new(v[0], v[1], v[2]));
+                        [p.x, p.y, p.z, v[3], v[4]]
+                    })),
+                }
+            }
+            let vertices: Vec<[f32; 5]> = by_look.iter().flatten().copied().collect();
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("still shadow casters"),
+                size: (vertices.len().max(1) * 20) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&vertices));
+            let mut draws = Vec::new();
+            let mut at = 0u32;
+            for (m, part) in by_look.iter().enumerate() {
+                if part.is_empty() {
+                    continue;
+                }
+                let look = &self.casters.looks[m];
+                let uniform = ViewUniform {
+                    clip_from_world: view.to_cols_array_2d(),
+                    lamp: [l.position.x, l.position.y, l.position.z, 0.0],
+                    uv0: [look.uv[0][0], look.uv[0][1], look.uv[1][0], look.uv[1][1]],
+                    uv1: [look.uv[2][0], look.uv[2][1], 0.0, 0.0],
+                    alpha: [look.alpha, if look.texture.is_some() { look.cutoff } else { -1.0 }, 0.0, 0.0],
+                };
+                let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("still shadow view"),
+                    size: std::mem::size_of::<ViewUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+                let color = looks[m].as_ref().unwrap_or(&self.blank);
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("still shadow"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(color) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    ],
+                });
+                let count = part.len() as u32;
+                draws.push((bind, at..at + count));
+                at += count;
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("still shadow"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target.texture_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        // Only this slot's square is cleared and drawn (the viewport and scissor keep to it).
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_viewport((k as u32 * size) as f32, 0.0, size as f32, size as f32, 0.0, 1.0);
+                pass.set_scissor_rect(k as u32 * size, 0, size, size);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                for (bind, range) in &draws {
+                    pass.set_bind_group(0, bind, &[]);
+                    pass.draw(range.clone(), 0..1);
+                }
+            }
+            // The slot's square starts as nothing (a copy: a render pass would clear the whole picture).
+            let clear = self.clear_square(device, k as u32 * size, size, &target.texture);
+            queue.submit([clear, encoder.finish()]);
+            self.slots[k] = Some((lamp, true));
+        }
+        true
+    }
+
+    /// A command buffer setting one slot's square of the picture to nothing.
+    fn clear_square(&self, device: &wgpu::Device, x: u32, size: u32, texture: &wgpu::Texture) -> wgpu::CommandBuffer {
+        let row = (size * 2).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let nothing = half::f16::from_f64(NOTHING).to_le_bytes();
+        let bytes: Vec<u8> = (0..row as usize * size as usize).map(|i| nothing[i % 2]).collect();
+        let buffer = wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some("still shadow clear"), contents: &bytes, usage: wgpu::BufferUsages::COPY_SRC });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size) } },
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y: 0, z: 0 }, aspect: wgpu::TextureAspect::All },
+            wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        );
+        encoder.finish()
+    }
+}

@@ -46,6 +46,11 @@ struct BakedOcclusionUniform {
     // Three per lamp a texel's slots name (render.rs `lamp_entry`): position and softness, intensity and reach
     // (negative while its live shadow stands in for the bake's), axis and cone (-2: omni).
     lamps: array<vec4<f32>, 192>,
+    // The kept still shadows (render.rs `still_shadow`): per slot its view (clip from world), lamp (-1: none) and a
+    // texel's width a meter away.
+    still_views: array<mat4x4<f32>, 4>,
+    still_lamps: vec4<f32>,
+    still_texels: vec4<f32>,
 }
 @if(BINDLESS) {
 struct BakedOcclusionIndices {
@@ -56,6 +61,8 @@ struct BakedOcclusionIndices {
     slots_sampler: u32,
     more_slots_texture: u32,
     more_slots_sampler: u32,
+    still_texture: u32,
+    still_sampler: u32,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage> occlusion_indices: array<BakedOcclusionIndices>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage> occlusion_array: array<BakedOcclusionUniform>;
@@ -68,6 +75,8 @@ struct BakedOcclusionIndices {
 @group(constants::MATERIAL_BIND_GROUP) @binding(54) var slots_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(55) var more_slots_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(56) var more_slots_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(57) var still_texture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(58) var still_sampler: sampler;
 }
 
 // A mesh instance's tag when it is baked (render.rs BAKED_TAG): this bit, its page (bits 0..4), its texels' corner
@@ -133,6 +142,43 @@ fn live_shadow(place: vec3<f32>, world_position: vec4<f32>, world_normal: vec3<f
         return shadows::fetch_spot_shadow(id, world_position, world_normal, (*light).shadow_map_near_z, frag_coord.xy);
     }
     // Not drawn here (outside its cluster): the light does not reach.
+    return 1.0;
+}
+
+// How much of lamp `lamp`'s light (scene index) its kept still shadow lets reach `p` (1: it keeps none): its picture
+// of how far it sees, 3 by 3 texels around `p`'s, compared with how far `p` is.
+@if(!PREPASS_PIPELINE)
+fn kept_still(lamp: u32, p: vec3<f32>, normal: vec3<f32>, still: texture_2d<f32>, still_sampling: sampler, views: array<mat4x4<f32>, 4>, lamps: vec4<f32>, texels: vec4<f32>, place: vec3<f32>) -> f32 {
+    for (var s = 0u; s < 4u; s++) {
+        if lamps[s] < 0.0 || u32(lamps[s]) != lamp {
+            continue;
+        }
+        let distance_to = distance(place, p);
+        // Pushed off the surface by a texel's width there, so it does not shadow itself.
+        let texel = texels[s] * distance_to;
+        let q = p + normal * 1.5 * texel;
+        let clip = views[s] * vec4<f32>(q, 1.0);
+        if clip.w <= 0.0 {
+            return 1.0;
+        }
+        let ndc = clip.xy / clip.w;
+        if any(abs(ndc) > vec2<f32>(1.0)) {
+            return 1.0;
+        }
+        let size = vec2<f32>(textureDimensions(still));
+        let side = size.y;
+        let at = vec2<f32>((f32(s) + ndc.x * 0.5 + 0.5) * side, (0.5 - ndc.y * 0.5) * side);
+        let far = distance(place, q) - texel;
+        var lit = 0.0;
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                let t = clamp(at + vec2<f32>(f32(x), f32(y)), vec2<f32>(f32(s) * side + 0.5, 0.5), vec2<f32>((f32(s) + 1.0) * side - 0.5, side - 0.5));
+                let seen = textureSampleLevel(still, still_sampling, t / size, 0.0).r;
+                lit += select(0.0, 1.0, far <= seen);
+            }
+        }
+        return lit / 9.0;
+    }
     return 1.0;
 }
 
@@ -275,7 +321,30 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 @if(!BINDLESS)
                 let shadow_range = occlusion_uniform.contact.y;
                 if power.w < 0.0 && d2 < shadow_range * shadow_range {
-                    share = covered[j] * live_shadow(place.xyz, pbr_input.world_position, normalize(pbr_input.world_normal), pbr_input.frag_coord, pbr_input.is_orthographic);
+                    // Bevy's live shadow holds what moves; the kept still one what does not (a spot lamp's).
+                    let normal = normalize(pbr_input.world_normal);
+                    @if(BINDLESS)
+                    let still_views = occlusion_array[occlusion_indices[slot2].material].still_views;
+                    @if(BINDLESS)
+                    let still_lamps = occlusion_array[occlusion_indices[slot2].material].still_lamps;
+                    @if(BINDLESS)
+                    let still_texels = occlusion_array[occlusion_indices[slot2].material].still_texels;
+                    @if(!BINDLESS)
+                    let still_views = occlusion_uniform.still_views;
+                    @if(!BINDLESS)
+                    let still_lamps = occlusion_uniform.still_lamps;
+                    @if(!BINDLESS)
+                    let still_texels = occlusion_uniform.still_texels;
+                    @if(BINDLESS)
+                    let still = bindless_textures_2d[occlusion_indices[slot2].still_texture];
+                    @if(!BINDLESS)
+                    let still = still_texture;
+                    @if(BINDLESS)
+                    let still_sampling = bindless_samplers_filtering[occlusion_indices[slot2].still_sampler];
+                    @if(!BINDLESS)
+                    let still_sampling = still_sampler;
+                    let still_lit = kept_still(names[j] - 1u, p, normal, still, still_sampling, still_views, still_lamps, still_texels, place.xyz);
+                    share = covered[j] * live_shadow(place.xyz, pbr_input.world_position, normal, pbr_input.frag_coord, pbr_input.is_orthographic) * still_lit;
                 }
                 lamp_light += power.xyz * (share * shaped * max(dot(pbr_input.N, toward), 0.0) / d2);
             }

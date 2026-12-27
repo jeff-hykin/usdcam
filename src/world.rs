@@ -59,6 +59,8 @@ pub(crate) struct Built {
     pub lamps: Vec<Lamp>,
     /// Whether still geometry's light is baked (its occlusion with it).
     pub baked: bool,
+    /// The still geometry casting the kept lamp shadows, and their picture (`still_shadow`).
+    pub still: Option<(crate::still_shadow::StillCasters, Handle<Image>)>,
 }
 
 /// A lamp's light, where it is and its intensity (usdcam's units), to choose which few cast shadows.
@@ -145,6 +147,10 @@ pub(crate) fn lit_by(l: &crate::scene::Lamp, reach: f32, center: glam::Vec3, rad
 }
 
 /// The bounding sphere of `positions` placed by `transform`.
+fn corners_of(vertices: &[Vertex]) -> impl Iterator<Item = [f32; 3]> + '_ {
+    vertices.iter().map(|v| v.position)
+}
+
 pub(crate) fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]>, transform: glam::Mat4) -> (glam::Vec3, f32) {
     let (mut low, mut high) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
     for p in positions {
@@ -645,8 +651,18 @@ pub(crate) fn build(
         let (slots, more_slots) = (slot_image(0), slot_image(4));
         let lamps = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
         let mut images = world.resource_mut::<Assets<Image>>();
-        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slots), more_slots: images.add(more_slots), across, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range }
+        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slots), more_slots: images.add(more_slots), across, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None }
     });
+    // In a baked stage, a spot lamp drawing a live shadow keeps its still geometry's shadow, drawn once
+    // (`still_shadow`): its live shadow draws only what moves.
+    let keep_still = materials.lightmap.is_some() && lamps_on && options.grade.night.lamp_shadows > 0;
+    let still_image = keep_still.then(|| crate::still_shadow::image(world, options.grade.night.spot_shadow_size));
+    if let Some(l) = materials.lightmap.as_mut() {
+        l.still = still_image.clone();
+    }
+    let kept = |i: usize| keep_still && crate::still_shadow::StillCasters::keeps(&scene.lamps, i);
+    let mut casters: Vec<crate::still_shadow::Caster> = Vec::new();
+    let caster_corners = |vertices: &mut dyn Iterator<Item = &Vertex>| -> Vec<[f32; 5]> { vertices.map(|v| [v.position[0], v.position[1], v.position[2], v.uv[0], v.uv[1]]).collect() };
     // A baked instance's tag: its page and its texels' corner there (see `render::BAKED_TAG`).
     let page_size = baked.as_ref().map_or(1, |b| b.page_size) as f32;
     let tag = |slot: &crate::bake::Slot| {
@@ -683,6 +699,10 @@ pub(crate) fn build(
                 let mesh = mesh_of(&soup, m.normal_map.is_some(), m.vertex_color, Some(&in_texels(&tile.uvs, &tile.slot)));
                 let corners: Vec<[f32; 3]> = soup.iter().map(|v| v.position).collect();
                 let tile_casts = casts(&mut tile.triangles.iter().map(|&t| t as usize));
+                if keep_still && tile_casts && carried_by(part.body).is_none() {
+                    let (center, radius) = bounding_sphere(corners_of(&soup), glam::Mat4::IDENTITY);
+                    casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))) });
+                }
                 part_meshes.push((assets.add(mesh), part.material, part.body, false, corners, Some(tile.slot), tile_casts));
             }
             let rest: Vec<Vertex> = part.vertices.chunks_exact(3).zip(&covered).filter(|(_, c)| !**c).flat_map(|(t, _)| t.iter().copied()).collect();
@@ -691,6 +711,10 @@ pub(crate) fn build(
                 let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
                 let corners: Vec<[f32; 3]> = rest.iter().map(|v| v.position).collect();
                 let rest_casts = casts(&mut covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t));
+                if keep_still && rest_casts && carried_by(part.body).is_none() {
+                    let (center, radius) = bounding_sphere(corners_of(&rest), glam::Mat4::IDENTITY);
+                    casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut rest.iter()))) });
+                }
                 part_meshes.push((assets.add(mesh), part.material, part.body, ao, corners, None, rest_casts));
             }
         }
@@ -729,7 +753,7 @@ pub(crate) fn build(
         // within casts it.
         let range = if baked.is_some() { options.grade.night.lamp_shadow_range } else { f32::INFINITY };
         for (i, l) in scene.lamps.iter().enumerate() {
-            if reaches[i] > 0.0 && lit_by(l, reaches[i], center, radius) && center.distance(l.position) - radius < range {
+            if reaches[i] > 0.0 && !kept(i) && lit_by(l, reaches[i], center, radius) && center.distance(l.position) - radius < range {
                 layers = layers.with(LAMP_LAYERS + i);
             }
         }
@@ -779,6 +803,11 @@ pub(crate) fn build(
         } else {
             if let Some(layers) = still_layers(&mut scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform) {
                 e.insert(layers);
+            }
+            // Its finest level only (as the bake): a coarser one is hidden while that one is drawn.
+            if keep_still && !scene.shadowless.contains(&p.prim) && p.lod.is_none_or(|(_, level)| level == 0) {
+                let (center, radius) = bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform);
+                casters.push(crate::still_shadow::Caster { material: p.material, center, radius, corners: crate::still_shadow::Corners::Placed { mesh: p.mesh, transform: p.transform } });
             }
             if !still_casts || scene.shadowless.contains(&p.prim) {
                 // Nothing it would shadow draws a shadow, or it casts none: not a caster, and culled to the cameras on
@@ -931,7 +960,34 @@ pub(crate) fn build(
             lamps.push(Lamp { entity: e.id(), index, position: l.position, peak });
         }
     }
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some() }
+    let still = still_image.map(|image| {
+        let looks = materials
+            .standards
+            .iter()
+            .map(|m| crate::still_shadow::CasterLook {
+                texture: m.base_color_texture.clone(),
+                alpha: m.base_color.alpha(),
+                // As Bevy's shadow pass discards: below the cutoff when masked, nearly clear when blended.
+                cutoff: match m.alpha_mode {
+                    AlphaMode::Opaque => -1.0,
+                    AlphaMode::Mask(cut) => cut,
+                    _ => 0.05,
+                },
+                uv: [m.uv_transform.matrix2.x_axis.to_array(), m.uv_transform.matrix2.y_axis.to_array(), m.uv_transform.translation.to_array()],
+            })
+            .collect();
+        let meshes = scene.meshes.iter().map(|m| std::sync::Arc::new(caster_corners(&mut m.vertices.iter()))).collect();
+        let casters = crate::still_shadow::StillCasters {
+            casters,
+            meshes,
+            looks,
+            lamps: scene.lamps.clone(),
+            range: options.grade.night.lamp_shadow_range,
+            size: options.grade.night.spot_shadow_size,
+        };
+        (casters, image)
+    });
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still }
 }
 
 #[cfg(test)]
