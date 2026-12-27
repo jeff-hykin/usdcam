@@ -26,6 +26,7 @@ use bevy::{
     render::{render_asset::RenderAssets, render_resource::TextureUsages, texture::GpuImage},
 };
 use glam::{Mat4, Vec3};
+use rayon::prelude::*;
 
 /// Lamps whose still shadow is kept at once (side by side in one picture): the most `lampShadows` asks for.
 pub(crate) const STILL_SLOTS: usize = 4;
@@ -83,6 +84,7 @@ pub(crate) struct StillShadows {
     pub(crate) image: Handle<Image>,
     depth: wgpu::TextureView,
     pipeline: wgpu::RenderPipeline,
+    clear: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     blank: wgpu::TextureView,
@@ -121,6 +123,14 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, 
     let flipped = vec2<f32>(uv.x, 1.0 - uv.y);
     out.uv = view.uv0.xy * flipped.x + view.uv0.zw * flipped.y + view.uv1.xy;
     return out;
+}
+// Nothing seen, at the far plane: a slot's square before its casters are drawn.
+@vertex fn clear_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 1.0, 1.0);
+}
+@fragment fn clear_fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(65504.0, 0.0, 0.0, 1.0);
 }
 @fragment fn fs(in: Out) -> @location(0) vec4<f32> {
     if view.alpha.y >= 0.0 && view.alpha.x * textureSample(color, color_sampler, in.uv).a < view.alpha.y {
@@ -236,6 +246,29 @@ impl StillShadows {
             multiview_mask: None,
             cache: None,
         });
+        let clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("still shadow clear"), bind_group_layouts: &[], immediate_size: 0 });
+        let clear = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("still shadow clear"),
+            layout: Some(&clear_layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("clear_vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("clear_fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::R16Float.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
@@ -243,7 +276,7 @@ impl StillShadows {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        StillShadows { casters, image, depth, pipeline, layout, sampler, blank: blank.create_view(&Default::default()), slots: [None; STILL_SLOTS] }
+        StillShadows { casters, image, depth, pipeline, clear, layout, sampler, blank: blank.create_view(&Default::default()), slots: [None; STILL_SLOTS] }
     }
 
     /// Give the lamps drawing live shadows (`live`, scene indices) slots, keeping a lamp's where it already has one.
@@ -316,19 +349,29 @@ impl StillShadows {
             let l = &self.casters.lamps[lamp];
             let view = lamp_view(l, self.casters.range);
             // What lies within the lamp's live-shadow range, by material.
+            // What lies in its cone within its live-shadow range, placed on every core.
+            let near: Vec<&Caster> = self.casters.casters.iter().filter(|c| crate::world::lit_by(l, self.casters.range, c.center, c.radius)).collect();
+            let placed: Vec<(usize, std::borrow::Cow<[[f32; 5]]>)> = near
+                .par_iter()
+                .map(|c| match &c.corners {
+                    Corners::Own(corners) => (c.material, std::borrow::Cow::Borrowed(&corners[..])),
+                    Corners::Placed { mesh, transform } => (
+                        c.material,
+                        std::borrow::Cow::Owned(
+                            self.casters.meshes[*mesh]
+                                .iter()
+                                .map(|v| {
+                                    let p = transform.transform_point3(Vec3::new(v[0], v[1], v[2]));
+                                    [p.x, p.y, p.z, v[3], v[4]]
+                                })
+                                .collect(),
+                        ),
+                    ),
+                })
+                .collect();
             let mut by_look: Vec<Vec<[f32; 5]>> = vec![Vec::new(); self.casters.looks.len()];
-            for c in &self.casters.casters {
-                if c.center.distance(l.position) - c.radius >= self.casters.range {
-                    continue;
-                }
-                let out = &mut by_look[c.material];
-                match &c.corners {
-                    Corners::Own(corners) => out.extend_from_slice(corners),
-                    Corners::Placed { mesh, transform } => out.extend(self.casters.meshes[*mesh].iter().map(|v| {
-                        let p = transform.transform_point3(Vec3::new(v[0], v[1], v[2]));
-                        [p.x, p.y, p.z, v[3], v[4]]
-                    })),
-                }
+            for (material, corners) in &placed {
+                by_look[*material].extend_from_slice(corners);
             }
             let vertices: Vec<[f32; 5]> = by_look.iter().flatten().copied().collect();
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -393,35 +436,21 @@ impl StillShadows {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.pipeline);
                 pass.set_viewport((k as u32 * size) as f32, 0.0, size as f32, size as f32, 0.0, 1.0);
                 pass.set_scissor_rect(k as u32 * size, 0, size, size);
+                // The slot's square starts as nothing (a render pass would clear the whole picture).
+                pass.set_pipeline(&self.clear);
+                pass.draw(0..3, 0..1);
+                pass.set_pipeline(&self.pipeline);
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 for (bind, range) in &draws {
                     pass.set_bind_group(0, bind, &[]);
                     pass.draw(range.clone(), 0..1);
                 }
             }
-            // The slot's square starts as nothing (a copy: a render pass would clear the whole picture).
-            let clear = self.clear_square(device, k as u32 * size, size, &target.texture);
-            queue.submit([clear, encoder.finish()]);
+            queue.submit([encoder.finish()]);
             self.slots[k] = Some((lamp, true));
         }
         true
-    }
-
-    /// A command buffer setting one slot's square of the picture to nothing.
-    fn clear_square(&self, device: &wgpu::Device, x: u32, size: u32, texture: &wgpu::Texture) -> wgpu::CommandBuffer {
-        let row = (size * 2).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let nothing = half::f16::from_f64(NOTHING).to_le_bytes();
-        let bytes: Vec<u8> = (0..row as usize * size as usize).map(|i| nothing[i % 2]).collect();
-        let buffer = wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some("still shadow clear"), contents: &bytes, usage: wgpu::BufferUsages::COPY_SRC });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size) } },
-            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y: 0, z: 0 }, aspect: wgpu::TextureAspect::All },
-            wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-        );
-        encoder.finish()
     }
 }
