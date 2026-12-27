@@ -5,8 +5,8 @@
 //! - `crop.obj`: their world triangles, each corner's uv its lightmap texel center (u right, v up, in its page);
 //!   one object per page (`page_N`).
 //! - `sky.f32` and `lamp.f32` with `meta.json`: our bake of the whole stage under a uniform sky of 1 alone (what a
-//!   surface sees of the sky, cosine weighted: ambient occlusion without a distance) and under the stage's first
-//!   lamp alone, made to shine every way (intensity over distance squared times the cosine, where unshadowed);
+//!   surface sees of the sky, cosine weighted: ambient occlusion without a distance) and under the lamp nearest the crop
+//!   alone, made to shine every way (intensity over distance squared times the cosine, where unshadowed);
 //!   for each page, the rgb of the texels in the crop's box on it, rows from the top.
 use std::io::Write;
 
@@ -31,7 +31,16 @@ fn main() -> Result<(), String> {
         m.opacity = 0.0;
     }
     let scene = &clear;
-    let mut lamp = scene.lamps.first().cloned().ok_or("the stage has no lamp")?;
+    // The lamp nearest the crop (horizontally), so the crop is in its light.
+    let mut lamp = scene
+        .lamps
+        .iter()
+        .min_by(|a, b| {
+            let d = |l: &usdcam::scene::Lamp| (l.position.x - cx).powi(2) + (l.position.y - cy).powi(2);
+            d(a).total_cmp(&d(b))
+        })
+        .cloned()
+        .ok_or("the stage has no lamp")?;
     lamp.omni = true;
     let one = |_: Vec3| Vec3::ONE;
     let none = |_: Vec3| Vec3::ZERO;

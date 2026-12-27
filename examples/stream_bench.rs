@@ -82,6 +82,12 @@ fn main() -> Result<(), String> {
         }
         std::hint::black_box(&images);
         times.push(begun.elapsed().as_secs_f64() * 1000.0);
+        // USDCAM_BENCH_SLOW=<ms>: each frame slower than that, by index, to find what makes the spikes.
+        if let Some(slow) = std::env::var("USDCAM_BENCH_SLOW").ok().and_then(|v| v.parse::<f64>().ok()) {
+            if times[times.len() - 1] > slow {
+                eprintln!("slow frame {i}: {:.1} ms", times[times.len() - 1]);
+            }
+        }
     }
     let wall = started.elapsed().as_secs_f64();
     let mut warm = times[10..].to_vec();
