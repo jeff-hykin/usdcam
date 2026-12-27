@@ -101,3 +101,22 @@ fn contact_occlusion_darkens_most_where_no_lamp_reaches() {
     assert!(dark < 0.5, "under the dark slab with contact occlusion {dark_on} vs without {dark_off}");
     assert!(lit > dark + 0.3, "kept under the lit slab {lit} vs under the dark one {dark}");
 }
+
+#[test]
+fn a_baked_lamp_near_the_camera_takes_its_live_shadow_without_doubling_its_light() {
+    // Baked, the post's shadow is the bake's (no lamp shadows) or the lamp's live shadow map (the nearest lamp casts
+    // one, a shadowmask); either way the open ground takes the lamp's light once.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/night_baked.usda");
+    let mut stage = Stage::open(path, &Look::default(), &Default::default()).unwrap();
+    stage.scene.grade.bake = true;
+    let (behind, open) = ([2.0, 0.0, 0.0], [-2.0, 0.0, 0.0]);
+    stage.scene.grade.night.lamp_shadows = 0;
+    let (image, lens, pose) = render(&stage);
+    let (baked_shadow, baked_open) = (at(&image, &lens, &pose, behind), at(&image, &lens, &pose, open));
+    stage.scene.grade.night.lamp_shadows = 1;
+    let (image, lens, pose) = render(&stage);
+    let (live_shadow, live_open) = (at(&image, &lens, &pose, behind), at(&image, &lens, &pose, open));
+    assert!(baked_shadow + 60 < baked_open, "baked: behind the post {baked_shadow} vs open {baked_open}");
+    assert!(live_shadow + 60 < live_open, "live: behind the post {live_shadow} vs open {live_open}");
+    assert!(live_open.abs_diff(baked_open) < 15, "open ground live {live_open} vs baked {baked_open}");
+}

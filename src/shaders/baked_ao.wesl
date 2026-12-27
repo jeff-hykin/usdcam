@@ -19,6 +19,14 @@ import bevy_pbr::render::{
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 };
 
+@if(!PREPASS_PIPELINE)
+import bevy_pbr::render::{
+    mesh_view_bindings as view_bindings,
+    mesh_view_types,
+    clustered_forward as clustering,
+    shadows,
+};
+
 @if(!PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS)
 import bevy_pbr::{
     render::{mesh_view_bindings::{contact_shadows_settings, depth_prepass_texture}, view_transformations::position_world_to_ndc},
@@ -35,12 +43,17 @@ import bevy_render::bindless::{bindless_samplers_filtering, bindless_textures_2d
 // How much of the ambient a surface loses with something straight above it (the look's contactShadow).
 struct BakedOcclusionUniform {
     contact: vec4<f32>,
+    // Three per lamp a texel's slots name (render.rs `lamp_entry`): position and softness, intensity and reach
+    // (negative while its live shadow stands in for the bake's), axis and cone (-2: omni).
+    lamps: array<vec4<f32>, 192>,
 }
 @if(BINDLESS) {
 struct BakedOcclusionIndices {
     material: u32,
     lightmap_texture: u32,
     lightmap_sampler: u32,
+    slots_texture: u32,
+    slots_sampler: u32,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage> occlusion_indices: array<BakedOcclusionIndices>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage> occlusion_array: array<BakedOcclusionUniform>;
@@ -49,6 +62,8 @@ struct BakedOcclusionIndices {
 @group(constants::MATERIAL_BIND_GROUP) @binding(50) var<uniform> occlusion_uniform: BakedOcclusionUniform;
 @group(constants::MATERIAL_BIND_GROUP) @binding(51) var lightmap_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(52) var lightmap_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(53) var slots_texture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(54) var slots_sampler: sampler;
 }
 
 // A mesh instance's tag when it is baked (render.rs BAKED_TAG): this bit, its page (bits 0..4), its texels' corner
@@ -71,6 +86,49 @@ fn open_above(p: vec3<f32>) -> f32 {
     if hit.hit {
         return clamp((hit.hit_penetration_frac - 0.5) / 0.5, 0.0, 1.0);
     }
+    return 1.0;
+}
+
+// A one-sided lamp's share of its axis' light `off_axis` (the cosine) away from it (world.rs `lamp_shaping`, as
+// Blender lights it).
+fn lamp_shaping(off_axis: f32, cone: f32, softness: f32) -> f32 {
+    if cone <= -1.5 {
+        return 1.0;
+    }
+    if cone <= -1.0 {
+        return max(off_axis, 0.0);
+    }
+    let blend = (1.0 - cone) * clamp(softness, 0.0, 1.0);
+    if blend <= 0.0 {
+        return select(0.0, 1.0, off_axis > cone);
+    }
+    let f = clamp((off_axis - cone) / blend, 0.0, 1.0);
+    return f * f * (3.0 - 2.0 * f);
+}
+
+// The live shadow of the lamp at `place` at this fragment: Bevy's shadow map of the clustered light there.
+@if(!PREPASS_PIPELINE)
+fn live_shadow(place: vec3<f32>, world_position: vec4<f32>, world_normal: vec3<f32>, frag_coord: vec4<f32>, is_orthographic: bool) -> f32 {
+    let view_z = dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z
+    ), world_position);
+    let ranges = clustering::unpack_clusterable_object_index_ranges(clustering::view_fragment_cluster_index(frag_coord.xy, view_z, is_orthographic));
+    for (var i = ranges.first_point_light_index_offset; i < ranges.first_rect_light_index_offset; i++) {
+        let id = clustering::get_clusterable_object_id(i);
+        let light = &view_bindings::clustered_lights.data[id];
+        let off = (*light).position_radius.xyz - place;
+        if dot(off, off) > 1e-4 || ((*light).flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) == 0u {
+            continue;
+        }
+        if i < ranges.first_spot_light_index_offset {
+            return shadows::fetch_point_shadow(id, world_position, world_normal, frag_coord.xy);
+        }
+        return shadows::fetch_spot_shadow(id, world_position, world_normal, (*light).shadow_map_near_z, frag_coord.xy);
+    }
+    // Not drawn here (outside its cluster): the light does not reach.
     return 1.0;
 }
 
@@ -133,7 +191,74 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let lightmap_sampler_used = lightmap_sampler;
             let scale = exp2(f32(i32((tag >> 28u) & 0x7u) - 4));
             let uv = (corner + in.uv_b * scale) / vec2<f32>(textureDimensions(texture));
-            let light = textureSampleLevel(texture, lightmap_sampler_used, uv, 0.0).rgb * kept;
+            // The lamps the bake left to the renderer (a shadowmask): each texel names two and how much of each its
+            // still geometry leaves unshadowed. Their light (cone, fade, distance, and the surface's own normal-mapped
+            // normal) is lit here, per lamp once, its unshadowed share blended over the four texels around as the
+            // atlas's light is; a lamp drawing a live shadow takes that in place of the bake's.
+            @if(BINDLESS)
+            let slots = bindless_textures_2d[occlusion_indices[slot2].slots_texture];
+            @else
+            let slots = slots_texture;
+            let texel = uv * vec2<f32>(textureDimensions(slots)) - 0.5;
+            let corner_texel = vec2<i32>(floor(texel));
+            let blend = texel - floor(texel);
+            var names = array<u32, 8>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            var shares = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            var covered = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            var count = 0u;
+            for (var c = 0u; c < 4u; c++) {
+                let offset = vec2<i32>(i32(c & 1u), i32(c >> 1u));
+                let weight = select(1.0 - blend.x, blend.x, offset.x == 1) * select(1.0 - blend.y, blend.y, offset.y == 1);
+                let s = textureLoad(slots, corner_texel + offset, 0) * 255.0;
+                for (var k = 0u; k < 2u; k++) {
+                    let lamp = u32(round(s[2u * k]));
+                    if lamp == 0u || lamp > 64u {
+                        continue;
+                    }
+                    var j = 0u;
+                    while j < count && names[j] != lamp {
+                        j++;
+                    }
+                    if j == count {
+                        names[j] = lamp;
+                        count++;
+                    }
+                    shares[j] += weight * s[2u * k + 1u] / 255.0;
+                    covered[j] += weight;
+                }
+            }
+            var lamp_light = vec3<f32>(0.0);
+            let p = pbr_input.world_position.xyz;
+            for (var j = 0u; j < count; j++) {
+                let at = 3u * (names[j] - 1u);
+                @if(BINDLESS)
+                let place = occlusion_array[occlusion_indices[slot2].material].lamps[at];
+                @if(BINDLESS)
+                let power = occlusion_array[occlusion_indices[slot2].material].lamps[at + 1u];
+                @if(BINDLESS)
+                let aim = occlusion_array[occlusion_indices[slot2].material].lamps[at + 2u];
+                @if(!BINDLESS)
+                let place = occlusion_uniform.lamps[at];
+                @if(!BINDLESS)
+                let power = occlusion_uniform.lamps[at + 1u];
+                @if(!BINDLESS)
+                let aim = occlusion_uniform.lamps[at + 2u];
+                let to = place.xyz - p;
+                let d2 = max(dot(to, to), 1e-4);
+                let reach2 = power.w * power.w;
+                if d2 >= reach2 {
+                    continue;
+                }
+                let toward = to * inverseSqrt(d2);
+                let window = pow(clamp(1.0 - (d2 / reach2) * (d2 / reach2), 0.0, 1.0), 2.0);
+                let shaped = lamp_shaping(dot(-toward, aim.xyz), aim.w, place.w) * window;
+                var share = shares[j];
+                if power.w < 0.0 {
+                    share = covered[j] * live_shadow(place.xyz, pbr_input.world_position, normalize(pbr_input.world_normal), pbr_input.frag_coord, pbr_input.is_orthographic);
+                }
+                lamp_light += power.xyz * (share * shaped * max(dot(pbr_input.N, toward), 0.0) / d2);
+            }
+            let light = (textureSampleLevel(texture, lightmap_sampler_used, uv, 0.0).rgb + lamp_light) * kept;
             let base = pbr_input.material.base_color;
             let diffuse = base.rgb * (1.0 - pbr_input.material.metallic);
             pbr_input.material.emissive = vec4<f32>(pbr_input.material.emissive.rgb + light * diffuse, pbr_input.material.emissive.a);

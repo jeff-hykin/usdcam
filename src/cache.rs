@@ -310,7 +310,7 @@ pub fn load(
     Ok(scene)
 }
 
-const BAKE_MAGIC: &[u8; 8] = b"USDBAKE1";
+const BAKE_MAGIC: &[u8; 8] = b"USDBAKE3";
 
 /// A bake (`crate::bake`) kept on disk under `key`, the hash of all it was made from: read back when it is there,
 /// else made by `make` and written.
@@ -345,11 +345,16 @@ fn read_bake(file: &Path) -> Option<crate::bake::Baked> {
     let mut baked: crate::bake::Baked = serde_json::from_slice(bytes.get(16..16 + length)?).ok()?;
     let texels = (baked.page_size as usize).pow(2);
     let mut at = 16 + length;
-    let count = (bytes.len() - at) / (texels * 8);
+    // The light's pages (8 bytes a texel), then as many of their slots (4).
+    let count = (bytes.len() - at) / (texels * 12);
     for _ in 0..count {
         // The file's bytes have no alignment to speak of: copied into texels, not cast.
         baked.pages.push(bytemuck::pod_collect_to_vec::<u8, [half::f16; 4]>(bytes.get(at..at + texels * 8)?));
         at += texels * 8;
+    }
+    for _ in 0..count {
+        baked.slots.push(bytemuck::pod_collect_to_vec::<u8, [u8; 4]>(bytes.get(at..at + texels * 4)?));
+        at += texels * 4;
     }
     (at == bytes.len()).then_some(baked)
 }
@@ -365,6 +370,9 @@ fn write_bake(file: &Path, baked: &crate::bake::Baked) -> Result<(), String> {
     put(&(header.len() as u64).to_le_bytes())?;
     put(&header)?;
     for page in &baked.pages {
+        put(bytemuck::cast_slice(page))?;
+    }
+    for page in &baked.slots {
         put(bytemuck::cast_slice(page))?;
     }
     out.flush().map_err(|e| e.to_string())?;
@@ -387,6 +395,7 @@ mod tests {
             let baked = crate::bake::Baked {
                 page_size: 4,
                 pages: vec![(0..16).map(texel).collect(), (16..32).map(texel).collect()],
+                slots: vec![(0..16).map(|i| [i as u8, 1, 2, 3]).collect(), (16..32).map(|i| [i as u8, 4, 5, 6]).collect()],
                 mesh_uvs: vec![Some(vec![[0.25; 2]; 3 + extra])],
                 mesh_texels: vec![Some([8.0, 4.0])],
                 placements: vec![None; extra],
@@ -396,6 +405,7 @@ mod tests {
             write_bake(&file, &baked).unwrap();
             let back = read_bake(&file).expect("reads back");
             assert_eq!(back.pages, baked.pages);
+            assert_eq!(back.slots, baked.slots);
             assert_eq!(back.mesh_uvs, baked.mesh_uvs);
         }
         std::fs::remove_dir_all(&dir).unwrap();

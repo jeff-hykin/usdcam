@@ -17,6 +17,13 @@ fn main() -> Result<(), String> {
         "loaded in {:.1} s: {} baked parts ({} tris), {} shared meshes ({} tris), {} placements ({} with a lod), {} tris at full detail, {} at the lowest, {} lod groups, {} materials",
         started.elapsed().as_secs_f64(), s.parts.len(), baked, s.meshes.len(), mesh_tris, s.placements.len(), lod_placed, top, lowest, s.lods.len(), s.materials.len()
     );
+    // USDCAM_PRIM=<text>: the material of each part holding a gprim whose path contains it.
+    if let Ok(want) = std::env::var("USDCAM_PRIM") {
+        for part in s.parts.iter().filter(|p| p.prims.iter().any(|(prim, _)| prim.contains(&want))) {
+            let m = &s.materials[part.material];
+            println!("part material {}: texture {:?} normal {:?} physical {}", part.material, m.texture, m.normal_map.as_ref().map(|n| n.file.clone()), m.physical());
+        }
+    }
     if std::env::var_os("USDCAM_MATERIALS").is_some() {
         let mut shown = std::collections::HashMap::new();
         for m in s.materials.iter().filter(|m| m.physical()) {
@@ -35,7 +42,7 @@ fn main() -> Result<(), String> {
         }
         let mut list: Vec<_> = shown.into_iter().collect();
         list.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-        for (k, n) in list.iter().take(60) {
+        for (k, n) in list.iter().take(std::env::var("USDCAM_MATERIALS_ALL").map_or(60, |_| usize::MAX)) {
             println!("{n:5} {k}");
         }
     }

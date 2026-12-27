@@ -112,14 +112,20 @@ pub(crate) enum MaterialHandle {
 
 impl MaterialHandle {
     /// `contact`: how much of the ambient a surface loses with something straight above it (0: none).
-    /// `lightmap`: the bake's atlas, its pages across and a page's texels on a side.
+    /// `lightmap`: the bake's atlas (`bake::Baked::pages`, its slots laid out alike, its pages across, a page's texels on a side).
     /// `still`: on a mesh that never moves in a baked stage, kept out of the depth prepass (see `StillOcclusion`).
-    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32, lightmap: Option<(Handle<Image>, u32, u32)>, still: bool) -> MaterialHandle {
+    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32, lightmap: Option<&Lightmap>, still: bool) -> MaterialHandle {
         if baked || contact > 0.0 || lightmap.is_some() {
-            let (across, page) = lightmap.as_ref().map_or((0.0, 0.0), |(_, a, p)| (*a as f32, *p as f32));
-            let extension = BakedOcclusion { contact: bevy::math::Vec4::new(contact, 0.0, across, page), lightmap: lightmap.map(|(h, _, _)| h) };
+            let (across, page) = lightmap.map_or((0.0, 0.0), |l| (l.across as f32, l.page as f32));
+            let extension = BakedOcclusion {
+                contact: bevy::math::Vec4::new(contact, 0.0, across, page),
+                lightmap: lightmap.map(|l| l.atlas.clone()),
+                slots: lightmap.map(|l| l.slots.clone()),
+                lamps: lightmap.map_or_else(Vec::new, |l| l.lamps.clone()),
+            };
             if still {
-                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact: extension.contact, lightmap: extension.lightmap } };
+                let BakedOcclusion { contact, lightmap, slots, lamps } = extension;
+                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, lamps } };
                 return MaterialHandle::Still(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().add(extended));
             }
             let extended = ExtendedMaterial { base: material, extension };
@@ -141,7 +147,7 @@ impl MaterialHandle {
 /// A mesh's `primvars:ao` (its second uv set's x) and the look's contact occlusion on the ambient and environment light.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
-#[bindless(index_table(range(50..53), binding(100)))]
+#[bindless(index_table(range(50..55), binding(100)))]
 pub(crate) struct BakedOcclusion {
     /// x: how much of the ambient a surface loses with something straight above it; z: the bake's atlas pages
     /// across; w: texels on a side of a page.
@@ -151,6 +157,45 @@ pub(crate) struct BakedOcclusion {
     #[texture(51)]
     #[sampler(52)]
     lightmap: Option<Handle<Image>>,
+    /// The lamps each texel of the atlas is lit by live (`bake::Baked::slots`, rgba8: lamp plus one, its share, twice).
+    #[texture(53)]
+    #[sampler(54)]
+    slots: Option<Handle<Image>>,
+    /// The slots' lamps (`LAMP_TABLE`).
+    lamps: Vec<bevy::math::Vec4>,
+}
+
+/// The bake as materials take it.
+#[derive(Clone)]
+pub(crate) struct Lightmap {
+    pub(crate) atlas: Handle<Image>,
+    pub(crate) slots: Handle<Image>,
+    /// Pages across the atlas, and a page's texels on a side.
+    pub(crate) across: u32,
+    pub(crate) page: u32,
+    /// Three per lamp a slot can name (`bake::SLOT_LAMPS`), as `lamp_entry` lays them out.
+    pub(crate) lamps: Vec<bevy::math::Vec4>,
+}
+
+/// Vec4s in the lamp table, three per lamp.
+pub(crate) const LAMP_TABLE: usize = 3 * crate::bake::SLOT_LAMPS;
+
+/// A lamp in the table: its position and softness, its intensity and reach (negative while it draws a live shadow,
+/// which then stands in for the bake's), its axis and cone (-2: omni).
+pub(crate) fn lamp_entry(l: &crate::scene::Lamp) -> [bevy::math::Vec4; 3] {
+    let v = |a: glam::Vec3, w: f32| bevy::math::Vec4::new(a.x, a.y, a.z, w);
+    [
+        v(l.position, l.softness),
+        v(l.intensity, crate::world::lamp_reach(l.intensity.max_element())),
+        v(l.axis.normalize_or(glam::Vec3::NEG_Z), if l.omni { -2.0 } else { l.cone }),
+    ]
+}
+
+/// Mark which of a lamp table's lamps draw live shadows (`live`, scene lamp indices).
+fn set_live(table: &mut [bevy::math::Vec4], live: &[usize]) {
+    for (i, entry) in table.chunks_exact_mut(3).enumerate() {
+        entry[1].w = entry[1].w.abs() * if live.contains(&i) { -1.0 } else { 1.0 };
+    }
 }
 
 /// A mesh instance's `MeshTag` when it is baked: this bit, its page (bits 0..4), its texels' corner in that page
@@ -158,14 +203,31 @@ pub(crate) struct BakedOcclusion {
 pub(crate) const BAKED_TAG: u32 = 1 << 31;
 
 /// `BakedOcclusion` as its bindless slot holds it, so every material draws in one batch (a plain uniform made each its own).
-#[derive(Clone, Default, bevy::render::render_resource::ShaderType)]
+#[derive(Clone, bevy::render::render_resource::ShaderType)]
 pub(crate) struct BakedOcclusionUniform {
     contact: bevy::math::Vec4,
+    lamps: [bevy::math::Vec4; LAMP_TABLE],
+}
+
+impl BakedOcclusionUniform {
+    fn of(contact: bevy::math::Vec4, lamps: &[bevy::math::Vec4]) -> Self {
+        let mut table = [bevy::math::Vec4::ZERO; LAMP_TABLE];
+        for (t, l) in table.iter_mut().zip(lamps) {
+            *t = *l;
+        }
+        Self { contact, lamps: table }
+    }
+}
+
+impl Default for BakedOcclusionUniform {
+    fn default() -> Self {
+        Self::of(bevy::math::Vec4::ZERO, &[])
+    }
 }
 
 impl From<&BakedOcclusion> for BakedOcclusionUniform {
     fn from(value: &BakedOcclusion) -> Self {
-        Self { contact: value.contact }
+        Self::of(value.contact, &value.lamps)
     }
 }
 
@@ -184,17 +246,21 @@ impl MaterialExtension for BakedOcclusion {
 /// shades (its sky rays see every still occluder): only moving meshes, whose occlusion the bake cannot hold, are in it.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
-#[bindless(index_table(range(50..53), binding(100)))]
+#[bindless(index_table(range(50..55), binding(100)))]
 pub(crate) struct StillOcclusion {
     contact: bevy::math::Vec4,
     #[texture(51)]
     #[sampler(52)]
     lightmap: Option<Handle<Image>>,
+    #[texture(53)]
+    #[sampler(54)]
+    slots: Option<Handle<Image>>,
+    lamps: Vec<bevy::math::Vec4>,
 }
 
 impl From<&StillOcclusion> for BakedOcclusionUniform {
     fn from(value: &StillOcclusion) -> Self {
-        Self { contact: value.contact }
+        Self::of(value.contact, &value.lamps)
     }
 }
 
@@ -271,6 +337,8 @@ pub(crate) struct Engine {
     directional_sky: bool,
     /// How many lamps cast shadows.
     lamp_shadows: usize,
+    /// The lamps (scene indices) casting them now, as the baked materials' lamp tables have it.
+    live_lamps: Vec<usize>,
     /// The splats' sort buffers were in place after the last update, and before the one before it (see `settle_splats`).
     splats_ready: bool,
     splats_settled: bool,
@@ -361,7 +429,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, splats_ready: false, splats_settled: false })
+        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), splats_ready: false, splats_settled: false })
     }
 
     /// A camera drawing into `output`'s light target as `options` say; its index.
@@ -521,14 +589,26 @@ impl Engine {
         }
         // The few lamps brightest at the (first) camera cast shadows.
         if let (Some(&(_, eye, _)), true) = (views.first(), self.lamp_shadows > 0) {
-            let mut order: Vec<(f32, Entity)> = self
+            let mut order: Vec<(f32, Entity, usize)> = self
                 .built
                 .lamps
                 .iter()
-                .map(|l| (l.peak / (l.position - eye).length_squared().max(1e-6), l.entity))
+                .map(|l| (l.peak / (l.position - eye).length_squared().max(1e-6), l.entity, l.index))
                 .collect();
             order.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (rank, (_, entity)) in order.into_iter().enumerate() {
+            // On baked surfaces these lamps' light takes their live shadow in place of the bake's (a shadowmask).
+            let mut live: Vec<usize> = order.iter().take(self.lamp_shadows).map(|o| o.2).collect();
+            live.sort_unstable();
+            if live != self.live_lamps {
+                for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().iter_mut() {
+                    set_live(&mut m.extension.lamps, &live);
+                }
+                for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().iter_mut() {
+                    set_live(&mut m.extension.lamps, &live);
+                }
+                self.live_lamps = live;
+            }
+            for (rank, (_, entity, _)) in order.into_iter().enumerate() {
                 let wanted = rank < self.lamp_shadows;
                 // Keep the lamp's range fixed: the shadow-range clamp introduced in 0.2.0
                 // triggers intermittent mesh/material corruption on Metal. Full-range shadows cost more draw work.

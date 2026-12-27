@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Light baked onto the stage's still geometry, as games bake theirs: each lamp's light with the shadows still
-//! geometry casts, and the sky's light with what of it still geometry hides, per texel of a lightmap. The camera
-//! renderer shows it on still surfaces in place of the lamps' diffuse light and the ambient light (so neither is
-//! counted twice); what moves is lit live.
+//! Light baked onto the stage's still geometry, as games bake theirs: the sky's light with what of it still geometry
+//! hides, the light still surfaces bounce once, and the lamps' light with the shadows still geometry casts, per texel
+//! of a lightmap. The two lamps that light a texel most are kept apart as a shadowmask (which lamps, and how much of
+//! each still geometry leaves unshadowed): the renderer lights those per pixel, so normal maps shade them, and a lamp
+//! near the camera takes its live shadow instead. The camera renderer shows the bake on still surfaces in place of
+//! the lamps' diffuse light and the ambient light (so neither is counted twice); what moves is lit live.
 //!
 //! Every shared mesh gets one lightmap layout (planar charts packed into a unit square, its second uv set), and every
 //! still instance of it a rectangle of its own in an atlas page, sized by its area. The bake reads the stage only: it
@@ -41,11 +43,15 @@ pub struct Settings {
     /// How close to a lamp an occluder may be and still not shadow it, meters (a lamp's own fixture around its
     /// light, as Bevy's shadow maps' near plane leaves it out).
     pub lamp_near: f32,
+    /// Rays per texel gathering the light still surfaces bounce onto it (one bounce: the lamps' light where each
+    /// lands, times that surface's color); 0 for direct light alone.
+    #[serde(default)]
+    pub bounce_rays: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1 }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8 }
     }
 }
 
@@ -74,6 +80,12 @@ pub struct Baked {
     pub page_size: u32,
     /// Per page, its texels' light (linear rgb, usdcam's units) row by row from the top, a = 1 where a surface covers it.
     pub pages: Vec<Vec<[half::f16; 4]>>,
+    /// Per page, the lamps the renderer lights its texels with live (a shadowmask, as games bake one): the two that
+    /// light it most, each as its index plus one (0: none) and how much of it still geometry leaves unshadowed (0 to
+    /// 255), so their light (its cone, fade and distance, computed per pixel) follows a normal map exactly, and a lamp
+    /// near the camera can take its live shadow instead. Their light is not in `pages`; other lamps' is.
+    #[serde(default)]
+    pub slots: Vec<Vec<[u8; 4]>>,
     /// Per shared mesh: its triangle soup's lightmap uv per vertex (None: no still instance of it is baked).
     pub mesh_uvs: Vec<Option<Vec<[f32; 2]>>>,
     /// Per shared mesh: its lightmap uv in [0, 1] spans this many texels (times 2^`Slot::scale_exponent`).
@@ -105,6 +117,7 @@ impl Baked {
         Baked {
             page_size: self.page_size,
             pages: Vec::new(),
+            slots: Vec::new(),
             mesh_uvs: self.mesh_uvs.clone(),
             mesh_texels: self.mesh_texels.clone(),
             placements: self.placements.clone(),
@@ -149,7 +162,7 @@ pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, 
 }
 
 /// Changes whenever this module's bake would differ for the same inputs.
-const VERSION: u32 = 12;
+const VERSION: u32 = 16;
 
 /// A mesh's lightmap layout: its triangle soup's uv per vertex in its own meters, and the layout's size in meters.
 struct Layout {
@@ -480,6 +493,47 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
         let ray = obvhs::ray::Ray::new_inf(Vec3A::from_array(from.to_array()), Vec3A::from_array(dir.to_array()));
         bvh.ray_traverse_miss(ray, |ray, id| hit(ray, bvh.primitive_indices[id] as usize))
     };
+    // Each material's color as light bounces off it: its color times its texture's mean (linear), once.
+    let albedos = albedos(scene);
+    // The light a still surface first met along `dir` from `from` gives back: the lamps' light on it (through their
+    // cone masks, range fade and shadows, as `texel_light` lights a texel) times its color; black where none is met.
+    let bounced = |from: Vec3, dir: Vec3| -> Vec3 {
+        let Some(bvh) = &bvh else { return Vec3::ZERO };
+        let ray = obvhs::ray::Ray::new_inf(Vec3A::from_array(from.to_array()), Vec3A::from_array(dir.to_array()));
+        let mut found = obvhs::ray::RayHit::none();
+        if !bvh.ray_traverse(ray, &mut found, |ray, id| hit(ray, bvh.primitive_indices[id] as usize)) {
+            return Vec3::ZERO;
+        }
+        let id = bvh.primitive_indices[found.primitive_id as usize] as usize;
+        let tri = &triangles[id];
+        let mut normal = Vec3::from_array((tri.v1 - tri.v0).cross(tri.v2 - tri.v0).to_array()).normalize_or(Vec3::Z);
+        if normal.dot(dir) > 0.0 {
+            normal = -normal;
+        }
+        let at = from + dir * found.t;
+        let off = at + normal * (1e-3 + at.abs().max_element() * 2e-6);
+        let mut e = Vec3::ZERO;
+        for (i, l) in light.lamps.iter().enumerate() {
+            let to = at - l.position;
+            let d2 = to.length_squared().max(1e-4);
+            let reach2 = reaches[i] * reaches[i];
+            if d2 >= reach2 {
+                continue;
+            }
+            let toward = -to.normalize();
+            let cosine = normal.dot(toward);
+            if cosine <= 0.0 {
+                continue;
+            }
+            let shaping = if l.omni { 1.0 } else { crate::world::lamp_shaping(-toward.dot(l.axis.normalize_or(Vec3::NEG_Z)), l.cone, l.softness) };
+            let window = (1.0 - (d2 / reach2).powi(2)).clamp(0.0, 1.0).powi(2);
+            let incoming = l.intensity * shaping * window * cosine / d2;
+            if incoming.max_element() > 0.0 && open(off, l.position, settings.lamp_near) {
+                e += incoming;
+            }
+        }
+        e * albedos[surfaces[id].0]
+    };
     // A texel's point moved off what it lies inside (as Godot's lightmapper unoccludes): a ray along the surface
     // that meets a back face within a texel has started inside a wall, so the point goes to that wall's outside.
     let unocclude = |point: Vec3, face: Vec3, texel: f32| -> Vec3 {
@@ -503,10 +557,12 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
     // Every instance's texels, lit.
     let pages_data: Vec<std::sync::Mutex<Vec<[half::f16; 4]>>> =
         (0..pages).map(|_| std::sync::Mutex::new(vec![[half::f16::ZERO; 4]; (page * page) as usize])).collect();
+    let slots_data: Vec<std::sync::Mutex<Vec<[u8; 4]>>> = (0..pages).map(|_| std::sync::Mutex::new(vec![[0u8; 4]; (page * page) as usize])).collect();
     instances.par_iter().enumerate().for_each(|(i, (_, _, inst))| {
         let (page_index, ox, oy) = placed[i];
         let (w, h) = inst.texels;
         let mut lit = vec![[0.0f32; 4]; (w * h) as usize];
+        let mut slots = vec![[0u8; 4]; (w * h) as usize];
         let mut texels: Vec<(usize, Vec3, Vec3, Vec3)> = Vec::new();
         let uv = &layouts[inst.layout].uv;
         let normal_matrix = inst.transform.inverse().transpose();
@@ -556,22 +612,32 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
             }
         }
         // Lit in parallel themselves, so a large instance (a street's ground) is not one thread's work.
-        let light_of: Vec<Vec3> = texels
+        let light_of: Vec<(Vec3, [u8; 4])> = texels
             .par_iter()
             .map(|&(at, point, nrm, face)| {
                 let point = unocclude(point, face, 1.0 / inst.density.max(1e-6));
-                texel_light(point, nrm, face, &lamps, light, &reaches, settings, (i as u64) << 32 | at as u64, &open, &sky_open)
+                texel_light(point, nrm, face, &lamps, light, &reaches, settings, (i as u64) << 32 | at as u64, &open, &sky_open, &bounced)
             })
             .collect();
-        for (&(at, ..), e) in texels.iter().zip(light_of) {
+        for (&(at, ..), (e, s)) in texels.iter().zip(light_of) {
             lit[at] = [e.x, e.y, e.z, 1.0];
+            slots[at] = s;
         }
+        let covered: Vec<bool> = lit.iter().map(|t| t[3] > 0.0).collect();
         dilate(&mut lit, w, h);
+        dilate_nearest(&mut slots, covered, w, h);
         let mut page_texels = pages_data[page_index as usize].lock().unwrap_or_else(|p| p.into_inner());
         for y in 0..h {
             for x in 0..w {
                 let v = lit[(y * w + x) as usize];
                 page_texels[((oy + y) * page + ox + x) as usize] = v.map(half::f16::from_f32);
+            }
+        }
+        drop(page_texels);
+        let mut page_slots = slots_data[page_index as usize].lock().unwrap_or_else(|p| p.into_inner());
+        for y in 0..h {
+            for x in 0..w {
+                page_slots[((oy + y) * page + ox + x) as usize] = slots[(y * w + x) as usize];
             }
         }
     });
@@ -580,6 +646,7 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
     let mut baked = Baked {
         page_size: page,
         pages: pages_data.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())).collect(),
+        slots: slots_data.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())).collect(),
         mesh_uvs: vec![None; scene.meshes.len()],
         mesh_texels: vec![None; scene.meshes.len()],
         placements: vec![None; scene.placements.len()],
@@ -715,7 +782,8 @@ enum Kind {
 
 /// The light at a texel: each lamp's (its intensity through its cone mask and range fade, over distance squared,
 /// times the cosine at the surface) where nothing still lies between, and the sky's through the rays that leave
-/// the stage (cosine weighted, so their mean is what the surface shows).
+/// the stage (cosine weighted, so their mean is what the surface shows). The two lamps that light it most (of the
+/// first `SLOT_LAMPS`) are left out of it, as its slots (`Baked::slots`), for the renderer to light it with.
 #[allow(clippy::too_many_arguments)]
 fn texel_light(
     point: Vec3,
@@ -728,10 +796,13 @@ fn texel_light(
     seed: u64,
     open: &dyn Fn(Vec3, Vec3, f32) -> bool,
     sky_open: &dyn Fn(Vec3, Vec3) -> bool,
-) -> Vec3 {
+    bounced: &dyn Fn(Vec3, Vec3) -> Vec3,
+) -> (Vec3, [u8; 4]) {
     // Off the surface by a little more than the float error of its distance from the origin.
     let from = point + face * (1e-3 + point.abs().max_element() * 2e-6);
-    let mut e = Vec3::ZERO;
+    let luminance = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+    // Each lamp that reaches it: (lamp, its light before its cone and fade, those, whether nothing shadows it).
+    let mut reaching: Vec<(usize, Vec3, f32, bool)> = Vec::new();
     for &i in lamps {
         let l = &light.lamps[i];
         let to = point - l.position;
@@ -747,9 +818,24 @@ fn texel_light(
         }
         let shaping = if l.omni { 1.0 } else { crate::world::lamp_shaping(-toward.dot(l.axis.normalize_or(Vec3::NEG_Z)), l.cone, l.softness) };
         let window = (1.0 - (d2 / reach2).powi(2)).clamp(0.0, 1.0).powi(2);
-        let incoming = l.intensity * shaping * window * cosine / d2;
-        if incoming.max_element() > 0.0 && open(from, l.position, settings.lamp_near) {
-            e += incoming;
+        let incoming = l.intensity * cosine / d2;
+        if (incoming * shaping * window).max_element() > 0.0 {
+            reaching.push((i, incoming, shaping * window, open(from, l.position, settings.lamp_near)));
+        }
+    }
+    // The brightest two (unshadowed, so a shadow is in its slot) go in the slots, the rest in the light.
+    reaching.sort_by(|a, b| luminance(b.1 * b.2).total_cmp(&luminance(a.1 * a.2)));
+    let mut slots = [0u8; 4];
+    let mut e = Vec3::ZERO;
+    let mut taken = 0;
+    for &(i, incoming, shaped, unshadowed) in &reaching {
+        let shown = if unshadowed { shaped } else { 0.0 };
+        if taken < 2 && i < SLOT_LAMPS {
+            slots[2 * taken] = (i + 1) as u8;
+            slots[2 * taken + 1] = if unshadowed { 255 } else { 0 };
+            taken += 1;
+        } else {
+            e += incoming * shown;
         }
     }
     let n = settings.sky_rays.max(1);
@@ -770,10 +856,50 @@ fn texel_light(
         let (x, y) = (r * phi.cos(), r * phi.sin());
         let dir = (tangent * x + bitangent * y + normal * (1.0 - x * x - y * y).max(0.0).sqrt()).normalize();
         if dir.dot(face) > 0.0 && sky_open(from, dir) {
-            sky += (light.sky)(dir);
+            let radiance = (light.sky)(dir);
+            sky += radiance;
         }
     }
-    e + sky / n as f32
+    // One bounce: what still surfaces in each (cosine-weighted) direction give back of the lamps' light on them.
+    let k = settings.bounce_rays;
+    let mut bounce = Vec3::ZERO;
+    for j in 0..k {
+        // Stratified in radius, cosine weighted.
+        let (r, phi) = (((j as f32 + next()) / k as f32).sqrt(), next() * std::f32::consts::TAU);
+        let (x, y) = (r * phi.cos(), r * phi.sin());
+        let dir = (tangent * x + bitangent * y + normal * (1.0 - x * x - y * y).max(0.0).sqrt()).normalize();
+        if dir.dot(face) > 0.0 {
+            let given = bounced(from, dir);
+            bounce += given;
+        }
+    }
+    (e + sky / n as f32 + if k > 0 { bounce / k as f32 } else { Vec3::ZERO }, slots)
+}
+
+/// The lamps a texel's slots can name (an index in a byte, and the renderer's table of them): the rest are baked whole.
+pub const SLOT_LAMPS: usize = 64;
+
+/// `dilate` for the slots: an uncovered texel takes a covered neighbor's (lamp indices are not averaged).
+fn dilate_nearest(slots: &mut [[u8; 4]], mut covered: Vec<bool>, w: u32, h: u32) {
+    for _ in 0..GUTTER_TEXELS as u32 + 1 {
+        let before = covered.clone();
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                let at = (y * w as i64 + x) as usize;
+                if before[at] {
+                    continue;
+                }
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx >= 0 && ny >= 0 && nx < w as i64 && ny < h as i64 && before[(ny * w as i64 + nx) as usize] {
+                        slots[at] = slots[(ny * w as i64 + nx) as usize];
+                        covered[at] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Fill a rectangle's uncovered texels from their covered neighbors, a few rings out, so bilinear lookups at the
@@ -895,4 +1021,34 @@ pub fn marks_usda(scene: &Scene, baked: &Baked, key: u64, settings: &Settings, l
         write(&mut out, name, node, 0, &root_attrs);
     }
     out
+}
+
+/// Each material's color as light bounces off it, linear: its color times its texture's mean (sRGB decoded unless
+/// raw), each texture read once.
+fn albedos(scene: &Scene) -> Vec<Vec3> {
+    let files: Vec<(String, bool)> = {
+        let mut seen = std::collections::BTreeSet::new();
+        scene.materials.iter().filter_map(|m| m.texture.clone()).filter(|t| seen.insert(t.clone())).collect()
+    };
+    let means: std::collections::HashMap<(String, bool), Vec3> = files
+        .par_iter()
+        .filter_map(|(file, raw)| {
+            let small = image::open(file).ok()?.thumbnail(64, 64).to_rgb8();
+            let linear = |c: u8| {
+                let c = c as f32 / 255.0;
+                if *raw { c } else if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            let count = (small.width() * small.height()).max(1) as f32;
+            let sum = small.pixels().fold(Vec3::ZERO, |s, p| s + Vec3::new(linear(p[0]), linear(p[1]), linear(p[2])));
+            Some(((file.clone(), *raw), sum / count))
+        })
+        .collect();
+    scene
+        .materials
+        .iter()
+        .map(|m| {
+            let texture = m.texture.as_ref().and_then(|t| means.get(t)).copied().unwrap_or(Vec3::ONE);
+            (Vec3::from(m.color) * texture).min(Vec3::ONE)
+        })
+        .collect()
 }

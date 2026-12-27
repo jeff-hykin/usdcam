@@ -64,6 +64,8 @@ pub(crate) struct Built {
 /// A lamp's light, where it is and its intensity (usdcam's units), to choose which few cast shadows.
 pub(crate) struct Lamp {
     pub entity: Entity,
+    /// Its index in `Scene.lamps`.
+    pub index: usize,
     pub position: glam::Vec3,
     pub peak: f32,
 }
@@ -297,6 +299,11 @@ fn sampler(wrap: [Wrap; 2]) -> ImageSampler {
     })
 }
 
+/// Bytes of an RGBA8 level `w` by `h`.
+fn level_size(w: u32, h: u32) -> usize {
+    (w * h * 4) as usize
+}
+
 /// An RGBA8 image and its whole mip chain (box filtered, as usdcam 0.1 mipmapped) as a Bevy image.
 fn mipmapped(mut level: image::RgbaImage, srgb: bool, wrap: [Wrap; 2]) -> Image {
     let (w, h) = level.dimensions();
@@ -307,13 +314,16 @@ fn mipmapped(mut level: image::RgbaImage, srgb: bool, wrap: [Wrap; 2]) -> Image 
         let (nw, nh) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
         level = image::imageops::resize(&level, nw, nh, image::imageops::FilterType::Triangle);
     }
+    // Made from its first level (`Image::new` checks the data is one level), then given the whole chain.
+    let first = level_size(w, h);
     let mut out = Image::new(
         Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         TextureDimension::D2,
-        data,
+        data[..first].to_vec(),
         if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm },
         RenderAssetUsages::RENDER_WORLD,
     );
+    out.data = Some(data);
     out.texture_descriptor.mip_level_count = levels;
     out.sampler = sampler(wrap);
     out
@@ -449,8 +459,8 @@ struct Materials {
     /// The look's contact occlusion (0: none).
     contact: f32,
     made: HashMap<(usize, bool, bool), crate::render::MaterialHandle>,
-    /// The bake's atlas, its pages across and a page's texels on a side (None without a bake).
-    lightmap: Option<(Handle<Image>, u32, u32)>,
+    /// The bake as materials take it (None without a bake).
+    lightmap: Option<crate::render::Lightmap>,
 }
 
 impl Materials {
@@ -459,7 +469,7 @@ impl Materials {
         let still = still && self.lightmap.is_some();
         self.made
             .entry((index, baked, still))
-            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked, self.contact, self.lightmap.clone(), still))
+            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked, self.contact, self.lightmap.as_ref(), still))
             .clone()
     }
 }
@@ -611,7 +621,26 @@ pub(crate) fn build(
             RenderAssetUsages::RENDER_WORLD,
         );
         image.sampler = ImageSampler::linear();
-        (world.resource_mut::<Assets<Image>>().add(image), across, size)
+        // The lamps each texel is lit by live, laid out alike (rgba8, read texel by texel: lamp indices do not blend).
+        let mut slots = vec![0u8; (width * down * size * 4) as usize];
+        for (k, texels) in b.slots.iter().enumerate() {
+            let (px, py) = (k as u32 % across * size, k as u32 / across * size);
+            for y in 0..size {
+                let at = (((py + y) * width + px) * 4) as usize;
+                slots[at..at + size as usize * 4].copy_from_slice(bytemuck::cast_slice(&texels[(y * size) as usize..((y + 1) * size) as usize]));
+            }
+        }
+        let mut slot_image = Image::new(
+            Extent3d { width, height: down * size, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            slots,
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        slot_image.sampler = ImageSampler::nearest();
+        let lamps = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
+        let mut images = world.resource_mut::<Assets<Image>>();
+        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slot_image), across, page: size, lamps }
     });
     // A baked instance's tag: its page and its texels' corner there (see `render::BAKED_TAG`).
     let page_size = baked.as_ref().map_or(1, |b| b.page_size) as f32;
@@ -675,17 +704,14 @@ pub(crate) fn build(
             })
             .unzip()
     };
-    // Which lamps' shadows a still mesh casts (see `STILL_LAYER`): only when lamps cast shadows at all, and none
-    // when the bake holds their shadows.
+    // Which lamps' shadows a still mesh casts (see `STILL_LAYER`): only when lamps cast shadows at all. Baked, it
+    // casts them for the lamps nearest the camera, whose live shadow stands in for the bake's (a shadowmask).
     let reaches: Vec<f32> = scene.lamps.iter().map(|l| lamp_reach(l.intensity.max_element())).collect();
     let still_layers = |positions: &mut dyn Iterator<Item = [f32; 3]>, transform: glam::Mat4| -> Option<RenderLayers> {
         if !lamps_on || options.grade.night.lamp_shadows == 0 {
             return None;
         }
         let mut layers = RenderLayers::layer(STILL_LAYER);
-        if baked.is_some() {
-            return Some(layers);
-        }
         let (center, radius) = bounding_sphere(positions, transform);
         for (i, l) in scene.lamps.iter().enumerate() {
             if reaches[i] > 0.0 && lit_by(l, reaches[i], center, radius) {
@@ -694,10 +720,9 @@ pub(crate) fn build(
         }
         Some(layers)
     };
-    // A still mesh casts no shadow at all when no light it could shadow draws one (no shadowed sun; lamps shadowless or
-    // baked): Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
-    let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows))
-        || (lamps_on && options.grade.night.lamp_shadows > 0 && baked.is_none());
+    // A still mesh casts no shadow at all when no light it could shadow draws one (no shadowed sun, shadowless lamps):
+    // Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
+    let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows)) || (lamps_on && options.grade.night.lamp_shadows > 0);
     for (mesh, material, body, ao, index, slot) in part_meshes {
         let handle = materials.get(world, material, ao, carried_by(body).is_none());
         let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
@@ -856,7 +881,7 @@ pub(crate) fn build(
                 if options.grade.night.volumetric > 0.0 {
                     e.insert(VolumetricLight);
                 }
-                lamps.push(Lamp { entity: e.id(), position: l.position, peak });
+                lamps.push(Lamp { entity: e.id(), index, position: l.position, peak });
                 continue;
             }
             let mut e = world.spawn((
@@ -884,7 +909,7 @@ pub(crate) fn build(
                 };
                 e.insert(PointLightTexture { image: mask, cubemap_layout: CubemapLayout::SequenceHorizontal });
             }
-            lamps.push(Lamp { entity: e.id(), position: l.position, peak });
+            lamps.push(Lamp { entity: e.id(), index, position: l.position, peak });
         }
     }
     Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some() }

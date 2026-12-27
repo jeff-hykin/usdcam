@@ -46,6 +46,27 @@ fn stage() -> (Scene, Lamp) {
     (scene, lamp)
 }
 
+/// A lamp's cone and range fade at `at`, as the renderer shapes a slot's lamp (world.rs `lamp_shaping`, Bevy's fade).
+fn shaped(lamp: &Lamp, at: Vec3) -> f32 {
+    let to = at - lamp.position;
+    let off_axis = to.normalize().dot(lamp.axis.normalize());
+    let shaping = if lamp.omni {
+        1.0
+    } else if lamp.cone <= -1.0 {
+        off_axis.max(0.0)
+    } else {
+        let blend = (1.0 - lamp.cone) * lamp.softness.clamp(0.0, 1.0);
+        if blend <= 0.0 {
+            if off_axis > lamp.cone { 1.0 } else { 0.0 }
+        } else {
+            let f = ((off_axis - lamp.cone) / blend).clamp(0.0, 1.0);
+            f * f * (3.0 - 2.0 * f)
+        }
+    };
+    let reach2 = lamp.intensity.max_element() * 255.0 * 12.92;
+    shaping * (1.0 - (to.length_squared() / reach2).powi(2)).clamp(0.0, 1.0).powi(2)
+}
+
 /// The baked light at a point of the ground (a part): its texel, found in the tile holding the triangle under it.
 fn ground_light(baked: &Baked, scene: &Scene, at: Vec3) -> Vec3 {
     let vertices = &scene.parts[0].vertices;
@@ -60,8 +81,20 @@ fn ground_light(baked: &Baked, scene: &Scene, at: Vec3) -> Vec3 {
                 let (slot, page) = (tile.slot, baked.page_size as f32);
                 let x = ((slot.rect[0] + uv[0] * (slot.rect[2] - slot.rect[0])) * page) as usize;
                 let y = ((slot.rect[1] + uv[1] * (slot.rect[3] - slot.rect[1])) * page) as usize;
-                let v = baked.pages[slot.page as usize][y * baked.page_size as usize + x];
-                return Vec3::new(v[0].to_f32(), v[1].to_f32(), v[2].to_f32());
+                let at_texel = y * baked.page_size as usize + x;
+                let v = baked.pages[slot.page as usize][at_texel];
+                // Plus its slots' lamps, as the renderer lights them (the ground faces up).
+                let slots = baked.slots[slot.page as usize][at_texel];
+                let mut light = Vec3::new(v[0].to_f32(), v[1].to_f32(), v[2].to_f32());
+                for k in 0..2 {
+                    if slots[2 * k] > 0 {
+                        let lamp = &scene.lamps[slots[2 * k] as usize - 1];
+                        let to = lamp.position - at;
+                        let unshadowed = slots[2 * k + 1] as f32 / 255.0;
+                        light += lamp.intensity * unshadowed * shaped(lamp, at) * to.normalize().z.max(0.0) / to.length_squared();
+                    }
+                }
+                return light;
             }
         }
     }
@@ -83,7 +116,7 @@ fn a_street_long_part_keeps_its_texel_size() {
     scene.meshes.clear();
     scene.placements.clear();
     let sky = |_: Vec3| Vec3::ONE;
-    let settings = Settings { texels_per_meter: 4.0, page_size: 256, sky_rays: 1, lamp_near: 0.1 };
+    let settings = Settings { texels_per_meter: 4.0, page_size: 256, sky_rays: 1, lamp_near: 0.1, bounce_rays: 0 };
     let baked = bake(&scene, &|_| true, &Light { lamps: &[], sky: &sky }, &settings);
     assert!(baked.parts[0].len() >= 12, "{} tiles", baked.parts[0].len());
     for tile in &baked.parts[0] {
@@ -98,7 +131,7 @@ fn a_street_long_part_keeps_its_texel_size() {
 fn a_lamp_lights_the_ground_and_the_box_shadows_it() {
     let (scene, lamp) = stage();
     let sky = |_: Vec3| Vec3::ZERO;
-    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 16, lamp_near: 0.1 };
+    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 16, lamp_near: 0.1, bounce_rays: 0 };
     let baked = bake(&scene, &|_| true, &Light { lamps: std::slice::from_ref(&lamp), sky: &sky }, &settings);
     // Straight under it: I / d^2.
     let under = ground_light(&baked, &scene, Vec3::new(0.0, 0.0, 0.0));
@@ -119,7 +152,7 @@ fn a_lamp_lights_the_ground_and_the_box_shadows_it() {
 fn the_sky_lights_what_sees_it() {
     let (scene, _) = stage();
     let sky = |_: Vec3| Vec3::splat(0.5);
-    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 256, lamp_near: 0.1 };
+    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 256, lamp_near: 0.1, bounce_rays: 0 };
     let baked = bake(&scene, &|_| true, &Light { lamps: &[], sky: &sky }, &settings);
     // Open ground sees the whole sky: 0.5.
     let open = ground_light(&baked, &scene, Vec3::new(-8.0, 5.0, 0.0));
@@ -134,7 +167,7 @@ fn what_moves_is_not_baked() {
     let (mut scene, lamp) = stage();
     scene.placements[0].body = Some(3);
     let sky = |_: Vec3| Vec3::ZERO;
-    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 4, lamp_near: 0.1 };
+    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 4, lamp_near: 0.1, bounce_rays: 0 };
     let baked = bake(&scene, &|body| body.is_none(), &Light { lamps: std::slice::from_ref(&lamp), sky: &sky }, &settings);
     assert!(baked.placements[0].is_none() && baked.mesh_uvs[0].is_none());
     // Nor does it shadow the ground: the live renderer casts what moves.
@@ -164,8 +197,10 @@ fn a_cone_lamp_shapes_light_as_a_blender_spot() {
         scene.placements.clear();
         scene.meshes.clear();
         lamp.position = Vec3::new(0., 0., 10.);
+        // The slots name the bake's lamps, which `ground_light` reads from the stage.
+        scene.lamps = vec![lamp.clone()];
         let sky = |_: Vec3| Vec3::ZERO;
-        let settings = Settings { texels_per_meter: 4.0, page_size: 512, sky_rays: 1, lamp_near: 0.1 };
+        let settings = Settings { texels_per_meter: 4.0, page_size: 512, sky_rays: 1, lamp_near: 0.1, bounce_rays: 0 };
         let baked = bake(&scene, &|_| true, &Light { lamps: std::slice::from_ref(&lamp), sky: &sky }, &settings);
         let want = |x: f32| {
             let d2 = Vec3::new(x, 0.0, 0.0).distance_squared(lamp.position);
@@ -191,7 +226,7 @@ fn the_marks_say_which_prims_the_bake_holds() {
     scene.parts[0].prims = vec![("/World/ground".into(), triangles)];
     scene.placements[0].prim = "/World/box".into();
     let sky = |_: Vec3| Vec3::ONE;
-    let settings = Settings { texels_per_meter: 4.0, page_size: 256, sky_rays: 1, lamp_near: 0.1 };
+    let settings = Settings { texels_per_meter: 4.0, page_size: 256, sky_rays: 1, lamp_near: 0.1, bounce_rays: 0 };
     let baked = bake(&scene, &|_| true, &Light { lamps: std::slice::from_ref(&lamp), sky: &sky }, &settings);
     let marks = usdcam::bake::baked_prims(&scene, &baked);
     assert_eq!(marks["/World/ground"], (triangles / 3, triangles / 3));
