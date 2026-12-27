@@ -32,7 +32,7 @@ use crate::scene::{Lamp, Scene, Vertex};
 /// How a bake is made.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
-    /// Lightmap texels per meter of surface (a texel is 1 / this meters on a side).
+    /// Lightmap texels per meter of surface (a texel is 1 / this meters on a side): 10 keeps a lamp post's shadow (about 15 cm wide), which 5 blurs away.
     pub texels_per_meter: f32,
     /// Texels on a side of an atlas page.
     pub page_size: u32,
@@ -45,7 +45,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 5.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1 }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1 }
     }
 }
 
