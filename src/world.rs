@@ -72,12 +72,12 @@ pub(crate) struct Lamp {
 /// as usdcam 0.1 shaded a lamp.
 /// A lamp's reach: where a white surface facing it shows the darkest 8-bit code above black (1/255 of sRGB's range
 /// is 1/(255 * 12.92) linear); past that it changes no pixel.
-fn lamp_reach(peak: f32) -> f32 {
+pub(crate) fn lamp_reach(peak: f32) -> f32 {
     if peak <= 0.0 { 0.0 } else { (peak * 255.0 * 12.92).sqrt() }
 }
 
 /// A one-sided lamp's share of its axis' light `off_axis` (the cosine) away from it: cos(angle), narrowed to its UsdLux cone.
-fn lamp_shaping(off_axis: f32, cone: f32, softness: f32) -> f32 {
+pub(crate) fn lamp_shaping(off_axis: f32, cone: f32, softness: f32) -> f32 {
     let mut light = off_axis.max(0.0);
     if cone > -1.0 {
         let (edge, full) = (cone, cone + (1.0 - cone) * softness.clamp(0.0, 1.0) + 1e-4);
@@ -117,7 +117,7 @@ const LAMP_LAYERS: usize = 16;
 /// Whether a sphere (`center`, `radius`) reaches where lamp `l` sheds light: within its reach and, for a one-sided
 /// lamp, inside its cone (its UsdLux cone, or the hemisphere it faces) where its mask is above zero. Nothing outside
 /// that can block its light, so nothing outside it casts its shadow.
-fn lit_by(l: &crate::scene::Lamp, reach: f32, center: glam::Vec3, radius: f32) -> bool {
+pub(crate) fn lit_by(l: &crate::scene::Lamp, reach: f32, center: glam::Vec3, radius: f32) -> bool {
     let v = center - l.position;
     let distance = v.length();
     if distance - radius > reach {
@@ -136,7 +136,7 @@ fn lit_by(l: &crate::scene::Lamp, reach: f32, center: glam::Vec3, radius: f32) -
 }
 
 /// The bounding sphere of `positions` placed by `transform`.
-fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]>, transform: glam::Mat4) -> (glam::Vec3, f32) {
+pub(crate) fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]>, transform: glam::Mat4) -> (glam::Vec3, f32) {
     let (mut low, mut high) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
     for p in positions {
         low = low.min(glam::Vec3::from(p));
@@ -344,19 +344,43 @@ fn uv_transform(rows: [[f32; 3]; 2]) -> Affine2 {
 
 /// A Bevy mesh from usdcam's triangle soup (uvs with v flipped to Bevy's top-left origin), indexed by exact vertex;
 /// per-vertex colour when `colors` (displayColor), the baked `primvars:ao` in the second uv set's x when any vertex has it.
-fn mesh_of(vertices: &[Vertex], tangents: bool, colors: bool) -> Mesh {
-    let mut index: HashMap<[u32; 9], u32> = HashMap::new();
+/// Linear rgb (non-negative) as wgpu's Rgb9e5Ufloat: three 9-bit mantissas sharing a 5-bit exponent (half the bytes
+/// of Rgba16Float, the same range a light needs).
+fn rgb9e5(rgb: [f32; 3]) -> u32 {
+    const MANTISSA: i32 = 9;
+    const BIAS: i32 = 15;
+    let max_value = ((1 << MANTISSA) - 1) as f32 / (1 << MANTISSA) as f32 * 2f32.powi(31 - BIAS);
+    let c = rgb.map(|v| if v.is_finite() { v.clamp(0.0, max_value) } else { 0.0 });
+    let largest = c[0].max(c[1]).max(c[2]);
+    let mut exponent = (largest.max(f32::MIN_POSITIVE).log2().floor() as i32).max(-BIAS - 1) + 1 + BIAS;
+    let mut scale = 2f32.powi(exponent - BIAS - MANTISSA);
+    if (largest / scale + 0.5).floor() as i32 == 1 << MANTISSA {
+        exponent += 1;
+        scale *= 2.0;
+    }
+    let m = c.map(|v| ((v / scale + 0.5).floor() as u32).min((1 << MANTISSA) - 1));
+    m[0] | m[1] << 9 | m[2] << 18 | (exponent as u32) << 27
+}
+
+/// A triangle soup as Bevy's indexed mesh; with `lightmap`, its lightmap uv per vertex as its second uv set (in
+/// place of `primvars:ao`, which its lightmap holds).
+fn mesh_of(vertices: &[Vertex], tangents: bool, colors: bool, lightmap: Option<&[[f32; 2]]>) -> Mesh {
+    let mut index: HashMap<[u32; 11], u32> = HashMap::new();
     let (mut p, mut n, mut uv, mut rgba, mut ao) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut ix = Vec::with_capacity(vertices.len());
-    for v in vertices {
-        let key: [u32; 9] = bytemuck::cast(*v);
+    for (i, v) in vertices.iter().enumerate() {
+        let second = lightmap.map_or([0.0; 2], |l| l[i]);
+        let vertex: [u32; 9] = bytemuck::cast(*v);
+        let mut key = [0u32; 11];
+        key[..9].copy_from_slice(&vertex);
+        key[9..].copy_from_slice(&bytemuck::cast::<[f32; 2], [u32; 2]>(second));
         let at = *index.entry(key).or_insert_with(|| {
             p.push(v.position);
             n.push(v.normal);
             uv.push([v.uv[0], 1.0 - v.uv[1]]);
             // displayColor is linear (USD's color3f primvars are).
             rgba.push([f32::from(v.color[0]) / 255.0, f32::from(v.color[1]) / 255.0, f32::from(v.color[2]) / 255.0, 1.0]);
-            ao.push([f32::from(v.color[3]) / 255.0, 0.0]);
+            ao.push(if lightmap.is_some() { second } else { [f32::from(v.color[3]) / 255.0, 0.0] });
             p.len() as u32 - 1
         });
         ix.push(at);
@@ -368,7 +392,7 @@ fn mesh_of(vertices: &[Vertex], tangents: bool, colors: bool) -> Mesh {
     if colors {
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, rgba);
     }
-    if ao.iter().any(|a| a[0] < 1.0) {
+    if lightmap.is_some() || ao.iter().any(|a| a[0] < 1.0) {
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, ao);
     }
     mesh.insert_indices(Indices::U32(ix));
@@ -387,13 +411,15 @@ struct Materials {
     /// The look's contact occlusion (0: none).
     contact: f32,
     made: HashMap<(usize, bool), crate::render::MaterialHandle>,
+    /// The bake's atlas, its pages across and a page's texels on a side (None without a bake).
+    lightmap: Option<(Handle<Image>, u32, u32)>,
 }
 
 impl Materials {
     fn get(&mut self, world: &mut World, index: usize, baked: bool) -> crate::render::MaterialHandle {
         self.made
             .entry((index, baked))
-            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked, self.contact))
+            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked, self.contact, self.lightmap.clone()))
             .clone()
     }
 }
@@ -485,52 +511,136 @@ pub(crate) fn build(
             standard
         })
         .collect();
-    let mut materials = Materials { standards, contact: options.grade.occlusion.contact, made: HashMap::new() };
+    let mut materials = Materials { standards, contact: options.grade.occlusion.contact, made: HashMap::new(), lightmap: None };
     let drawn = |body: Option<usize>| body.is_none_or(|b| !hidden.contains(&b));
     let carried_by = |body: Option<usize>| body.filter(|b| moving.contains(b));
     let mut carried = Vec::new();
 
-    // Geometry: baked parts once each; shared meshes once, an entity per placement (Bevy batches them).
+    let lamps_on = options.lamps && !scene.lamps.is_empty();
+    let lit_by_stage = scene.sun.is_some() || scene.dome.is_some() || lamps_on;
+    let headlight_on = options.headlight.unwrap_or(!lit_by_stage);
+    let still = |body: Option<usize>| drawn(body) && carried_by(body).is_none();
+    // The look's bake: still geometry's light from the lamps and the sky, as the live lights below would give it.
+    let baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
+        let started = std::time::Instant::now();
+        let texture = crate::sky::SkyTexture::open(scene);
+        let dome = scene.dome.as_ref().map_or(glam::Vec3::ZERO, |d| d.radiance);
+        let fill = texture.as_ref().map_or(glam::Vec3::ZERO, |t| glam::Vec3::from_array(t.mean.to_array()) * options.grade.ambient_fill);
+        let sky = |d: glam::Vec3| -> glam::Vec3 {
+            match &texture {
+                Some(t) if options.grade.directional_sky => glam::Vec3::from_array(t.reflected(Vec3::from_array(d.to_array())).to_array()) + fill,
+                Some(t) => glam::Vec3::from_array(t.mean.to_array()) + fill,
+                None => dome,
+            }
+        };
+        let lamps: &[crate::scene::Lamp] = if lamps_on { &scene.lamps } else { &[] };
+        let settings = crate::bake::Settings { texels_per_meter: options.grade.bake_texels_per_meter, ..Default::default() };
+        let light = crate::bake::Light { lamps, sky: &sky };
+        let key = crate::bake::key(scene, &still, &light, &settings);
+        let baked = crate::cache::baked(key, || crate::bake::bake(scene, &still, &light, &settings));
+        tracing::info!(seconds = started.elapsed().as_secs_f64(), pages = baked.pages.len(), "baked the still geometry's light");
+        baked
+    });
+    // The bake's pages as one texture, a grid of them (four across at most), Rgb9e5.
+    materials.lightmap = baked.as_ref().filter(|b| !b.pages.is_empty()).map(|b| {
+        let (size, count) = (b.page_size, b.pages.len() as u32);
+        let across = count.min(4);
+        let down = count.div_ceil(across);
+        let width = across * size;
+        let mut packed = vec![0u32; (width * down * size) as usize];
+        for (k, texels) in b.pages.iter().enumerate() {
+            let (px, py) = (k as u32 % across * size, k as u32 / across * size);
+            for y in 0..size {
+                for x in 0..size {
+                    let t = texels[(y * size + x) as usize];
+                    packed[((py + y) * width + px + x) as usize] = rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]);
+                }
+            }
+        }
+        let mut image = Image::new(
+            Extent3d { width, height: down * size, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            bytemuck::cast_slice(&packed).to_vec(),
+            TextureFormat::Rgb9e5Ufloat,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        image.sampler = ImageSampler::linear();
+        (world.resource_mut::<Assets<Image>>().add(image), across, size)
+    });
+    // A baked instance's tag: its page and its texels' corner there (see `render::BAKED_TAG`).
+    let page_size = baked.as_ref().map_or(1, |b| b.page_size) as f32;
+    let tag = |slot: &crate::bake::Slot| {
+        let (x, y) = ((slot.rect[0] * page_size).round() as u32, (slot.rect[1] * page_size).round() as u32);
+        let exponent = (i32::from(slot.scale_exponent) + 4).clamp(0, 7) as u32;
+        bevy::mesh::MeshTag::new(crate::render::BAKED_TAG | slot.page | x << 4 | y << 16 | exponent << 28)
+    };
+    // A layout's uv (in [0, 1]) as texels from the instance's corner (every instance of a mesh is as many texels).
+    let in_texels = |uvs: &[[f32; 2]], slot: &crate::bake::Slot| -> Vec<[f32; 2]> {
+        let (w, h) = ((slot.rect[2] - slot.rect[0]) * page_size, (slot.rect[3] - slot.rect[1]) * page_size);
+        uvs.iter().map(|uv| [uv[0] * w, uv[1] * h]).collect()
+    };
+
+    // Geometry: baked parts once each (a lightmapped part as its baked tiles, and the rest of it lit live); shared
+    // meshes once, an entity per placement (Bevy batches them).
     let mut part_meshes = Vec::new();
     {
         let mut assets = world.resource_mut::<Assets<Mesh>>();
-        for part in scene.parts.iter().filter(|p| drawn(p.body) && !p.vertices.is_empty()) {
+        for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| drawn(p.body) && !p.vertices.is_empty()) {
             let m = &scene.materials[part.material];
             if m.opacity <= 0.0 {
                 continue;
             }
-            let mesh = mesh_of(&part.vertices, m.normal_map.is_some(), m.vertex_color);
-            let baked = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
-            part_meshes.push((assets.add(mesh), part.material, part.body, baked));
+            let tiles = baked.as_ref().map_or(&[][..], |b| &b.parts[i][..]);
+            let mut covered = vec![false; part.vertices.len() / 3];
+            for tile in tiles {
+                let soup: Vec<Vertex> = tile.triangles.iter().flat_map(|&t| part.vertices[3 * t as usize..3 * t as usize + 3].iter().copied()).collect();
+                for &t in &tile.triangles {
+                    covered[t as usize] = true;
+                }
+                let mesh = mesh_of(&soup, m.normal_map.is_some(), m.vertex_color, Some(&in_texels(&tile.uvs, &tile.slot)));
+                part_meshes.push((assets.add(mesh), part.material, part.body, false, i, Some(tile.slot)));
+            }
+            let rest: Vec<Vertex> = part.vertices.chunks_exact(3).zip(&covered).filter(|(_, c)| !**c).flat_map(|(t, _)| t.iter().copied()).collect();
+            if !rest.is_empty() {
+                let mesh = mesh_of(&rest, m.normal_map.is_some(), m.vertex_color, None);
+                let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
+                part_meshes.push((assets.add(mesh), part.material, part.body, ao, i, None));
+            }
         }
     }
-    let shared: Vec<(Handle<Mesh>, bool)> = {
+    // Each shared mesh as Bevy's: lit live, and (when a still instance of it is baked) lightmapped.
+    let (shared, shared_lit): (Vec<(Handle<Mesh>, bool)>, Vec<Option<Handle<Mesh>>>) = {
         let (mut tangents, mut colors) = (vec![false; scene.meshes.len()], vec![false; scene.meshes.len()]);
         for p in &scene.placements {
             tangents[p.mesh] |= scene.materials[p.material].normal_map.is_some();
             colors[p.mesh] |= scene.materials[p.material].vertex_color;
         }
         let mut assets = world.resource_mut::<Assets<Mesh>>();
-        scene
-            .meshes
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let mesh = mesh_of(&m.vertices, tangents[i], colors[i]);
-                let baked = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
-                (assets.add(mesh), baked)
+        (0..scene.meshes.len())
+            .map(|i| {
+                let m = &scene.meshes[i];
+                let mesh = mesh_of(&m.vertices, tangents[i], colors[i], None);
+                let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
+                let lit = baked.as_ref().and_then(|b| Some((b.mesh_uvs[i].as_deref()?, b.mesh_texels[i]?))).map(|(uvs, [w, h])| {
+                    let texels: Vec<[f32; 2]> = uvs.iter().map(|uv| [uv[0] * w, uv[1] * h]).collect();
+                    assets.add(mesh_of(&m.vertices, tangents[i], colors[i], Some(&texels)))
+                });
+                ((assets.add(mesh), ao), lit)
             })
-            .collect()
+            .unzip()
     };
-    // Which lamps' shadows a still mesh casts (see `STILL_LAYER`): only when lamps cast shadows at all.
-    let lamps_on = options.lamps && !scene.lamps.is_empty();
+    // Which lamps' shadows a still mesh casts (see `STILL_LAYER`): only when lamps cast shadows at all, and none
+    // when the bake holds their shadows.
     let reaches: Vec<f32> = scene.lamps.iter().map(|l| lamp_reach(l.intensity.max_element())).collect();
     let still_layers = |positions: &mut dyn Iterator<Item = [f32; 3]>, transform: glam::Mat4| -> Option<RenderLayers> {
         if !lamps_on || options.grade.night.lamp_shadows == 0 {
             return None;
         }
-        let (center, radius) = bounding_sphere(positions, transform);
         let mut layers = RenderLayers::layer(STILL_LAYER);
+        if baked.is_some() {
+            return Some(layers);
+        }
+        let (center, radius) = bounding_sphere(positions, transform);
         for (i, l) in scene.lamps.iter().enumerate() {
             if reaches[i] > 0.0 && lit_by(l, reaches[i], center, radius) {
                 layers = layers.with(LAMP_LAYERS + i);
@@ -538,14 +648,19 @@ pub(crate) fn build(
         }
         Some(layers)
     };
-    for ((mesh, material, body, baked), part) in part_meshes.into_iter().zip(scene.parts.iter().filter(|p| drawn(p.body) && !p.vertices.is_empty() && scene.materials[p.material].opacity > 0.0)) {
-        let handle = materials.get(world, material, baked);
+    for (mesh, material, body, ao, index, slot) in part_meshes {
+        let handle = materials.get(world, material, ao);
         let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
         handle.insert(&mut e);
         if let Some(b) = carried_by(body) {
             carried.push(Carried { body: b, entity: e.id(), local: Mat4::IDENTITY });
-        } else if let Some(layers) = still_layers(&mut part.vertices.iter().map(|v| v.position), glam::Mat4::IDENTITY) {
-            e.insert(layers);
+        } else {
+            if let Some(layers) = still_layers(&mut scene.parts[index].vertices.iter().map(|v| v.position), glam::Mat4::IDENTITY) {
+                e.insert(layers);
+            }
+            if let Some(slot) = &slot {
+                e.insert(tag(slot));
+            }
         }
     }
     let mut lods: Vec<Lod> = scene
@@ -553,16 +668,25 @@ pub(crate) fn build(
         .iter()
         .map(|g| Lod { center: g.center, radius: g.radius, levels: g.levels, body: g.body, level: None, entities: Vec::new() })
         .collect();
-    for p in scene.placements.iter().filter(|p| drawn(p.body) && scene.materials[p.material].opacity > 0.0) {
+    for (index, p) in scene.placements.iter().enumerate().filter(|(_, p)| drawn(p.body) && scene.materials[p.material].opacity > 0.0) {
         let local = mat4(p.transform);
-        let (mesh, baked) = shared[p.mesh].clone();
-        let handle = materials.get(world, p.material, baked);
+        let slot = baked.as_ref().and_then(|b| b.placements[index].as_ref()).filter(|_| carried_by(p.body).is_none());
+        let (mesh, ao) = match (slot, &shared_lit[p.mesh]) {
+            (Some(_), Some(lit)) => (lit.clone(), false),
+            _ => shared[p.mesh].clone(),
+        };
+        let handle = materials.get(world, p.material, ao);
         let mut e = world.spawn((Mesh3d(mesh), Transform::from_matrix(local)));
         handle.insert(&mut e);
         if let Some(b) = carried_by(p.body) {
             carried.push(Carried { body: b, entity: e.id(), local });
-        } else if let Some(layers) = still_layers(&mut scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform) {
-            e.insert(layers);
+        } else {
+            if let Some(layers) = still_layers(&mut scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform) {
+                e.insert(layers);
+            }
+            if let (Some(slot), Some(_)) = (slot, &shared_lit[p.mesh]) {
+                e.insert(tag(slot));
+            }
         }
         if let Some((group, level)) = p.lod {
             if let Some(g) = lods.get_mut(group as usize) {
@@ -582,8 +706,6 @@ pub(crate) fn build(
     let sky = crate::sky::cubemap(world, scene);
     let sky_mean = sky.as_ref().map(|d| d.mean);
     let dome = scene.dome.as_ref().map_or(Vec3::ZERO, |d| vec3(d.radiance));
-    let lit_by_stage = scene.sun.is_some() || scene.dome.is_some() || lamps_on;
-    let headlight_on = options.headlight.unwrap_or(!lit_by_stage);
     // The dome lights every surface evenly (Bevy's ambient light is radiance, as the dome is): its radiance, times its
     // texture's mean over the sphere when it has one (usdcam 0.1's ambient), diffuse light alone. With a texture it
     // goes in the environment map's diffuse half (Bevy's ambient light would also add a specular sheen to metals),
@@ -648,6 +770,7 @@ pub(crate) fn build(
             let axis = vec3(l.axis).normalize_or(Vec3::NEG_Z);
             let at = Transform::from_translation(vec3(l.position)).looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z });
             let mut e = world.spawn((
+                // Where the bake holds its light (still surfaces), the shader keeps only its highlights.
                 PointLight { intensity: lumens, color, range, shadow_maps_enabled: false, ..default() },
                 at,
                 // Every camera's (layer 0), and its own: its shadow casters are what moves and the still meshes it reaches.
@@ -684,6 +807,21 @@ mod tests {
 
     fn downlight(cone: f32) -> crate::scene::Lamp {
         crate::scene::Lamp { position: glam::Vec3::new(0.0, 0.0, 10.0), axis: glam::Vec3::NEG_Z, intensity: glam::Vec3::splat(100.0), omni: false, cone, softness: 0.0 }
+    }
+
+    #[test]
+    fn rgb9e5_keeps_a_light_to_a_part_in_500() {
+        let decode = |p: u32| {
+            let scale = 2f32.powi((p >> 27) as i32 - 15 - 9);
+            [p & 511, (p >> 9) & 511, (p >> 18) & 511].map(|m| m as f32 * scale)
+        };
+        for rgb in [[1.0, 0.5, 0.25], [0.003, 0.0021, 0.0011], [37.0, 12.0, 0.1], [0.0, 0.0, 0.0]] {
+            let back = decode(rgb9e5(rgb));
+            let largest = rgb.iter().cloned().fold(0.0f32, f32::max);
+            for c in 0..3 {
+                assert!((back[c] - rgb[c]).abs() <= largest / 400.0 + 1e-9, "{rgb:?} -> {back:?}");
+            }
+        }
     }
 
     #[test]

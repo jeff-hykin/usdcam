@@ -39,6 +39,16 @@ fn main() -> Result<(), String> {
             println!("{n:5} {k}");
         }
     }
+    if std::env::var_os("USDCAM_AO").is_some() {
+        // Geometry whose primvars:ao (vertex alpha) is authored, i.e. occlusion already baked into the stage.
+        let occluded = |v: &[usdcam::scene::Vertex]| v.iter().filter(|x| x.color[3] < 255).count();
+        let meshes: Vec<(usize, usize)> = s.meshes.iter().enumerate().map(|(i, m)| (i, occluded(&m.vertices))).filter(|(_, n)| *n > 0).collect();
+        let placed = s.placements.iter().filter(|p| meshes.iter().any(|(i, _)| *i == p.mesh)).count();
+        let parts: usize = s.parts.iter().map(|p| occluded(&p.vertices)).sum();
+        println!("primvars:ao: {} shared meshes ({} placements), {} part vertices", meshes.len(), placed, parts);
+        let dark = s.materials.iter().filter(|m| m.vertex_color).count();
+        println!("materials with displayColor: {dark}");
+    }
     if std::env::var_os("USDCAM_LAMPS").is_some() {
         println!("dome {:?} sun {:?}", s.dome.as_ref().map(|d| d.radiance), s.sun.as_ref().map(|x| x.irradiance));
         for l in &s.lamps {

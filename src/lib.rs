@@ -28,6 +28,7 @@ use std::path::Path;
 pub use glam;
 
 pub mod ao;
+pub mod bake;
 pub mod cache;
 pub mod gaussians;
 pub mod lens;

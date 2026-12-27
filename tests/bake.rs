@@ -1,0 +1,143 @@
+//! Light baked onto still geometry: a lamp's light where it reaches, the shadow of what stands in its way, and the
+//! sky a surface sees, on a ground and a box under a downlight.
+
+use usdcam::bake::{bake, Baked, Light, Settings, TILE};
+use usdcam::glam::{Mat4, Vec3};
+use usdcam::scene::{Lamp, Mesh, Part, Placement, Scene, Vertex};
+
+fn quad(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Vec<Vertex> {
+    let n = (b - a).cross(c - a).normalize();
+    [a, b, c, a, c, d].iter().map(|p| Vertex::new(*p, n, usdcam::glam::Vec2::ZERO)).collect()
+}
+
+/// A unit box (corners 0 and 1), its faces outward.
+fn unit_box() -> Vec<Vertex> {
+    let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+    [
+        quad(v(0., 0., 1.), v(1., 0., 1.), v(1., 1., 1.), v(0., 1., 1.)),
+        quad(v(0., 0., 0.), v(0., 1., 0.), v(1., 1., 0.), v(1., 0., 0.)),
+        quad(v(0., 0., 0.), v(1., 0., 0.), v(1., 0., 1.), v(0., 0., 1.)),
+        quad(v(1., 1., 0.), v(0., 1., 0.), v(0., 1., 1.), v(1., 1., 1.)),
+        quad(v(1., 0., 0.), v(1., 1., 0.), v(1., 1., 1.), v(1., 0., 1.)),
+        quad(v(0., 1., 0.), v(0., 0., 0.), v(0., 0., 1.), v(0., 1., 1.)),
+    ]
+    .concat()
+}
+
+/// A 20 m ground at z = 0 (a part), a 2 m box standing at x 4..6 (a placement), a downlight 6 m above the origin.
+fn stage() -> (Scene, Lamp) {
+    let ground = quad(Vec3::new(-10., -10., 0.), Vec3::new(10., -10., 0.), Vec3::new(10., 10., 0.), Vec3::new(-10., 10., 0.));
+    let lamp = Lamp { position: Vec3::new(0., 0., 6.), axis: Vec3::NEG_Z, intensity: Vec3::splat(36.0), omni: false, cone: 80f32.to_radians().cos(), softness: 0.0 };
+    let scene = Scene {
+        materials: Vec::new(),
+        parts: vec![Part { body: None, material: 0, vertices: ground }],
+        meshes: vec![Mesh { vertices: unit_box(), low: Vec3::ZERO, high: Vec3::ONE }],
+        placements: vec![Placement { mesh: 0, material: 0, body: None, transform: Mat4::from_scale_rotation_translation(Vec3::new(2., 2., 2.), Default::default(), Vec3::new(4., -1., 0.)), lod: None }],
+        lods: Vec::new(),
+        sun: None,
+        dome: None,
+        lamps: vec![lamp.clone()],
+        tone_map: None,
+        scene_lamps: None,
+        grade: Default::default(),
+        bounds: (Vec3::splat(-10.), Vec3::splat(10.)),
+        splats: Vec::new(),
+    };
+    (scene, lamp)
+}
+
+/// The baked light at a point of the ground (a part): its texel, found in the tile holding the triangle under it.
+fn ground_light(baked: &Baked, scene: &Scene, at: Vec3) -> Vec3 {
+    let vertices = &scene.parts[0].vertices;
+    for tile in &baked.parts[0] {
+        for (k, &t) in tile.triangles.iter().enumerate() {
+            let t = t as usize;
+            let p: Vec<Vec3> = (0..3).map(|c| Vec3::from(vertices[3 * t + c].position)).collect();
+            let area = (p[1] - p[0]).cross(p[2] - p[0]).z;
+            let b = [(p[1] - at).cross(p[2] - at).z / area, (p[2] - at).cross(p[0] - at).z / area, (p[0] - at).cross(p[1] - at).z / area];
+            if b.iter().all(|&x| x >= -1e-6) {
+                let uv = (0..3).fold([0.0f32; 2], |acc, c| [acc[0] + b[c] * tile.uvs[3 * k + c][0], acc[1] + b[c] * tile.uvs[3 * k + c][1]]);
+                let (slot, page) = (tile.slot, baked.page_size as f32);
+                let x = ((slot.rect[0] + uv[0] * (slot.rect[2] - slot.rect[0])) * page) as usize;
+                let y = ((slot.rect[1] + uv[1] * (slot.rect[3] - slot.rect[1])) * page) as usize;
+                let v = baked.pages[slot.page as usize][y * baked.page_size as usize + x];
+                return Vec3::new(v[0].to_f32(), v[1].to_f32(), v[2].to_f32());
+            }
+        }
+    }
+    panic!("{at} is off the baked ground");
+}
+
+#[test]
+fn a_street_long_part_keeps_its_texel_size() {
+    // A 400 m strip of ground as one part: its tiles, not one squeezed layout.
+    let ground = quad(Vec3::new(-200., -2., 0.), Vec3::new(200., -2., 0.), Vec3::new(200., 2., 0.), Vec3::new(-200., 2., 0.));
+    let mut many = Vec::new();
+    for k in 0..40 {
+        let x = -200.0 + 10.0 * k as f32;
+        many.extend(quad(Vec3::new(x, -2., 0.), Vec3::new(x + 10., -2., 0.), Vec3::new(x + 10., 2., 0.), Vec3::new(x, 2., 0.)));
+    }
+    let _ = ground;
+    let (mut scene, _) = stage();
+    scene.parts[0].vertices = many;
+    scene.meshes.clear();
+    scene.placements.clear();
+    let sky = |_: Vec3| Vec3::ONE;
+    let settings = Settings { texels_per_meter: 4.0, page_size: 256, sky_rays: 1, lamp_near: 0.1 };
+    let baked = bake(&scene, &|_| true, &Light { lamps: &[], sky: &sky }, &settings);
+    assert!(baked.parts[0].len() >= 12, "{} tiles", baked.parts[0].len());
+    for tile in &baked.parts[0] {
+        let r = tile.slot.rect;
+        let meters = 4.0 + 2.0 * TILE;
+        // Each tile's rectangle is about its size at 4 texels a meter (not shrunk to fit).
+        assert!((r[2] - r[0]) * 256.0 <= meters * 4.0 + 8.0 && (r[2] - r[0]).max(r[3] - r[1]) * 256.0 >= 15.0, "{r:?}");
+    }
+}
+
+#[test]
+fn a_lamp_lights_the_ground_and_the_box_shadows_it() {
+    let (scene, lamp) = stage();
+    let sky = |_: Vec3| Vec3::ZERO;
+    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 16, lamp_near: 0.1 };
+    let baked = bake(&scene, &|_| true, &Light { lamps: std::slice::from_ref(&lamp), sky: &sky }, &settings);
+    // Straight under it: I / d^2.
+    let under = ground_light(&baked, &scene, Vec3::new(0.0, 0.0, 0.0));
+    assert!((under.x - 1.0).abs() < 0.05, "under the lamp {under}");
+    // 3 m out on the open side: I cos / d^2, and a one-sided lamp's own cos off its axis (the same angle here).
+    let open = ground_light(&baked, &scene, Vec3::new(-3.0, 0.0, 0.0));
+    let expected = 36.0 * (6.0 / 45f32.sqrt()).powi(2) / 45.0;
+    assert!((open.x - expected).abs() < 0.05 * expected, "open ground {open} vs {expected}");
+    // Behind the box (x 4..6, 2 m tall, from a lamp 6 m up): its shadow reaches from x = 6 to 9.
+    let shadowed = ground_light(&baked, &scene, Vec3::new(7.5, 0.0, 0.0));
+    assert!(shadowed.x < 1e-3, "in the box's shadow {shadowed}");
+    // The same distance out on the other side is lit.
+    let mirrored = ground_light(&baked, &scene, Vec3::new(-7.5, 0.0, 0.0));
+    assert!(mirrored.x > 0.05, "the open side {mirrored}");
+}
+
+#[test]
+fn the_sky_lights_what_sees_it() {
+    let (scene, _) = stage();
+    let sky = |_: Vec3| Vec3::splat(0.5);
+    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 256, lamp_near: 0.1 };
+    let baked = bake(&scene, &|_| true, &Light { lamps: &[], sky: &sky }, &settings);
+    // Open ground sees the whole sky: 0.5.
+    let open = ground_light(&baked, &scene, Vec3::new(-8.0, 5.0, 0.0));
+    assert!((open.x - 0.5).abs() < 0.02, "open {open}");
+    // Right at the box's foot about half the sky is gone.
+    let foot = ground_light(&baked, &scene, Vec3::new(3.9, 0.0, 0.0));
+    assert!(foot.x < 0.4 && foot.x > 0.15, "at the foot {foot}");
+}
+
+#[test]
+fn what_moves_is_not_baked() {
+    let (mut scene, lamp) = stage();
+    scene.placements[0].body = Some(3);
+    let sky = |_: Vec3| Vec3::ZERO;
+    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 4, lamp_near: 0.1 };
+    let baked = bake(&scene, &|body| body.is_none(), &Light { lamps: std::slice::from_ref(&lamp), sky: &sky }, &settings);
+    assert!(baked.placements[0].is_none() && baked.mesh_uvs[0].is_none());
+    // Nor does it shadow the ground: the live renderer casts what moves.
+    let behind = ground_light(&baked, &scene, Vec3::new(7.5, 0.0, 0.0));
+    assert!(behind.x > 0.05, "{behind}");
+}

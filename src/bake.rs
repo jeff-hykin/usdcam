@@ -1,0 +1,810 @@
+// Copyright 2026 Dimensional Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Light baked onto the stage's still geometry, as games bake theirs: each lamp's light with the shadows still
+//! geometry casts, and the sky's light with what of it still geometry hides, per texel of a lightmap. The camera
+//! renderer shows it on still surfaces in place of the lamps' diffuse light and the ambient light (so neither is
+//! counted twice); what moves is lit live.
+//!
+//! Every shared mesh gets one lightmap layout (planar charts packed into a unit square, its second uv set), and every
+//! still instance of it a rectangle of its own in an atlas page, sized by its area. The bake reads the stage only: it
+//! is kept in usdcam's cache, never written back into a layer, so a bake never sees an earlier bake.
+
+use std::collections::HashMap;
+
+use bevy::math::Vec3A;
+use glam::{Mat4, Vec2, Vec3};
+use rayon::prelude::*;
+
+use crate::scene::{Lamp, Scene, Vertex};
+
+/// How a bake is made.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    /// Lightmap texels per meter of surface (a texel is 1 / this meters on a side).
+    pub texels_per_meter: f32,
+    /// Texels on a side of an atlas page.
+    pub page_size: u32,
+    /// Rays per texel toward the sky.
+    pub sky_rays: u32,
+    /// How close to a lamp an occluder may be and still not shadow it, meters (a lamp's own fixture around its
+    /// light, as Bevy's shadow maps' near plane leaves it out).
+    pub lamp_near: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { texels_per_meter: 5.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1 }
+    }
+}
+
+/// What lights still geometry, in usdcam's units (a white surface facing a light of irradiance `E` shows `E`).
+pub struct Light<'a> {
+    /// The lamps that light the stage (none when its lamps are off).
+    pub lamps: &'a [Lamp],
+    /// The sky's radiance from a direction (z up), what a surface open to all of it shows.
+    pub sky: &'a (dyn Fn(Vec3) -> Vec3 + Sync),
+}
+
+/// A still instance's place in the atlas: its page and the rectangle (in that page's uv, min then max) its mesh's
+/// layout fills.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Slot {
+    pub page: u32,
+    pub rect: [f32; 4],
+    /// The instance's texels are its mesh's (`Baked::mesh_texels`) times 2 to this power (-4 to 3).
+    #[serde(default)]
+    pub scale_exponent: i8,
+}
+
+/// A baked stage.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Baked {
+    pub page_size: u32,
+    /// Per page, its texels' light (linear rgb, usdcam's units) row by row from the top, a = 1 where a surface covers it.
+    pub pages: Vec<Vec<[half::f16; 4]>>,
+    /// Per shared mesh: its triangle soup's lightmap uv per vertex (None: no still instance of it is baked).
+    pub mesh_uvs: Vec<Option<Vec<[f32; 2]>>>,
+    /// Per shared mesh: its lightmap uv in [0, 1] spans this many texels (times 2^`Slot::scale_exponent`).
+    #[serde(default)]
+    pub mesh_texels: Vec<Option<[f32; 2]>>,
+    /// Per placement: where it is in the atlas (None: not baked, it moves, is hidden or is too fine).
+    pub placements: Vec<Option<Slot>>,
+    /// Per part (geometry merged across the stage): its baked tiles, each its own instance.
+    pub parts: Vec<Vec<Tile>>,
+}
+
+/// A square of a part's triangles (`TILE` meters on a side, by their centers), baked as an instance of its own.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Tile {
+    /// The part's triangles in it (by index).
+    pub triangles: Vec<u32>,
+    /// Their corners' lightmap uv, three a triangle in that order.
+    pub uvs: Vec<[f32; 2]>,
+    pub slot: Slot,
+}
+
+/// A part's tiles are this many meters on a side: small enough that a whole street merged into one part keeps the
+/// bake's texel size (a page holds `page_size / texels_per_meter` meters of a tile's layout across).
+pub const TILE: f32 = 32.0;
+
+impl Baked {
+    /// Everything but the pages' texels.
+    pub fn clone_without_pages(&self) -> Baked {
+        Baked {
+            page_size: self.page_size,
+            pages: Vec::new(),
+            mesh_uvs: self.mesh_uvs.clone(),
+            mesh_texels: self.mesh_texels.clone(),
+            placements: self.placements.clone(),
+            parts: self.parts.clone(),
+        }
+    }
+}
+
+/// What a bake is made from, hashed: every still triangle and where it is, the lamps, the sky's radiance over a
+/// fixed set of directions, the settings, and this module's version. Equal keys, equal bakes.
+pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    VERSION.hash(&mut h);
+    let mut bytes = |b: &[u8]| h.write(b);
+    for m in &scene.meshes {
+        bytes(bytemuck::cast_slice(&m.vertices));
+    }
+    for p in &scene.placements {
+        bytes(&[u8::from(still(p.body))]);
+        bytes(bytemuck::cast_slice(&p.transform.to_cols_array()));
+        bytes(&(p.mesh as u64).to_le_bytes());
+        bytes(&p.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
+    }
+    for part in &scene.parts {
+        bytes(&[u8::from(still(part.body))]);
+        bytes(bytemuck::cast_slice(&part.vertices));
+    }
+    for l in light.lamps {
+        bytes(bytemuck::cast_slice(&[l.position.to_array(), l.axis.to_array(), l.intensity.to_array()]));
+        bytes(bytemuck::cast_slice(&[l.cone, l.softness, f32::from(u8::from(l.omni))]));
+    }
+    // The sky as the bake sees it: its radiance over a fixed spiral of directions.
+    for k in 0..512 {
+        let z = 1.0 - (k as f32 + 0.5) / 256.0;
+        let phi = k as f32 * 2.399_963;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        bytes(bytemuck::cast_slice(&(light.sky)(Vec3::new(r * phi.cos(), r * phi.sin(), z)).to_array()));
+    }
+    bytes(&serde_json::to_vec(settings).unwrap_or_default());
+    h.finish()
+}
+
+/// Changes whenever this module's bake would differ for the same inputs.
+const VERSION: u32 = 11;
+
+/// A mesh's lightmap layout: its triangle soup's uv per vertex in its own meters, and the layout's size in meters.
+struct Layout {
+    uv: Vec<Vec2>,
+    size: Vec2,
+    /// The charts' own area (without the gutters between them), square meters.
+    used: f32,
+}
+
+/// The triangle soup laid out flat: triangles sharing an edge and facing within `CHART_ANGLE` of their chart's
+/// first make a chart, each projected onto its plane, the charts packed in rows `gutter` apart.
+fn layout(vertices: &[Vertex], gutter: f32) -> Layout {
+    let triangles = vertices.len() / 3;
+    let position = |i: usize| Vec3::from(vertices[i].position);
+    let normal = |t: usize| {
+        let (a, b, c) = (position(3 * t), position(3 * t + 1), position(3 * t + 2));
+        (b - a).cross(c - a).normalize_or(Vec3::Z)
+    };
+    // Triangles by edge, an edge by its ends' positions (quantized to a tenth of a millimeter).
+    let key = |p: Vec3| (p * 1e4).round().as_ivec3().to_array();
+    let mut by_edge: HashMap<([i32; 3], [i32; 3]), Vec<usize>> = HashMap::new();
+    for t in 0..triangles {
+        for e in 0..3 {
+            let (a, b) = (key(position(3 * t + e)), key(position(3 * t + (e + 1) % 3)));
+            by_edge.entry(if a < b { (a, b) } else { (b, a) }).or_default().push(t);
+        }
+    }
+    let cos_chart = CHART_ANGLE.to_radians().cos();
+    let mut chart_of = vec![usize::MAX; triangles];
+    let mut charts: Vec<(Vec3, Vec<usize>)> = Vec::new();
+    for seed in 0..triangles {
+        if chart_of[seed] != usize::MAX {
+            continue;
+        }
+        let n = normal(seed);
+        let id = charts.len();
+        let mut members = vec![seed];
+        chart_of[seed] = id;
+        let mut at = 0;
+        while at < members.len() {
+            let t = members[at];
+            at += 1;
+            for e in 0..3 {
+                let (a, b) = (key(position(3 * t + e)), key(position(3 * t + (e + 1) % 3)));
+                for &u in &by_edge[&if a < b { (a, b) } else { (b, a) }] {
+                    if chart_of[u] == usize::MAX && normal(u).dot(n) >= cos_chart {
+                        chart_of[u] = id;
+                        members.push(u);
+                    }
+                }
+            }
+        }
+        charts.push((n, members));
+    }
+    // Each chart flat on its plane, from its corner.
+    let mut uv = vec![Vec2::ZERO; vertices.len()];
+    let mut sizes = Vec::with_capacity(charts.len());
+    for (n, members) in &charts {
+        let u_axis = n.any_orthonormal_vector();
+        let v_axis = n.cross(u_axis);
+        let (mut low, mut high) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for &t in members {
+            for k in 0..3 {
+                let p = position(3 * t + k);
+                let q = Vec2::new(p.dot(u_axis), p.dot(v_axis));
+                uv[3 * t + k] = q;
+                low = low.min(q);
+                high = high.max(q);
+            }
+        }
+        for &t in members {
+            for k in 0..3 {
+                uv[3 * t + k] -= low;
+            }
+        }
+        sizes.push((high - low).max(Vec2::ZERO));
+    }
+    // Rows of charts, tallest first, in a square about as wide as their area.
+    let area: f32 = sizes.iter().map(|s| (s.x + gutter) * (s.y + gutter)).sum();
+    let widest = sizes.iter().map(|s| s.x).fold(0.0f32, f32::max);
+    let width = area.sqrt().max(widest) + gutter;
+    let mut order: Vec<usize> = (0..charts.len()).collect();
+    order.sort_by(|&a, &b| sizes[b].y.total_cmp(&sizes[a].y));
+    let (mut x, mut y, mut row) = (gutter, gutter, 0.0f32);
+    let mut offset = vec![Vec2::ZERO; charts.len()];
+    for c in order {
+        if x + sizes[c].x + gutter > width && x > gutter {
+            (x, y) = (gutter, y + row + gutter);
+            row = 0.0;
+        }
+        offset[c] = Vec2::new(x, y);
+        x += sizes[c].x + gutter;
+        row = row.max(sizes[c].y);
+    }
+    let size = Vec2::new(width, y + row + gutter);
+    for t in 0..triangles {
+        for k in 0..3 {
+            uv[3 * t + k] += offset[chart_of[t]];
+        }
+    }
+    let used = sizes.iter().map(|s| s.x * s.y).sum();
+    Layout { uv, size, used }
+}
+
+/// Triangles facing within this many degrees of a chart's first triangle join it.
+const CHART_ANGLE: f32 = 20.0;
+/// Texels between charts and between instances, so a bilinear lookup in one never reaches the next.
+const GUTTER_TEXELS: f32 = 2.0;
+
+/// One still instance to bake: its triangle soup in its own frame, where it is, and its mesh's layout.
+struct Instance<'a> {
+    vertices: &'a [Vertex],
+    transform: Mat4,
+    layout: usize,
+    /// Its texels on a side, and its texels per layout meter.
+    texels: (u32, u32),
+    density: f32,
+}
+
+/// Whether a mesh is coarse enough for its lightmap: at least two texels for each of its triangles. A finer one (a
+/// car, a sign, a railing) would be lit by a few texels shared across many faces, so it is lit live, as games light
+/// their props; it still casts its shadows into the bake.
+fn coarse_enough(vertices: &[Vertex], layout: &Layout, texels_per_meter: f32) -> bool {
+    let texels = layout.size.x * layout.size.y * texels_per_meter * texels_per_meter;
+    // Most of its layout its own surface, not the gutters between many small charts (a small, detailed prop).
+    texels >= 2.0 * (vertices.len() / 3) as f32 && layout.used >= MOSTLY_SURFACE * layout.size.x * layout.size.y
+}
+
+/// The least share of a layout its charts must fill for the mesh to be baked.
+const MOSTLY_SURFACE: f32 = 0.3;
+
+impl<'a> Instance<'a> {
+    /// As many texels as its layout at `texels_per_meter` of the layout's own meters (every instance of a mesh the
+    /// same, so they share its lightmap uvs), fewer when that would not fit `max`.
+    fn new(vertices: &'a [Vertex], transform: Mat4, layout: usize, layouts: &[Layout], texels_per_meter: f32, _max: f32) -> Instance<'a> {
+        let size = layouts[layout].size;
+        let density = texels_per_meter;
+        let texels = (size * density).ceil().max(Vec2::ONE);
+        Instance { vertices, transform, layout, texels: (texels.x as u32, texels.y as u32), density }
+    }
+}
+
+/// Instances smaller than this many texels across are left to the live lights (a bollard, a sign): a lightmap that
+/// small says nothing a live light would not.
+const SMALLEST: u32 = 4;
+/// The most pages a bake fills (a 4 x 4 grid of them is one texture of 16384 texels a side, Metal's largest).
+pub const MAX_PAGES: u32 = 16;
+
+/// Bake the stage's still geometry: parts and placements not on a `moving` or `hidden` body. Each lod group's
+/// levels are all baked (any may be shown); every still triangle at its group's finest level occludes.
+pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings) -> Baked {
+    let started = std::time::Instant::now();
+    let log = |phase: &str| {
+        if std::env::var_os("USDCAM_BAKE_LOG").is_some() {
+            eprintln!("bake: {phase} at {:.1} s", started.elapsed().as_secs_f64());
+        }
+    };
+    // Parts in tiles: (part, its triangles in the tile, the tile's triangle soup).
+    let mut tiles: Vec<(usize, Vec<u32>, Vec<Vertex>)> = Vec::new();
+    for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| still(p.body) && !p.vertices.is_empty()) {
+        let mut by_tile: std::collections::BTreeMap<(i32, i32), Vec<u32>> = std::collections::BTreeMap::new();
+        for (t, tri) in part.vertices.chunks_exact(3).enumerate() {
+            let p = [0, 1, 2].map(|k| Vec3::from(tri[k].position));
+            // A triangle longer than a tile (a roof, a far plane) is left to the live lights: it would make its
+            // tile as large as itself.
+            if (0..3).any(|k| p[k].distance(p[(k + 1) % 3]) > TILE) {
+                continue;
+            }
+            let c = (p[0] + p[1] + p[2]) / 3.0;
+            by_tile.entry(((c.x / TILE).floor() as i32, (c.y / TILE).floor() as i32)).or_default().push(t as u32);
+        }
+        for (_, triangles) in by_tile {
+            let soup: Vec<Vertex> = triangles.iter().flat_map(|&t| part.vertices[3 * t as usize..3 * t as usize + 3].iter().copied()).collect();
+            tiles.push((i, triangles, soup));
+        }
+    }
+    let reaches: Vec<f32> = light.lamps.iter().map(|l| crate::world::lamp_reach(l.intensity.max_element())).collect();
+    // Each mesh at its finest lod level among its placements, and its largest scale among them (a mesh in
+    // centimeters is placed at a hundredth): its texels per layout unit, the same for every instance.
+    let scale_of = |m: Mat4| m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+    let mut mesh_level = vec![i32::MAX; scene.meshes.len()];
+    let mut scales: Vec<Vec<f32>> = vec![Vec::new(); scene.meshes.len()];
+    for p in scene.placements.iter().filter(|p| still(p.body)) {
+        mesh_level[p.mesh] = mesh_level[p.mesh].min(p.lod.map_or(0, |(_, level)| i32::from(level)));
+        scales[p.mesh].push(scale_of(p.transform));
+    }
+    // The median of its placements' scales; a placement far from it gets its own power of two of texels.
+    let mesh_scale: Vec<f32> = scales
+        .iter_mut()
+        .map(|v| {
+            v.sort_by(f32::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(1.0)
+        })
+        .collect();
+    let exponent = |p: &crate::scene::Placement| -> i8 { (scale_of(p.transform) / mesh_scale[p.mesh].max(1e-9)).log2().round().clamp(-4.0, 3.0) as i8 };
+    // Instances, each as many texels as its layout at the density (fewer when it would not fit a page); the whole
+    // density lowered until they fit `MAX_PAGES`, the layouts made again each time so their gutters stay
+    // `GUTTER_TEXELS` wide.
+    let max = (settings.page_size as f32 - 2.0 * GUTTER_TEXELS).max(1.0);
+    let mut density_scale = 1.0f32;
+    loop {
+    let mesh_density = |m: usize| density_scale * settings.texels_per_meter * 0.5f32.powi(mesh_level[m]) * mesh_scale[m];
+    let mut layouts: Vec<Layout> = Vec::new();
+    let mut mesh_layout: Vec<Option<usize>> = vec![None; scene.meshes.len()];
+    for p in scene.placements.iter().filter(|p| still(p.body)) {
+        if mesh_layout[p.mesh].is_none() && !scene.meshes[p.mesh].vertices.is_empty() {
+            mesh_layout[p.mesh] = Some(layouts.len());
+            layouts.push(layout(&scene.meshes[p.mesh].vertices, GUTTER_TEXELS / mesh_density(p.mesh).max(1e-6)));
+        }
+    }
+    let tile_density = density_scale * settings.texels_per_meter;
+    let tile_layout: Vec<usize> = tiles
+        .iter()
+        .map(|(_, _, soup)| {
+            layouts.push(layout(soup, GUTTER_TEXELS / tile_density));
+            layouts.len() - 1
+        })
+        .collect();
+    let mut instances: Vec<(Kind, usize, Instance)> = Vec::new();
+    for (i, p) in scene.placements.iter().enumerate() {
+        if let (true, Some(l)) = (still(p.body), mesh_layout[p.mesh]) {
+            if !coarse_enough(&scene.meshes[p.mesh].vertices, &layouts[l], settings.texels_per_meter * mesh_scale[p.mesh]) {
+                continue;
+            }
+            // A coarser lod level is shown only farther off: half the texels per meter for each level down.
+            let density = mesh_density(p.mesh) * 2f32.powi(i32::from(exponent(p)));
+            instances.push((Kind::Placement, i, Instance::new(&scene.meshes[p.mesh].vertices, p.transform, l, &layouts, density, max)));
+        }
+    }
+    for (k, (_, _, soup)) in tiles.iter().enumerate() {
+        let l = tile_layout[k];
+        if coarse_enough(soup, &layouts[l], settings.texels_per_meter) {
+            instances.push((Kind::Tile, k, Instance::new(soup, Mat4::IDENTITY, l, &layouts, tile_density, max)));
+        }
+    }
+    // Too small to say anything a live light would not, or too large for a page: lit live.
+    instances.retain(|(_, _, inst)| inst.texels.0.min(inst.texels.1) >= SMALLEST && (inst.texels.0.max(inst.texels.1) as f32) <= max);
+    // Only what a lamp lights is baked (its shadows are what live lights cannot afford); the rest keeps the live
+    // ambient. A stage without lamps bakes everything.
+    if !light.lamps.is_empty() {
+        instances.retain(|(_, _, inst)| {
+            let (center, radius) = crate::world::bounding_sphere(inst.vertices.iter().map(|v| v.position), inst.transform);
+            light.lamps.iter().zip(&reaches).any(|(l, &reach)| reach > 0.0 && crate::world::lit_by(l, reach, center, radius))
+        });
+    }
+    if std::env::var_os("USDCAM_BAKE_LOG").is_some() {
+        let mut by_size: Vec<usize> = (0..instances.len()).collect();
+        by_size.sort_by_key(|&i| std::cmp::Reverse(instances[i].2.texels.0 as u64 * instances[i].2.texels.1 as u64));
+        for &i in by_size.iter().take(12) {
+            let (kind, index, inst) = &instances[i];
+            let l = &layouts[inst.layout];
+            let (center, radius) = crate::world::bounding_sphere(inst.vertices.iter().map(|v| v.position), inst.transform);
+            eprintln!(
+                "bake: big {} {index}: {}x{} texels, layout {:.0}x{:.0} m ({:.0}% charts), {} triangles, at {center} r {radius:.0}",
+                if matches!(kind, Kind::Placement) { "placement" } else { "tile" },
+                inst.texels.0, inst.texels.1, l.size.x, l.size.y, 100.0 * l.used / (l.size.x * l.size.y), inst.vertices.len() / 3
+            );
+        }
+    }
+    // Pages, filled in rows, tallest first.
+    let page = settings.page_size;
+    let mut order: Vec<usize> = (0..instances.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(instances[i].2.texels.1));
+    let g = GUTTER_TEXELS as u32;
+    let (mut pages, mut x, mut y, mut row) = (0u32, g, g, 0u32);
+    let mut placed = vec![(0u32, 0u32, 0u32); instances.len()];
+    for i in order {
+        let (w, h) = instances[i].2.texels;
+        if x + w + g > page {
+            (x, y, row) = (g, y + row + g, 0);
+        }
+        if pages == 0 || y + h + g > page {
+            (pages, x, y, row) = (pages + 1, g, g, 0);
+        }
+        placed[i] = (pages - 1, x, y);
+        x += w + g;
+        row = row.max(h);
+    }
+    if pages > MAX_PAGES {
+        density_scale *= (MAX_PAGES as f32 / pages as f32).sqrt() * 0.95;
+        log(&format!("{pages} pages: texels per meter down to {:.2}", density_scale * settings.texels_per_meter));
+        continue;
+    }
+    // The occluders: every still triangle (finest lod level only), in the world.
+    let mut triangles: Vec<obvhs::triangle::Triangle> = Vec::new();
+    // Per triangle: its material and texture coordinates, for the cut-out and see-through ones.
+    let mut surfaces: Vec<(usize, [[f32; 2]; 3])> = Vec::new();
+    let world = |m: Mat4, p: [f32; 3]| Vec3A::from_array(m.transform_point3(Vec3::from(p)).to_array());
+    for p in scene.placements.iter().filter(|p| still(p.body) && p.lod.is_none_or(|(_, level)| level == 0)) {
+        for t in scene.meshes[p.mesh].vertices.chunks_exact(3) {
+            triangles.push(obvhs::triangle::Triangle { v0: world(p.transform, t[0].position), v1: world(p.transform, t[1].position), v2: world(p.transform, t[2].position) });
+            surfaces.push((p.material, [t[0].uv, t[1].uv, t[2].uv]));
+        }
+    }
+    for part in scene.parts.iter().filter(|p| still(p.body)) {
+        for t in part.vertices.chunks_exact(3) {
+            triangles.push(obvhs::triangle::Triangle { v0: world(Mat4::IDENTITY, t[0].position), v1: world(Mat4::IDENTITY, t[1].position), v2: world(Mat4::IDENTITY, t[2].position) });
+            surfaces.push((part.material, [t[0].uv, t[1].uv, t[2].uv]));
+        }
+    }
+    log("laid out and packed");
+    let masks = Masks::new(scene);
+    log("read the cut-out textures");
+    let bvh = (!triangles.is_empty())
+        .then(|| obvhs::cwbvh::builder::build_cwbvh_from_tris(&triangles, obvhs::BvhBuildParams::medium_build(), &mut std::time::Duration::default()));
+    log(&format!("built the occluders' bvh ({} triangles)", triangles.len()));
+    // A ray's hit on triangle `id`: its distance, or past the ray's end where the surface lets light through there.
+    let hit = |ray: &obvhs::ray::Ray, id: usize| -> f32 {
+        let t = triangles[id].intersect(ray);
+        if t >= ray.tmax || !masks.any() {
+            return t;
+        }
+        let (material, uv) = &surfaces[id];
+        if masks.blocks(*material, uv, &triangles[id], ray.origin + ray.direction * t) { t } else { f32::INFINITY }
+    };
+    let open = |from: Vec3, to: Vec3, stop_short: f32| -> bool {
+        let Some(bvh) = &bvh else { return true };
+        let d = to - from;
+        let length = d.length();
+        if length <= stop_short {
+            return true;
+        }
+        let ray = obvhs::ray::Ray::new(Vec3A::from_array(from.to_array()), Vec3A::from_array((d / length).to_array()), 0.0, length - stop_short);
+        bvh.ray_traverse_miss(ray, |ray, id| hit(ray, bvh.primitive_indices[id] as usize))
+    };
+    let sky_open = |from: Vec3, dir: Vec3| -> bool {
+        let Some(bvh) = &bvh else { return true };
+        let ray = obvhs::ray::Ray::new_inf(Vec3A::from_array(from.to_array()), Vec3A::from_array(dir.to_array()));
+        bvh.ray_traverse_miss(ray, |ray, id| hit(ray, bvh.primitive_indices[id] as usize))
+    };
+    // A texel's point moved off what it lies inside (as Godot's lightmapper unoccludes): a ray along the surface
+    // that meets a back face within a texel has started inside a wall, so the point goes to that wall's outside.
+    let unocclude = |point: Vec3, face: Vec3, texel: f32| -> Vec3 {
+        let Some(bvh) = &bvh else { return point };
+        let base = point + face * texel * 0.01;
+        let tangent = face.any_orthonormal_vector();
+        let mut best = (texel, base);
+        for dir in [tangent, face.cross(tangent), -tangent, -face.cross(tangent)] {
+            let ray = obvhs::ray::Ray::new(Vec3A::from_array(base.to_array()), Vec3A::from_array(dir.to_array()), 0.0, texel);
+            let mut found = obvhs::ray::RayHit::none();
+            if bvh.ray_traverse(ray, &mut found, |ray, id| hit(ray, bvh.primitive_indices[id] as usize)) {
+                let tri = &triangles[bvh.primitive_indices[found.primitive_id as usize] as usize];
+                let n = Vec3::from_array((tri.v1 - tri.v0).cross(tri.v2 - tri.v0).normalize_or_zero().to_array());
+                if n.dot(dir) > 0.0 && found.t < best.0 {
+                    best = (found.t, base + dir * found.t + n * texel * 0.1);
+                }
+            }
+        }
+        best.1
+    };
+    // Every instance's texels, lit.
+    let pages_data: Vec<std::sync::Mutex<Vec<[half::f16; 4]>>> =
+        (0..pages).map(|_| std::sync::Mutex::new(vec![[half::f16::ZERO; 4]; (page * page) as usize])).collect();
+    instances.par_iter().enumerate().for_each(|(i, (_, _, inst))| {
+        let (page_index, ox, oy) = placed[i];
+        let (w, h) = inst.texels;
+        let mut lit = vec![[0.0f32; 4]; (w * h) as usize];
+        let mut texels: Vec<(usize, Vec3, Vec3, Vec3)> = Vec::new();
+        let uv = &layouts[inst.layout].uv;
+        let normal_matrix = inst.transform.inverse().transpose();
+        // The lamps whose light reaches this instance at all.
+        let (center, radius) = crate::world::bounding_sphere(inst.vertices.iter().map(|v| v.position), inst.transform);
+        let lamps: Vec<usize> = (0..light.lamps.len()).filter(|&l| reaches[l] > 0.0 && crate::world::lit_by(&light.lamps[l], reaches[l], center, radius)).collect();
+        for (t, tri) in inst.vertices.chunks_exact(3).enumerate() {
+            let q: [Vec2; 3] = [0, 1, 2].map(|k| uv[3 * t + k] * inst.density);
+            let p: [Vec3; 3] = [0, 1, 2].map(|k| inst.transform.transform_point3(Vec3::from(tri[k].position)));
+            let n: [Vec3; 3] = [0, 1, 2].map(|k| normal_matrix.transform_vector3(Vec3::from(tri[k].normal)).normalize_or(Vec3::Z));
+            let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or(Vec3::Z);
+            let area = (q[1] - q[0]).perp_dot(q[2] - q[0]);
+            if area.abs() < 1e-12 {
+                continue;
+            }
+            let (low, high) = (q[0].min(q[1]).min(q[2]), q[0].max(q[1]).max(q[2]));
+            let before = texels.len();
+            for ty in (low.y.floor().max(0.0) as u32)..=(high.y.ceil().min(h as f32 - 1.0) as u32) {
+                for tx in (low.x.floor().max(0.0) as u32)..=(high.x.ceil().min(w as f32 - 1.0) as u32) {
+                    let c = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5);
+                    let b = [(q[1] - c).perp_dot(q[2] - c) / area, (q[2] - c).perp_dot(q[0] - c) / area, (q[0] - c).perp_dot(q[1] - c) / area];
+                    if b.iter().any(|&x| x < -0.0) {
+                        continue;
+                    }
+                    let at = (ty * w + tx) as usize;
+                    if lit[at][3] > 0.0 {
+                        continue;
+                    }
+                    let point = p[0] * b[0] + p[1] * b[1] + p[2] * b[2];
+                    let mut nrm = (n[0] * b[0] + n[1] * b[1] + n[2] * b[2]).normalize_or(face);
+                    if nrm.dot(face) < 0.0 {
+                        nrm = -nrm;
+                    }
+                    lit[at][3] = 1.0;
+                    texels.push((at, point, nrm, face));
+                }
+            }
+            // A triangle smaller than a texel still lights the texel it lies in.
+            if texels.len() == before {
+                let c = ((q[0] + q[1] + q[2]) / 3.0).floor().clamp(Vec2::ZERO, Vec2::new(w as f32 - 1.0, h as f32 - 1.0));
+                let at = (c.y as u32 * w + c.x as u32) as usize;
+                if lit[at][3] == 0.0 {
+                    let nrm = ((n[0] + n[1] + n[2]) / 3.0).normalize_or(face);
+                    lit[at][3] = 1.0;
+                    texels.push((at, (p[0] + p[1] + p[2]) / 3.0, if nrm.dot(face) < 0.0 { -nrm } else { nrm }, face));
+                }
+            }
+        }
+        // Lit in parallel themselves, so a large instance (a street's ground) is not one thread's work.
+        let light_of: Vec<Vec3> = texels
+            .par_iter()
+            .map(|&(at, point, nrm, face)| {
+                let point = unocclude(point, face, 1.0 / inst.density.max(1e-6));
+                texel_light(point, nrm, face, &lamps, light, &reaches, settings, (i as u64) << 32 | at as u64, &open, &sky_open)
+            })
+            .collect();
+        for (&(at, ..), e) in texels.iter().zip(light_of) {
+            lit[at] = [e.x, e.y, e.z, 1.0];
+        }
+        dilate(&mut lit, w, h);
+        let mut page_texels = pages_data[page_index as usize].lock().unwrap_or_else(|p| p.into_inner());
+        for y in 0..h {
+            for x in 0..w {
+                let v = lit[(y * w + x) as usize];
+                page_texels[((oy + y) * page + ox + x) as usize] = v.map(half::f16::from_f32);
+            }
+        }
+    });
+    log("lit every texel");
+    // Where each instance is, in its page's uv; each mesh's layout as uv in [0, 1].
+    let mut baked = Baked {
+        page_size: page,
+        pages: pages_data.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())).collect(),
+        mesh_uvs: vec![None; scene.meshes.len()],
+        mesh_texels: vec![None; scene.meshes.len()],
+        placements: vec![None; scene.placements.len()],
+        parts: vec![Vec::new(); scene.parts.len()],
+    };
+    let unit = |l: &Layout| l.uv.iter().map(|q| (*q / l.size).to_array()).collect::<Vec<_>>();
+    let mut used = vec![false; layouts.len()];
+    for (_, _, inst) in &instances {
+        used[inst.layout] = true;
+    }
+    for (m, l) in mesh_layout.iter().enumerate() {
+        if let Some(l) = l.filter(|l| used[*l]) {
+            baked.mesh_uvs[m] = Some(unit(&layouts[l]));
+            baked.mesh_texels[m] = Some((layouts[l].size * mesh_density(m)).to_array());
+        }
+    }
+
+    for (i, (kind, index, inst)) in instances.iter().enumerate() {
+        let (pg, x, y) = placed[i];
+        // The layout's whole size, which the instance's texels cover at its density.
+        let size = layouts[inst.layout].size * inst.density;
+        let scale_exponent = match kind {
+            Kind::Placement => exponent(&scene.placements[*index]),
+            Kind::Tile => 0,
+        };
+        let slot = Slot { page: pg, rect: [x as f32 / page as f32, y as f32 / page as f32, (x as f32 + size.x) / page as f32, (y as f32 + size.y) / page as f32], scale_exponent };
+        match kind {
+            Kind::Placement => baked.placements[*index] = Some(slot),
+            Kind::Tile => {
+                let (part, triangles, _) = &tiles[*index];
+                baked.parts[*part].push(Tile { triangles: triangles.clone(), uvs: unit(&layouts[tile_layout[*index]]), slot });
+            }
+        }
+    }
+    return baked;
+    }
+}
+
+/// The cut-out and see-through materials, for rays to pass where light would: a material below half opacity lets
+/// light through, and one whose texture's alpha is its opacity does where that alpha is below its threshold (half
+/// when it blends).
+struct Masks {
+    /// Per material: None when it is solid everywhere, else its texture's alpha (rows from the top) and how it is read.
+    by_material: Vec<Option<Mask>>,
+    clear: Vec<bool>,
+}
+
+struct Mask {
+    alpha: std::sync::Arc<image::GrayImage>,
+    material: crate::scene::Material,
+    threshold: f32,
+}
+
+impl Masks {
+    fn new(scene: &Scene) -> Masks {
+        // Each texture's alpha, decoded once however many materials share it.
+        let mut opened: HashMap<String, Option<std::sync::Arc<image::GrayImage>>> = HashMap::new();
+        let by_material = scene
+            .materials
+            .iter()
+            .map(|m| {
+                let (file, _) = m.texture.as_ref().filter(|_| m.opacity_from_texture)?;
+                let alpha = opened
+                    .entry(file.clone())
+                    .or_insert_with(|| match image::open(file) {
+                        Ok(img) => {
+                            let rgba = img.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            Some(std::sync::Arc::new(image::GrayImage::from_fn(w, h, |x, y| image::Luma([rgba.get_pixel(x, y)[3]]))))
+                        }
+                        Err(error) => {
+                            tracing::warn!(file, %error, "a cut-out texture does not open; the bake takes it as solid");
+                            None
+                        }
+                    })
+                    .clone()?;
+                Some(Mask { alpha, material: m.clone(), threshold: m.alpha_cutoff.unwrap_or(0.5) })
+            })
+            .collect();
+        Masks { by_material, clear: scene.materials.iter().map(|m| m.opacity < 0.5).collect() }
+    }
+
+    fn any(&self) -> bool {
+        self.clear.iter().any(|&c| c) || self.by_material.iter().any(Option::is_some)
+    }
+
+    /// Whether the surface of `material` blocks light at `at` on `triangle` (texture coordinates `uv` at its corners).
+    fn blocks(&self, material: usize, uv: &[[f32; 2]; 3], triangle: &obvhs::triangle::Triangle, at: Vec3A) -> bool {
+        if self.clear.get(material).copied().unwrap_or(false) {
+            return false;
+        }
+        let Some(Some(mask)) = self.by_material.get(material) else { return true };
+        let (a, b, c) = (triangle.v0, triangle.v1, triangle.v2);
+        let n = (b - a).cross(c - a);
+        let area = n.length_squared();
+        if area <= 0.0 {
+            return true;
+        }
+        let w0 = (b - at).cross(c - at).dot(n) / area;
+        let w1 = (c - at).cross(a - at).dot(n) / area;
+        let w2 = 1.0 - w0 - w1;
+        let mut st = [0, 1].map(|k| uv[0][k] * w0 + uv[1][k] * w1 + uv[2][k] * w2);
+        if let Some(m) = mask.material.st_transform {
+            st = [m[0][0] * st[0] + m[0][1] * st[1] + m[0][2], m[1][0] * st[0] + m[1][1] * st[1] + m[1][2]];
+        }
+        let (w, h) = mask.alpha.dimensions();
+        let wrap = |v: f32, mode: crate::scene::Wrap| -> Option<f32> {
+            match mode {
+                crate::scene::Wrap::Repeat => Some(v.rem_euclid(1.0)),
+                crate::scene::Wrap::Clamp => Some(v.clamp(0.0, 1.0)),
+                crate::scene::Wrap::Mirror => Some({
+                    let f = v.rem_euclid(2.0);
+                    if f > 1.0 { 2.0 - f } else { f }
+                }),
+                crate::scene::Wrap::Black => (0.0..=1.0).contains(&v).then_some(v),
+            }
+        };
+        let (Some(s), Some(t)) = (wrap(st[0], mask.material.texture_wrap[0]), wrap(st[1], mask.material.texture_wrap[1])) else {
+            return false;
+        };
+        // USD's st has v up; the image's rows run down.
+        let (x, y) = (((s * w as f32) as u32).min(w - 1), (((1.0 - t) * h as f32) as u32).min(h - 1));
+        let alpha = mask.alpha.get_pixel(x, y)[0] as f32 / 255.0 * mask.material.texture_scale[3] + mask.material.texture_bias[3];
+        alpha * mask.material.opacity >= mask.threshold
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Placement,
+    Tile,
+}
+
+/// The light at a texel: each lamp's (its intensity through its cone mask and range fade, over distance squared,
+/// times the cosine at the surface) where nothing still lies between, and the sky's through the rays that leave
+/// the stage (cosine weighted, so their mean is what the surface shows).
+#[allow(clippy::too_many_arguments)]
+fn texel_light(
+    point: Vec3,
+    normal: Vec3,
+    face: Vec3,
+    lamps: &[usize],
+    light: &Light,
+    reaches: &[f32],
+    settings: &Settings,
+    seed: u64,
+    open: &dyn Fn(Vec3, Vec3, f32) -> bool,
+    sky_open: &dyn Fn(Vec3, Vec3) -> bool,
+) -> Vec3 {
+    // Off the surface by a little more than the float error of its distance from the origin.
+    let from = point + face * (1e-3 + point.abs().max_element() * 2e-6);
+    let mut e = Vec3::ZERO;
+    for &i in lamps {
+        let l = &light.lamps[i];
+        let to = point - l.position;
+        let d2 = to.length_squared().max(1e-4);
+        let reach2 = reaches[i] * reaches[i];
+        if d2 >= reach2 {
+            continue;
+        }
+        let toward = -to.normalize();
+        let cosine = normal.dot(toward);
+        if cosine <= 0.0 {
+            continue;
+        }
+        let shaping = if l.omni { 1.0 } else { crate::world::lamp_shaping(-toward.dot(l.axis.normalize_or(Vec3::NEG_Z)), l.cone, l.softness) };
+        let window = (1.0 - (d2 / reach2).powi(2)).clamp(0.0, 1.0).powi(2);
+        let incoming = l.intensity * shaping * window * cosine / d2;
+        if incoming.max_element() > 0.0 && open(from, l.position, settings.lamp_near) {
+            e += incoming;
+        }
+    }
+    let n = settings.sky_rays.max(1);
+    let (tangent, bitangent) = (normal.any_orthonormal_vector(), normal.cross(normal.any_orthonormal_vector()));
+    let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let side = (n as f32).sqrt().ceil() as u32;
+    let mut sky = Vec3::ZERO;
+    for k in 0..n {
+        // Stratified over the disk, lifted to the hemisphere (cosine weighted).
+        let (sx, sy) = ((k % side) as f32 + next(), (k / side) as f32 + next());
+        let (r, phi) = ((sx / side as f32).min(1.0).sqrt(), sy / side as f32 * std::f32::consts::TAU);
+        let (x, y) = (r * phi.cos(), r * phi.sin());
+        let dir = (tangent * x + bitangent * y + normal * (1.0 - x * x - y * y).max(0.0).sqrt()).normalize();
+        if dir.dot(face) > 0.0 && sky_open(from, dir) {
+            sky += (light.sky)(dir);
+        }
+    }
+    e + sky / n as f32
+}
+
+/// Fill a rectangle's uncovered texels from their covered neighbors, a few rings out, so bilinear lookups at the
+/// edges of charts never mix in black.
+fn dilate(lit: &mut [[f32; 4]], w: u32, h: u32) {
+    for _ in 0..GUTTER_TEXELS as u32 + 1 {
+        let before = lit.to_vec();
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                let at = (y * w as i64 + x) as usize;
+                if before[at][3] > 0.0 {
+                    continue;
+                }
+                let (mut sum, mut count) = ([0.0f32; 3], 0.0);
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx >= 0 && ny >= 0 && nx < w as i64 && ny < h as i64 {
+                        let v = before[(ny * w as i64 + nx) as usize];
+                        if v[3] > 0.0 {
+                            for c in 0..3 {
+                                sum[c] += v[c];
+                            }
+                            count += 1.0;
+                        }
+                    }
+                }
+                if count > 0.0 {
+                    // Marked filled (not covered: a = 0.5), so the next ring grows from it.
+                    lit[at] = [sum[0] / count, sum[1] / count, sum[2] / count, 0.5];
+                }
+            }
+        }
+    }
+}

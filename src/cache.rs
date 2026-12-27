@@ -267,7 +267,7 @@ fn evict(dir: &Path, keep: &Path) {
     };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "scene"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake"))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))
@@ -305,4 +305,89 @@ pub fn load(
         }
     }
     Ok(scene)
+}
+
+const BAKE_MAGIC: &[u8; 8] = b"USDBAKE1";
+
+/// A bake (`crate::bake`) kept on disk under `key`, the hash of all it was made from: read back when it is there,
+/// else made by `make` and written.
+pub fn baked(key: u64, make: impl FnOnce() -> crate::bake::Baked) -> crate::bake::Baked {
+    let Some(dir) = directory() else { return make() };
+    let file = dir.join(format!("{key:016x}.bake"));
+    if let Some(baked) = read_bake(&file) {
+        // Touched, so eviction keeps what is used.
+        let _ = std::fs::File::options().append(true).open(&file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        return baked;
+    }
+    let baked = make();
+    if let Err(error) = write_bake(&file, &baked) {
+        tracing::warn!(%error, file = %file.display(), "the bake could not be cached");
+    }
+    baked
+}
+
+fn read_bake(file: &Path) -> Option<crate::bake::Baked> {
+    let bytes = std::fs::read(file).ok()?;
+    if bytes.get(..8)? != BAKE_MAGIC {
+        return None;
+    }
+    let length = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?) as usize;
+    let mut baked: crate::bake::Baked = serde_json::from_slice(bytes.get(16..16 + length)?).ok()?;
+    let texels = (baked.page_size as usize).pow(2);
+    let mut at = 16 + length;
+    let count = (bytes.len() - at) / (texels * 8);
+    for _ in 0..count {
+        // The file's bytes have no alignment to speak of: copied into texels, not cast.
+        baked.pages.push(bytemuck::pod_collect_to_vec::<u8, [half::f16; 4]>(bytes.get(at..at + texels * 8)?));
+        at += texels * 8;
+    }
+    (at == bytes.len()).then_some(baked)
+}
+
+fn write_bake(file: &Path, baked: &crate::bake::Baked) -> Result<(), String> {
+    let header = serde_json::to_vec(&crate::bake::Baked { pages: Vec::new(), ..baked.clone_without_pages() }).map_err(|e| e.to_string())?;
+    let dir = file.parent().ok_or("no cache directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let partial = file.with_extension(format!("{}.partial", std::process::id()));
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&partial).map_err(|e| e.to_string())?);
+    let mut put = |bytes: &[u8]| out.write_all(bytes).map_err(|e| e.to_string());
+    put(BAKE_MAGIC)?;
+    put(&(header.len() as u64).to_le_bytes())?;
+    put(&header)?;
+    for page in &baked.pages {
+        put(bytemuck::cast_slice(page))?;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+    std::fs::rename(&partial, file).map_err(|e| e.to_string())?;
+    evict(dir, file);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bake_reads_back_as_written_whatever_its_header_length() {
+        let dir = std::env::temp_dir().join(format!("usdcam-bake-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for extra in 0..3 {
+            let texel = |i: usize| [i as f32, 0.5, 2.0, 1.0].map(half::f16::from_f32);
+            let baked = crate::bake::Baked {
+                page_size: 4,
+                pages: vec![(0..16).map(texel).collect(), (16..32).map(texel).collect()],
+                mesh_uvs: vec![Some(vec![[0.25; 2]; 3 + extra])],
+                mesh_texels: vec![Some([8.0, 4.0])],
+                placements: vec![None; extra],
+                parts: Vec::new(),
+            };
+            let file = dir.join(format!("{extra}.bake"));
+            write_bake(&file, &baked).unwrap();
+            let back = read_bake(&file).expect("reads back");
+            assert_eq!(back.pages, baked.pages);
+            assert_eq!(back.mesh_uvs, baked.mesh_uvs);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

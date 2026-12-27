@@ -28,7 +28,7 @@ cli = ["dep:clap"]
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"], optional = true }
 glam = { version = "0.30", features = ["serde"] }
-half = "2"
+half = { version = "2", features = ["serde", "bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
 openusd = "0.9"
 openusd-schemas = { version = "0.9", default-features = false, features = ["geom", "lux", "shade", "vol"] }
@@ -65,6 +65,8 @@ bevy = { version = "0.20.1", default-features = false, features = [
 ] }
 bevy_gaussian_splatting = { version = "9.0.1", default-features = false, features = ["planar", "buffer_storage", "sh3", "sort_radix", "io_flexbuffers"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+obvhs = "0.4"
+rayon = "1"
 
 [profile.release]
 lto = "thin"

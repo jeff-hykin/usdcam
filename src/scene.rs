@@ -177,6 +177,7 @@ pub struct LodGroup {
 }
 
 /// Triangles of one material, in the frame of the body that carries them (the world's when none moves them).
+#[derive(Clone, Debug)]
 pub struct Part {
     /// The body (by the caller's index) the gprims ride, None for the world's own.
     pub body: Option<usize>,
@@ -236,9 +237,20 @@ pub struct Grade {
     /// Optional ambient fill as a fraction of the dome mean, for indirect-light approximation.
     #[serde(default)]
     pub ambient_fill: f32,
+    /// `dimos:look:bake`: bake the lamps' and the sky's light onto still geometry (`crate::bake`), lighting only
+    /// what moves live.
+    #[serde(default)]
+    pub bake: bool,
+    /// `dimos:look:bakeTexelsPerMeter`: the bake's lightmap texels per meter of surface.
+    #[serde(default = "default_bake_texels")]
+    pub bake_texels_per_meter: f32,
     /// The lamps at night, bloom and fog (`dimos:look:*`, see `Night`).
     #[serde(default)]
     pub night: Night,
+}
+
+fn default_bake_texels() -> f32 {
+    crate::bake::Settings::default().texels_per_meter
 }
 
 /// How a night is lit beyond the lamps themselves: the few lamps that cast shadows, bright light blooming, and fog thickening toward the ground (`dimos:look:*` on the RenderSettings).
@@ -310,11 +322,14 @@ impl Default for Grade {
             ground_albedo: None,
             directional_sky: false,
             ambient_fill: 0.0,
+            bake: false,
+            bake_texels_per_meter: default_bake_texels(),
             night: Night::default(),
         }
     }
 }
 
+#[derive(Clone)]
 pub struct Scene {
     pub materials: Vec<Material>,
     /// Geometry drawn once, baked into its body's frame.
@@ -2108,6 +2123,8 @@ pub fn load_with_layers(
         },
         ambient_fill: graded("dimos:look:ambientFill", 0.0).clamp(0.0, 1.0),
         directional_sky: settings.as_ref().and_then(|s| flag(s, "dimos:look:directionalSky")).unwrap_or(false),
+        bake: settings.as_ref().and_then(|s| flag(s, "dimos:look:bake")).unwrap_or(false),
+        bake_texels_per_meter: graded("dimos:look:bakeTexelsPerMeter", default_bake_texels()).max(0.01),
         ground_albedo: settings.as_ref().and_then(|s| color(s, "dimos:look:groundAlbedo")),
         night: {
             let d = Night::default();

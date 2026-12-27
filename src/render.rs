@@ -111,9 +111,12 @@ pub(crate) enum MaterialHandle {
 
 impl MaterialHandle {
     /// `contact`: how much of the ambient a surface loses with something straight above it (0: none).
-    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32) -> MaterialHandle {
-        if baked || contact > 0.0 {
-            let extended = ExtendedMaterial { base: material, extension: BakedOcclusion { contact: bevy::math::Vec4::new(contact, 0.0, 0.0, 0.0) } };
+    /// `lightmap`: the bake's atlas, its pages across and a page's texels on a side.
+    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32, lightmap: Option<(Handle<Image>, u32, u32)>) -> MaterialHandle {
+        if baked || contact > 0.0 || lightmap.is_some() {
+            let (across, page) = lightmap.as_ref().map_or((0.0, 0.0), |(_, a, p)| (*a as f32, *p as f32));
+            let extension = BakedOcclusion { contact: bevy::math::Vec4::new(contact, 0.0, across, page), lightmap: lightmap.map(|(h, _, _)| h) };
+            let extended = ExtendedMaterial { base: material, extension };
             MaterialHandle::Baked(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().add(extended))
         } else {
             MaterialHandle::Standard(world.resource_mut::<Assets<StandardMaterial>>().add(material))
@@ -131,11 +134,21 @@ impl MaterialHandle {
 /// A mesh's `primvars:ao` (its second uv set's x) and the look's contact occlusion on the ambient and environment light.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
-#[bindless(index_table(range(50..51), binding(100)))]
+#[bindless(index_table(range(50..53), binding(100)))]
 pub(crate) struct BakedOcclusion {
-    /// x: how much of the ambient a surface loses with something straight above it.
+    /// x: how much of the ambient a surface loses with something straight above it; z: the bake's atlas pages
+    /// across; w: texels on a side of a page.
     contact: bevy::math::Vec4,
+    /// The bake's atlas (`crate::bake`): a mesh instance tagged as baked (`BAKED_TAG`) takes its diffuse light from
+    /// it instead of the live lights.
+    #[texture(51)]
+    #[sampler(52)]
+    lightmap: Option<Handle<Image>>,
 }
+
+/// A mesh instance's `MeshTag` when it is baked: this bit, its page (bits 0..4), its texels' corner in that page
+/// (x in bits 4..16, y in bits 16..28) and its texels per uv as 2 to (bits 28..31 less 4) of its mesh's.
+pub(crate) const BAKED_TAG: u32 = 1 << 31;
 
 /// `BakedOcclusion` as its bindless slot holds it, so every material draws in one batch (a plain uniform made each its own).
 #[derive(Clone, Default, bevy::render::render_resource::ShaderType)]

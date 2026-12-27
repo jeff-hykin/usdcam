@@ -30,61 +30,99 @@ use crate::scene::Scene;
 /// Also the texture's mean radiance over the whole sphere (each row weighted by the solid angle it spans), the uniform
 /// ambient usdcam 0.1 lit every surface with.
 pub(crate) fn cubemap(world: &mut World, scene: &Scene) -> Option<Dome> {
-    let dome = scene.dome.as_ref()?;
-    let (file, dome_from_world) = dome.texture.as_ref()?;
-    let img = match image::open(file) {
-        Ok(img) => img.to_rgb32f(),
-        Err(e) => {
-            tracing::warn!(file, %e, "the dome's texture does not open; its radiance alone lights the stage");
-            return None;
+    let texture = SkyTexture::open(scene)?;
+    let look = |d: Vec3| texture.look(d);
+    // A face as many texels across as the latlong has per quarter turn.
+    let size = (texture.width / 4).clamp(16, 1024);
+    let sky = cube(size, &look, None);
+    let reflected = if texture.ground.is_some() { cube(size, &look, texture.ground) } else { sky.clone() };
+    let mut images = world.resource_mut::<Assets<Image>>();
+    Some(Dome { sky: images.add(sky), reflected: images.add(reflected), mean: texture.mean })
+}
+
+/// The dome's texture as radiance by direction (its RenderSettings' ground below the horizon when it names one),
+/// and its mean over the sphere.
+pub(crate) struct SkyTexture {
+    image: image::Rgb32FImage,
+    width: u32,
+    rotation: Mat3,
+    radiance: Vec3,
+    /// What lights a downward face: a ground of the look's albedo under this sky.
+    pub ground: Option<Vec3>,
+    pub mean: Vec3,
+}
+
+impl SkyTexture {
+    /// The stage's dome texture, None without a textured dome or when it does not open.
+    pub(crate) fn open(scene: &Scene) -> Option<SkyTexture> {
+        let dome = scene.dome.as_ref()?;
+        let (file, dome_from_world) = dome.texture.as_ref()?;
+        let image = match image::open(file) {
+            Ok(img) => img.to_rgb32f(),
+            Err(e) => {
+                tracing::warn!(file, %e, "the dome's texture does not open; its radiance alone lights the stage");
+                return None;
+            }
+        };
+        let (w, h) = image.dimensions();
+        let mut texture = SkyTexture {
+            image,
+            width: w,
+            rotation: Mat3::from_cols_array(&dome_from_world.to_cols_array()),
+            radiance: Vec3::from_array(dome.radiance.to_array()),
+            ground: None,
+            mean: Vec3::ZERO,
+        };
+        let mut sphere = Vec3::ZERO;
+        let mut solid = 0.0;
+        for y in 0..h {
+            let weight = ((y as f32 + 0.5) / h as f32 * std::f32::consts::PI).sin();
+            for x in 0..w {
+                let p = texture.image.get_pixel(x, y);
+                sphere += Vec3::new(p[0], p[1], p[2]) * weight;
+            }
+            solid += weight * w as f32;
         }
-    };
-    let (w, h) = img.dimensions();
-    let radiance = Vec3::from_array(dome.radiance.to_array());
-    let rotation = Mat3::from_cols_array(&dome_from_world.to_cols_array());
-    let look = |d: Vec3| -> Vec3 {
-        let v = rotation * d;
+        texture.mean = texture.radiance * sphere / solid.max(1e-6);
+        let albedo = scene.grade.ground_albedo.map(|a| Vec3::from_array(a.to_array()));
+        texture.ground = albedo.map(|albedo| {
+            // The sky's cosine-weighted mean over the upper hemisphere (what lights a ground facing up), on a grid fine
+            // enough for the texture's own resolution.
+            let (rings, around) = ((h / 4).max(16), (w / 4).max(32));
+            let (mut sum, mut weight) = (Vec3::ZERO, 0.0);
+            for j in 0..rings {
+                for i in 0..around {
+                    let theta = (j as f32 + 0.5) / rings as f32 * std::f32::consts::FRAC_PI_2;
+                    let phi = (i as f32 + 0.5) / around as f32 * std::f32::consts::TAU;
+                    let d = Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos());
+                    let wgt = theta.cos() * theta.sin();
+                    sum += texture.look(d) * wgt;
+                    weight += wgt;
+                }
+            }
+            albedo * sum / weight.max(1e-6)
+        });
+        Some(texture)
+    }
+
+    /// The texture's radiance from direction `d` (z up).
+    pub(crate) fn look(&self, d: Vec3) -> Vec3 {
+        let (w, h) = self.image.dimensions();
+        let v = self.rotation * d;
         let u = (v.z.atan2(v.x) + 0.5 * std::f32::consts::PI) / std::f32::consts::TAU;
         let t = v.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
         let (x, y) = ((u.rem_euclid(1.0) * w as f32) as u32 % w, ((t * h as f32) as u32).min(h - 1));
-        let p = img.get_pixel(x, y);
-        radiance * Vec3::new(p[0], p[1], p[2])
-    };
-    let mut sphere = Vec3::ZERO;
-    let mut solid = 0.0;
-    for y in 0..h {
-        let weight = ((y as f32 + 0.5) / h as f32 * std::f32::consts::PI).sin();
-        for x in 0..w {
-            let p = img.get_pixel(x, y);
-            sphere += Vec3::new(p[0], p[1], p[2]) * weight;
-        }
-        solid += weight * w as f32;
+        let p = self.image.get_pixel(x, y);
+        self.radiance * Vec3::new(p[0], p[1], p[2])
     }
-    let mean = radiance * sphere / solid.max(1e-6);
-    let albedo = scene.grade.ground_albedo.map(|a| Vec3::from_array(a.to_array()));
-    let ground = albedo.map(|albedo| {
-        // The sky's cosine-weighted mean over the upper hemisphere (what lights a ground facing up), on a grid fine
-        // enough for the texture's own resolution.
-        let (rings, around) = ((h / 4).max(16), (w / 4).max(32));
-        let (mut sum, mut weight) = (Vec3::ZERO, 0.0);
-        for j in 0..rings {
-            for i in 0..around {
-                let theta = (j as f32 + 0.5) / rings as f32 * std::f32::consts::FRAC_PI_2;
-                let phi = (i as f32 + 0.5) / around as f32 * std::f32::consts::TAU;
-                let d = Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos());
-                let wgt = theta.cos() * theta.sin();
-                sum += look(d) * wgt;
-                weight += wgt;
-            }
+
+    /// What surfaces see from `d`: the texture, or the ground below the horizon when the look names one.
+    pub(crate) fn reflected(&self, d: Vec3) -> Vec3 {
+        match self.ground {
+            Some(g) if d.z < 0.0 => g,
+            _ => self.look(d),
         }
-        albedo * sum / weight.max(1e-6)
-    });
-    // A face as many texels across as the latlong has per quarter turn.
-    let size = (w / 4).clamp(16, 1024);
-    let sky = cube(size, &look, None);
-    let reflected = if ground.is_some() { cube(size, &look, ground) } else { sky.clone() };
-    let mut images = world.resource_mut::<Assets<Image>>();
-    Some(Dome { sky: images.add(sky), reflected: images.add(reflected), mean })
+    }
 }
 
 /// The skybox (the texture all round) and what surfaces reflect (the ground below the horizon when there is one), and the texture's mean radiance over the sphere.
