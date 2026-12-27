@@ -30,9 +30,9 @@ fn stage() -> (Scene, Lamp) {
     let lamp = Lamp { position: Vec3::new(0., 0., 6.), axis: Vec3::NEG_Z, intensity: Vec3::splat(36.0), omni: false, cone: 80f32.to_radians().cos(), softness: 0.0 };
     let scene = Scene {
         materials: Vec::new(),
-        parts: vec![Part { body: None, material: 0, vertices: ground }],
+        parts: vec![Part { body: None, material: 0, vertices: ground, prims: Vec::new() }],
         meshes: vec![Mesh { vertices: unit_box(), low: Vec3::ZERO, high: Vec3::ONE }],
-        placements: vec![Placement { mesh: 0, material: 0, body: None, transform: Mat4::from_scale_rotation_translation(Vec3::new(2., 2., 2.), Default::default(), Vec3::new(4., -1., 0.)), lod: None }],
+        placements: vec![Placement { mesh: 0, material: 0, body: None, transform: Mat4::from_scale_rotation_translation(Vec3::new(2., 2., 2.), Default::default(), Vec3::new(4., -1., 0.)), lod: None, prim: String::new() }],
         lods: Vec::new(),
         sun: None,
         dome: None,

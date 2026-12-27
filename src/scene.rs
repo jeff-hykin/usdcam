@@ -162,6 +162,9 @@ pub struct Placement {
     pub transform: glam::Mat4,
     /// Its level of detail: the group (a prim with a `lod` variant set) and the level, 0 the most detailed.
     pub lod: Option<(u32, u8)>,
+    /// The gprim it draws, by path (what a bake written back into the stage is authored on).
+    #[serde(default)]
+    pub prim: String,
 }
 
 /// A prim with a `lod` variant set: each of its variants is a level, drawn by how large the prim looks.
@@ -183,6 +186,8 @@ pub struct Part {
     pub body: Option<usize>,
     pub material: usize,
     pub vertices: Vec<Vertex>,
+    /// The gprims its vertices came from, in order: each one's path and how many vertices it gave.
+    pub prims: Vec<(String, u32)>,
 }
 
 /// A sun: light travelling along `direction`, a Lambert surface facing it lit `irradiance` (MuJoCo's diffuse).
@@ -1570,6 +1575,7 @@ impl Gather {
             body,
             transform: frame.as_mat4(),
             lod,
+            prim: prim.path().to_string(),
         });
         Ok(())
     }
@@ -1649,7 +1655,7 @@ impl Gather {
         for p in &placements {
             uses[p.mesh] += 1;
         }
-        let mut grouped: HashMap<(Option<usize>, usize), Vec<Vertex>> = HashMap::new();
+        let mut grouped: HashMap<(Option<usize>, usize), (Vec<Vertex>, Vec<(String, u32)>)> = HashMap::new();
         let mut kept = Vec::new();
         for p in placements {
             if uses[p.mesh] > 1 || p.lod.is_some() {
@@ -1658,7 +1664,8 @@ impl Gather {
             }
             let frame = p.transform.as_dmat4();
             let normals = frame.inverse().transpose();
-            let out = grouped.entry((p.body, p.material)).or_default();
+            let (out, prims) = grouped.entry((p.body, p.material)).or_default();
+            prims.push((p.prim.clone(), meshes[p.mesh].vertices.len() as u32));
             for vertex in &meshes[p.mesh].vertices {
                 out.push(Vertex {
                     position: frame
@@ -1677,7 +1684,7 @@ impl Gather {
         }
         let mut parts: Vec<Part> = grouped
             .into_iter()
-            .map(|((body, material), vertices)| Part { body, material, vertices })
+            .map(|((body, material), (vertices, prims))| Part { body, material, vertices, prims })
             .collect();
         parts.sort_by_key(|p| (p.body, p.material));
         // Only meshes still placed are kept, renumbered.
