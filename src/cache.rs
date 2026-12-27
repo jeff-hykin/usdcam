@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placement, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM11";
+const MAGIC: &[u8; 8] = b"USDCAM12";
 
 /// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another.
 const DEFAULT_MAX_BYTES: u64 = 3_000_000_000;
@@ -65,6 +65,8 @@ struct Header {
     /// Per splat cloud: its splats, harmonics degree, world transform (columns) and the .ply it is read back from (None: its data follows the vertices).
     #[serde(default)]
     splats: Vec<(usize, u32, [f32; 16], Option<String>)>,
+    /// `Scene::shadowless`.
+    shadowless: Vec<String>,
 }
 
 fn file_for(
@@ -154,6 +156,7 @@ fn read(file: &Path) -> Option<Scene> {
         let _ = handle.set_modified(std::time::SystemTime::now());
     }
     Some(Scene {
+        shadowless: header.shadowless.into_iter().collect(),
         materials: header.materials,
         parts,
         meshes,
@@ -198,6 +201,7 @@ fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
             .map(|l| stamp(l).map(|(size, modified)| (l.clone(), size, modified)))
             .collect::<Option<_>>()
             .ok_or("a layer has no file to stamp")?,
+        shadowless: scene.shadowless.iter().cloned().collect(),
         materials: scene.materials.clone(),
         parts: indexed
             .iter()

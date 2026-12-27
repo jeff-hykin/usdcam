@@ -118,7 +118,7 @@ impl MaterialHandle {
         if baked || contact > 0.0 || lightmap.is_some() {
             let (across, page) = lightmap.map_or((0.0, 0.0), |l| (l.across as f32, l.page as f32));
             let extension = BakedOcclusion {
-                contact: bevy::math::Vec4::new(contact, 0.0, across, page),
+                contact: bevy::math::Vec4::new(contact, lightmap.map_or(0.0, |l| l.shadow_range), across, page),
                 lightmap: lightmap.map(|l| l.atlas.clone()),
                 slots: lightmap.map(|l| l.slots.clone()),
                 more_slots: lightmap.map(|l| l.more_slots.clone()),
@@ -150,8 +150,8 @@ impl MaterialHandle {
 #[data(50, BakedOcclusionUniform, binding_array(101))]
 #[bindless(index_table(range(50..57), binding(100)))]
 pub(crate) struct BakedOcclusion {
-    /// x: how much of the ambient a surface loses with something straight above it; z: the bake's atlas pages
-    /// across; w: texels on a side of a page.
+    /// x: how much of the ambient a surface loses with something straight above it; y: how far a lamp's live shadow
+    /// reaches (`Lightmap::shadow_range`); z: the bake's atlas pages across; w: texels on a side of a page.
     contact: bevy::math::Vec4,
     /// The bake's atlas (`crate::bake`): a mesh instance tagged as baked (`BAKED_TAG`) takes its diffuse light from
     /// it instead of the live lights.
@@ -181,6 +181,8 @@ pub(crate) struct Lightmap {
     pub(crate) page: u32,
     /// Three per lamp a slot can name (`bake::SLOT_LAMPS`), as `lamp_entry` lays them out.
     pub(crate) lamps: Vec<bevy::math::Vec4>,
+    /// How far from a lamp its live shadow reaches (look `lampShadowRange`); the bake's shadow beyond.
+    pub(crate) shadow_range: f32,
 }
 
 /// Vec4s in the lamp table, three per lamp.

@@ -284,7 +284,8 @@ pub struct Night {
     /// `spotShadowSize`: texels on a side of a spot lamp's shadow map. Its one view spans the whole cone (a street
     /// lamp's is about 145 degrees), so it takes more texels than a point lamp's 90-degree faces for as sharp a shadow.
     pub spot_shadow_size: u32,
-    /// Legacy `lampShadowRange`, retained for API/cache compatibility; no longer clamps lamp ranges.
+    /// `lampShadowRange`: in a baked stage, how far from a lamp casting a live shadow that shadow reaches, meters (only
+    /// what lies within casts it; the bake's shadow beyond, where the lamp is dim). It does not clamp lamp ranges.
     pub lamp_shadow_range: f32,
     /// `bloom`: how much of the light above the threshold spreads around it (0: none).
     pub bloom: f32,
@@ -376,6 +377,8 @@ pub struct Scene {
     pub grade: Grade,
     /// The world's bounds over every drawn part, at rest.
     pub bounds: (Vec3, Vec3),
+    /// The gprims that cast no shadow (`primvars:doNotCastShadows`, on them or a prim above), by path.
+    pub shadowless: std::collections::HashSet<String>,
     /// Gaussian splat clouds: `ParticleField3DGaussianSplat` prims, and prims whose `usdcam:splats` names a 3DGS .ply.
     pub splats: Vec<crate::splat::SplatCloud>,
 }
@@ -491,6 +494,7 @@ impl Scene {
             (low.min(Vec3::from(*p)), high.max(Vec3::from(*p)))
         });
         Ok(Scene {
+            shadowless: Default::default(),
             materials: Vec::new(),
             parts: Vec::new(),
             meshes: Vec::new(),
@@ -1503,6 +1507,7 @@ struct Gather {
     keys: HashMap<String, Option<usize>>,
     meshes: Vec<Mesh>,
     placements: Vec<Placement>,
+    shadowless: std::collections::HashSet<String>,
 }
 
 impl Gather {
@@ -1590,6 +1595,17 @@ impl Gather {
             Some(m) => m,
             None => cx.materials.of(prim),
         };
+        // A primvar holds for the prims below it unless one of them authors its own.
+        let mut at = Some(prim.clone());
+        while let Some(here) = at {
+            if let Some(no) = flag(&here, "primvars:doNotCastShadows") {
+                if no {
+                    self.shadowless.insert(prim.path().to_string());
+                }
+                break;
+            }
+            at = here.parent();
+        }
         self.placements.push(Placement {
             mesh,
             material,
@@ -2104,6 +2120,7 @@ pub fn load_with_layers(
         .iter()
         .map(|(_, selected, names)| names.iter().position(|n| n == selected).unwrap_or(0) as u8)
         .collect();
+    let shadowless = std::mem::take(&mut gather.shadowless);
     let (parts, meshes, placements, mut lods) = gather.finish(&authored, &mut low, &mut high);
     // A lod prim's authored extentsHint sizes it in place of its own geometry: the parts of one model on bodies of
     // their own (a walker's limbs) that each hint the whole model's extent change level together.
@@ -2201,6 +2218,7 @@ pub fn load_with_layers(
         .collect();
     Ok((
         Scene {
+            shadowless,
             materials: materials.list,
             parts,
             meshes,

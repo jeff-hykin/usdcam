@@ -645,7 +645,7 @@ pub(crate) fn build(
         let (slots, more_slots) = (slot_image(0), slot_image(4));
         let lamps = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
         let mut images = world.resource_mut::<Assets<Image>>();
-        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slots), more_slots: images.add(more_slots), across, page: size, lamps }
+        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slots), more_slots: images.add(more_slots), across, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range }
     });
     // A baked instance's tag: its page and its texels' corner there (see `render::BAKED_TAG`).
     let page_size = baked.as_ref().map_or(1, |b| b.page_size) as f32;
@@ -671,6 +671,9 @@ pub(crate) fn build(
                 continue;
             }
             let tiles = baked.as_ref().map_or(&[][..], |b| &b.parts[i][..]);
+            // Per triangle: whether its gprim casts no shadow (`Scene::shadowless`).
+            let shadowless: Vec<bool> = part.prims.iter().flat_map(|(path, n)| std::iter::repeat_n(scene.shadowless.contains(path), *n as usize / 3)).collect();
+            let casts = |mut triangles: &mut dyn Iterator<Item = usize>| Iterator::any(&mut triangles, |t| !shadowless.get(t).copied().unwrap_or(false));
             let mut covered = vec![false; part.vertices.len() / 3];
             for tile in tiles {
                 let soup: Vec<Vertex> = tile.triangles.iter().flat_map(|&t| part.vertices[3 * t as usize..3 * t as usize + 3].iter().copied()).collect();
@@ -678,13 +681,17 @@ pub(crate) fn build(
                     covered[t as usize] = true;
                 }
                 let mesh = mesh_of(&soup, m.normal_map.is_some(), m.vertex_color, Some(&in_texels(&tile.uvs, &tile.slot)));
-                part_meshes.push((assets.add(mesh), part.material, part.body, false, i, Some(tile.slot)));
+                let corners: Vec<[f32; 3]> = soup.iter().map(|v| v.position).collect();
+                let tile_casts = casts(&mut tile.triangles.iter().map(|&t| t as usize));
+                part_meshes.push((assets.add(mesh), part.material, part.body, false, corners, Some(tile.slot), tile_casts));
             }
             let rest: Vec<Vertex> = part.vertices.chunks_exact(3).zip(&covered).filter(|(_, c)| !**c).flat_map(|(t, _)| t.iter().copied()).collect();
             if !rest.is_empty() {
                 let mesh = mesh_of(&rest, m.normal_map.is_some(), m.vertex_color, None);
                 let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
-                part_meshes.push((assets.add(mesh), part.material, part.body, ao, i, None));
+                let corners: Vec<[f32; 3]> = rest.iter().map(|v| v.position).collect();
+                let rest_casts = casts(&mut covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t));
+                part_meshes.push((assets.add(mesh), part.material, part.body, ao, corners, None, rest_casts));
             }
         }
     }
@@ -718,8 +725,11 @@ pub(crate) fn build(
         }
         let mut layers = RenderLayers::layer(STILL_LAYER);
         let (center, radius) = bounding_sphere(positions, transform);
+        // Baked, a lamp's live shadow reaches lampShadowRange from it (the bake's shadow beyond): only what lies
+        // within casts it.
+        let range = if baked.is_some() { options.grade.night.lamp_shadow_range } else { f32::INFINITY };
         for (i, l) in scene.lamps.iter().enumerate() {
-            if reaches[i] > 0.0 && lit_by(l, reaches[i], center, radius) {
+            if reaches[i] > 0.0 && lit_by(l, reaches[i], center, radius) && center.distance(l.position) - radius < range {
                 layers = layers.with(LAMP_LAYERS + i);
             }
         }
@@ -728,19 +738,20 @@ pub(crate) fn build(
     // A still mesh casts no shadow at all when no light it could shadow draws one (no shadowed sun, shadowless lamps):
     // Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
     let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows)) || (lamps_on && options.grade.night.lamp_shadows > 0);
-    for (mesh, material, body, ao, index, slot) in part_meshes {
+    for (mesh, material, body, ao, corners, slot, casts) in part_meshes {
         let handle = materials.get(world, material, ao, carried_by(body).is_none());
         let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
         handle.insert(&mut e);
         if let Some(b) = carried_by(body) {
             carried.push(Carried { body: b, entity: e.id(), local: Mat4::IDENTITY });
         } else {
-            if let Some(layers) = still_layers(&mut scene.parts[index].vertices.iter().map(|v| v.position), glam::Mat4::IDENTITY) {
+            // Sized by its own triangles (a baked tile's ~32 m), not its whole part's, which can span the street.
+            if let Some(layers) = still_layers(&mut corners.into_iter(), glam::Mat4::IDENTITY) {
                 e.insert(layers);
             }
-            if !still_casts {
-                // Nothing it would shadow draws a shadow: not a caster, and culled to the cameras on the GPU (Bevy's
-                // GPU preprocessing), instead of tested on the CPU against every view each frame.
+            if !still_casts || !casts {
+                // Nothing it would shadow draws a shadow, or it casts none: not a caster, and culled to the cameras on
+                // the GPU (Bevy's GPU preprocessing), instead of tested on the CPU against every view each frame.
                 e.insert((NotShadowCaster, NoCpuCulling));
             }
             if let Some(slot) = &slot {
@@ -769,9 +780,9 @@ pub(crate) fn build(
             if let Some(layers) = still_layers(&mut scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform) {
                 e.insert(layers);
             }
-            if !still_casts {
-                // Nothing it would shadow draws a shadow: not a caster, and culled to the cameras on the GPU (Bevy's
-                // GPU preprocessing), instead of tested on the CPU against every view each frame.
+            if !still_casts || scene.shadowless.contains(&p.prim) {
+                // Nothing it would shadow draws a shadow, or it casts none: not a caster, and culled to the cameras on
+                // the GPU (Bevy's GPU preprocessing), instead of tested on the CPU against every view each frame.
                 e.insert((NotShadowCaster, NoCpuCulling));
             }
             if let (Some(slot), Some(_)) = (slot, &shared_lit[p.mesh]) {
@@ -968,6 +979,7 @@ mod tests {
     #[test]
     fn a_splat_is_lit_by_the_lamp_it_stands_under() {
         let scene = Scene {
+            shadowless: Default::default(),
             materials: Vec::new(),
             parts: Vec::new(),
             meshes: Vec::new(),

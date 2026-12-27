@@ -269,7 +269,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 let window = pow(clamp(1.0 - (d2 / reach2) * (d2 / reach2), 0.0, 1.0), 2.0);
                 let shaped = lamp_shaping(dot(-toward, aim.xyz), aim.w, place.w) * window;
                 var share = shares[j];
-                if power.w < 0.0 {
+                // Its live shadow within its shadow range (only what lies there casts it), the bake's beyond.
+                @if(BINDLESS)
+                let shadow_range = occlusion_array[occlusion_indices[slot2].material].contact.y;
+                @if(!BINDLESS)
+                let shadow_range = occlusion_uniform.contact.y;
+                if power.w < 0.0 && d2 < shadow_range * shadow_range {
                     share = covered[j] * live_shadow(place.xyz, pbr_input.world_position, normalize(pbr_input.world_normal), pbr_input.frag_coord, pbr_input.is_orthographic);
                 }
                 lamp_light += power.xyz * (share * shaped * max(dot(pbr_input.N, toward), 0.0) / d2);

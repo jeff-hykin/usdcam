@@ -29,6 +29,7 @@ fn stage() -> (Scene, Lamp) {
     let ground = quad(Vec3::new(-10., -10., 0.), Vec3::new(10., -10., 0.), Vec3::new(10., 10., 0.), Vec3::new(-10., 10., 0.));
     let lamp = Lamp { position: Vec3::new(0., 0., 6.), axis: Vec3::NEG_Z, intensity: Vec3::splat(36.0), omni: false, cone: 80f32.to_radians().cos(), softness: 0.0 };
     let scene = Scene {
+        shadowless: Default::default(),
         materials: Vec::new(),
         parts: vec![Part { body: None, material: 0, vertices: ground, prims: Vec::new() }],
         meshes: vec![Mesh { vertices: unit_box(), low: Vec3::ZERO, high: Vec3::ONE }],
