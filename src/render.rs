@@ -107,15 +107,21 @@ pub enum Format {
 pub(crate) enum MaterialHandle {
     Standard(Handle<StandardMaterial>),
     Baked(Handle<ExtendedMaterial<StandardMaterial, BakedOcclusion>>),
+    Still(Handle<ExtendedMaterial<StandardMaterial, StillOcclusion>>),
 }
 
 impl MaterialHandle {
     /// `contact`: how much of the ambient a surface loses with something straight above it (0: none).
     /// `lightmap`: the bake's atlas, its pages across and a page's texels on a side.
-    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32, lightmap: Option<(Handle<Image>, u32, u32)>) -> MaterialHandle {
+    /// `still`: on a mesh that never moves in a baked stage, kept out of the depth prepass (see `StillOcclusion`).
+    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32, lightmap: Option<(Handle<Image>, u32, u32)>, still: bool) -> MaterialHandle {
         if baked || contact > 0.0 || lightmap.is_some() {
             let (across, page) = lightmap.as_ref().map_or((0.0, 0.0), |(_, a, p)| (*a as f32, *p as f32));
             let extension = BakedOcclusion { contact: bevy::math::Vec4::new(contact, 0.0, across, page), lightmap: lightmap.map(|(h, _, _)| h) };
+            if still {
+                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact: extension.contact, lightmap: extension.lightmap } };
+                return MaterialHandle::Still(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().add(extended));
+            }
             let extended = ExtendedMaterial { base: material, extension };
             MaterialHandle::Baked(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().add(extended))
         } else {
@@ -127,6 +133,7 @@ impl MaterialHandle {
         match self {
             MaterialHandle::Standard(h) => entity.insert(MeshMaterial3d(h.clone())),
             MaterialHandle::Baked(h) => entity.insert(MeshMaterial3d(h.clone())),
+            MaterialHandle::Still(h) => entity.insert(MeshMaterial3d(h.clone())),
         };
     }
 }
@@ -169,6 +176,39 @@ impl MaterialExtension for BakedOcclusion {
 
     fn deferred_fragment_shader() -> ShaderRef {
         Self::fragment_shader()
+    }
+}
+
+/// `BakedOcclusion` on a mesh that never moves in a baked stage: drawn without a depth prepass. The prepass is only
+/// read by the contact ray (`shaders/baked_ao.wesl`), and what a still mesh would hold there the bake already
+/// shades (its sky rays see every still occluder): only moving meshes, whose occlusion the bake cannot hold, are in it.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[data(50, BakedOcclusionUniform, binding_array(101))]
+#[bindless(index_table(range(50..53), binding(100)))]
+pub(crate) struct StillOcclusion {
+    contact: bevy::math::Vec4,
+    #[texture(51)]
+    #[sampler(52)]
+    lightmap: Option<Handle<Image>>,
+}
+
+impl From<&StillOcclusion> for BakedOcclusionUniform {
+    fn from(value: &StillOcclusion) -> Self {
+        Self { contact: value.contact }
+    }
+}
+
+impl MaterialExtension for StillOcclusion {
+    fn fragment_shader() -> ShaderRef {
+        BakedOcclusion::fragment_shader()
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        BakedOcclusion::fragment_shader()
+    }
+
+    fn enable_prepass() -> bool {
+        false
     }
 }
 
@@ -268,6 +308,7 @@ fn headless() -> Result<SubApps, String> {
     );
     bevy::asset::embedded_asset!(app, "shaders/baked_ao.wesl");
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusion>>::default());
+    app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, StillOcclusion>>::default());
     crate::gaussians::add(&mut app);
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();

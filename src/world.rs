@@ -448,16 +448,18 @@ struct Materials {
     standards: Vec<StandardMaterial>,
     /// The look's contact occlusion (0: none).
     contact: f32,
-    made: HashMap<(usize, bool), crate::render::MaterialHandle>,
+    made: HashMap<(usize, bool, bool), crate::render::MaterialHandle>,
     /// The bake's atlas, its pages across and a page's texels on a side (None without a bake).
     lightmap: Option<(Handle<Image>, u32, u32)>,
 }
 
 impl Materials {
-    fn get(&mut self, world: &mut World, index: usize, baked: bool) -> crate::render::MaterialHandle {
+    /// `still`: for a mesh that never moves in a baked stage (no depth prepass, see `render::StillOcclusion`).
+    fn get(&mut self, world: &mut World, index: usize, baked: bool, still: bool) -> crate::render::MaterialHandle {
+        let still = still && self.lightmap.is_some();
         self.made
-            .entry((index, baked))
-            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked, self.contact, self.lightmap.clone()))
+            .entry((index, baked, still))
+            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked, self.contact, self.lightmap.clone(), still))
             .clone()
     }
 }
@@ -691,7 +693,7 @@ pub(crate) fn build(
     let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows))
         || (lamps_on && options.grade.night.lamp_shadows > 0 && baked.is_none());
     for (mesh, material, body, ao, index, slot) in part_meshes {
-        let handle = materials.get(world, material, ao);
+        let handle = materials.get(world, material, ao, carried_by(body).is_none());
         let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
         handle.insert(&mut e);
         if let Some(b) = carried_by(body) {
@@ -720,7 +722,7 @@ pub(crate) fn build(
             (Some(_), Some(lit)) => (lit.clone(), false),
             _ => shared[p.mesh].clone(),
         };
-        let handle = materials.get(world, p.material, ao);
+        let handle = materials.get(world, p.material, ao, carried_by(p.body).is_none());
         let mut e = world.spawn((Mesh3d(mesh), Transform::from_matrix(local)));
         handle.insert(&mut e);
         if let Some(b) = carried_by(p.body) {
