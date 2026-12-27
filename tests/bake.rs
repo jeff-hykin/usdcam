@@ -183,3 +183,22 @@ fn a_cone_lamp_shapes_light_as_a_blender_spot() {
         }
     }
 }
+
+#[test]
+fn the_marks_say_which_prims_the_bake_holds() {
+    let (mut scene, lamp) = stage();
+    let triangles = scene.parts[0].vertices.len() as u32;
+    scene.parts[0].prims = vec![("/World/ground".into(), triangles)];
+    scene.placements[0].prim = "/World/box".into();
+    let sky = |_: Vec3| Vec3::ONE;
+    let settings = Settings { texels_per_meter: 4.0, page_size: 256, sky_rays: 1, lamp_near: 0.1 };
+    let baked = bake(&scene, &|_| true, &Light { lamps: std::slice::from_ref(&lamp), sky: &sky }, &settings);
+    let marks = usdcam::bake::baked_prims(&scene, &baked);
+    assert_eq!(marks["/World/ground"], (triangles / 3, triangles / 3));
+    assert_eq!(marks["/World/box"].1, 12);
+    let layer = usdcam::bake::marks_usda(&scene, &baked, 7, &settings, std::slice::from_ref(&lamp));
+    assert!(layer.contains("over \"World\""), "{layer}");
+    assert!(layer.contains("over \"ground\""), "{layer}");
+    assert!(layer.contains("custom bool dimos:bake:baked = 1"), "{layer}");
+    assert!(layer.contains("dimos:bake:sourceHash = \"0000000000000007\""), "{layer}");
+}

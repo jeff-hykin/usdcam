@@ -578,6 +578,12 @@ pub(crate) fn build(
         let light = crate::bake::Light { lamps, sky: &sky };
         let key = crate::bake::key(scene, &still, &light, &settings);
         let baked = crate::cache::baked(key, || crate::bake::bake(scene, &still, &light, &settings));
+        // USDCAM_BAKE_USDA=<file>: the bake's marks as a layer to sublayer over the stage (`bake::marks_usda`).
+        if let Some(file) = std::env::var_os("USDCAM_BAKE_USDA") {
+            if let Err(error) = std::fs::write(&file, crate::bake::marks_usda(scene, &baked, key, &settings, lamps)) {
+                tracing::warn!(%error, "the bake's marks could not be written");
+            }
+        }
         tracing::info!(seconds = started.elapsed().as_secs_f64(), pages = baked.pages.len(), "baked the still geometry's light");
         baked
     });

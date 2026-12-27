@@ -808,3 +808,90 @@ fn dilate(lit: &mut [[f32; 4]], w: u32, h: u32) {
         }
     }
 }
+
+/// Per gprim (by path): how many of its triangles the bake holds and how many it has. A placement's triangles are
+/// all baked or none; a part's are baked tile by tile (a triangle longer than a tile stays live).
+pub fn baked_prims(scene: &Scene, baked: &Baked) -> std::collections::BTreeMap<String, (u32, u32)> {
+    let mut prims: std::collections::BTreeMap<String, (u32, u32)> = std::collections::BTreeMap::new();
+    for (p, slot) in scene.placements.iter().zip(&baked.placements) {
+        if p.prim.is_empty() {
+            continue;
+        }
+        let triangles = (scene.meshes[p.mesh].vertices.len() / 3) as u32;
+        let entry = prims.entry(p.prim.clone()).or_default();
+        entry.0 += if slot.is_some() { triangles } else { 0 };
+        entry.1 += triangles;
+    }
+    for (part, tiles) in scene.parts.iter().zip(&baked.parts) {
+        // Each gprim's triangles in the part: a run of them, in the order the part took them.
+        let mut owner: Vec<usize> = Vec::with_capacity(part.vertices.len() / 3);
+        for (index, (_, vertices)) in part.prims.iter().enumerate() {
+            owner.extend(std::iter::repeat_n(index, (vertices / 3) as usize));
+        }
+        let mut done = vec![0u32; part.prims.len()];
+        for tile in tiles {
+            for &t in &tile.triangles {
+                if let Some(&o) = owner.get(t as usize) {
+                    done[o] += 1;
+                }
+            }
+        }
+        for ((prim, vertices), done) in part.prims.iter().zip(done) {
+            let entry = prims.entry(prim.clone()).or_default();
+            entry.0 += done;
+            entry.1 += vertices / 3;
+        }
+    }
+    prims
+}
+
+/// A USD layer to sublayer over the stage, marking what the bake holds: on each gprim `dimos:bake:baked` (all its
+/// triangles baked), `dimos:bake:bakedTriangles` and `dimos:bake:triangles`; on the root prim what it was made from
+/// (`dimos:bake:sourceHash` from `key`, `dimos:bake:version`, `dimos:bake:texelsPerMeter`, `dimos:bake:skyRays`,
+/// `dimos:bake:lamps` as positions). A prim reached through a variant selection is left out (an `over` cannot name it).
+pub fn marks_usda(scene: &Scene, baked: &Baked, key: u64, settings: &Settings, lamps: &[Lamp]) -> String {
+    #[derive(Default)]
+    struct Node {
+        children: std::collections::BTreeMap<String, Node>,
+        marks: Option<(u32, u32)>,
+    }
+    let mut root = Node::default();
+    for (path, counts) in baked_prims(scene, baked) {
+        if path.contains('{') {
+            continue;
+        }
+        let mut node = &mut root;
+        for name in path.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
+            node = node.children.entry(name.to_string()).or_default();
+        }
+        node.marks = Some(counts);
+    }
+    fn write(out: &mut String, name: &str, node: &Node, depth: usize, root_attrs: &str) {
+        let pad = "    ".repeat(depth);
+        out.push_str(&format!("{pad}over \"{name}\"\n{pad}{{\n"));
+        if depth == 0 {
+            out.push_str(root_attrs);
+        }
+        if let Some((done, total)) = node.marks {
+            out.push_str(&format!("{pad}    custom bool dimos:bake:baked = {}\n", u8::from(done == total && total > 0)));
+            out.push_str(&format!("{pad}    custom int dimos:bake:bakedTriangles = {done}\n"));
+            out.push_str(&format!("{pad}    custom int dimos:bake:triangles = {total}\n"));
+        }
+        for (child, n) in &node.children {
+            write(out, child, n, depth + 1, root_attrs);
+        }
+        out.push_str(&format!("{pad}}}\n"));
+    }
+    let lamps_list: Vec<String> = lamps.iter().map(|l| format!("({}, {}, {})", l.position.x, l.position.y, l.position.z)).collect();
+    let root_attrs = format!(
+        "    custom string dimos:bake:sourceHash = \"{key:016x}\"\n    custom int dimos:bake:version = {VERSION}\n    custom float dimos:bake:texelsPerMeter = {}\n    custom int dimos:bake:skyRays = {}\n    custom point3f[] dimos:bake:lamps = [{}]\n",
+        settings.texels_per_meter,
+        settings.sky_rays,
+        lamps_list.join(", ")
+    );
+    let mut out = String::from("#usda 1.0\n(\n    doc = \"usdcam's bake of this stage: which gprims' light it holds (dimos:bake:*), and what it was made from.\"\n)\n\n");
+    for (name, node) in &root.children {
+        write(&mut out, name, node, 0, &root_attrs);
+    }
+    out
+}
