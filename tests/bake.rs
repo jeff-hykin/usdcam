@@ -103,9 +103,9 @@ fn a_lamp_lights_the_ground_and_the_box_shadows_it() {
     // Straight under it: I / d^2.
     let under = ground_light(&baked, &scene, Vec3::new(0.0, 0.0, 0.0));
     assert!((under.x - 1.0).abs() < 0.05, "under the lamp {under}");
-    // 3 m out on the open side: I cos / d^2, and a one-sided lamp's own cos off its axis (the same angle here).
+    // 3 m out on the open side, well inside the cone (Blender's spot: full intensity there): I cos / d^2.
     let open = ground_light(&baked, &scene, Vec3::new(-3.0, 0.0, 0.0));
-    let expected = 36.0 * (6.0 / 45f32.sqrt()).powi(2) / 45.0;
+    let expected = 36.0 * (6.0 / 45f32.sqrt()) / 45.0;
     assert!((open.x - expected).abs() < 0.05 * expected, "open ground {open} vs {expected}");
     // Behind the box (x 4..6, 2 m tall, from a lamp 6 m up): its shadow reaches from x = 6 to 9.
     let shadowed = ground_light(&baked, &scene, Vec3::new(7.5, 0.0, 0.0));
@@ -140,4 +140,46 @@ fn what_moves_is_not_baked() {
     // Nor does it shadow the ground: the live renderer casts what moves.
     let behind = ground_light(&baked, &scene, Vec3::new(7.5, 0.0, 0.0));
     assert!(behind.x > 0.05, "{behind}");
+}
+
+#[test]
+fn a_cone_lamp_shapes_light_as_a_blender_spot() {
+    // Cycles' spot mask (intern/cycles/kernel/light/spot.h): smoothstep((cos - cos_half) / ((1 - cos_half) blend)).
+    let cos_half = 60f32.to_radians().cos();
+    let blender = |cos: f32, blend: f32| {
+        let x = ((cos - cos_half) / ((1.0 - cos_half) * blend)).clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    for blend in [0.15f32, 0.5, 1.0] {
+        let mut lamp = Lamp { position: Vec3::new(0., 0., 10.), axis: Vec3::NEG_Z, intensity: Vec3::splat(100.0), omni: false, cone: cos_half, softness: blend };
+        // Ground in 5 m quads (a triangle longer than a tile is left to the live lights).
+        let ground: Vec<Vertex> = (0..12)
+            .flat_map(|k| {
+                let x = -30.0 + 5.0 * k as f32;
+                quad(Vec3::new(x, -1., 0.), Vec3::new(x + 5., -1., 0.), Vec3::new(x + 5., 1., 0.), Vec3::new(x, 1., 0.))
+            })
+            .collect();
+        let (mut scene, _) = stage();
+        scene.parts[0].vertices = ground;
+        scene.placements.clear();
+        scene.meshes.clear();
+        lamp.position = Vec3::new(0., 0., 10.);
+        let sky = |_: Vec3| Vec3::ZERO;
+        let settings = Settings { texels_per_meter: 4.0, page_size: 512, sky_rays: 1, lamp_near: 0.1 };
+        let baked = bake(&scene, &|_| true, &Light { lamps: std::slice::from_ref(&lamp), sky: &sky }, &settings);
+        let want = |x: f32| {
+            let d2 = Vec3::new(x, 0.0, 0.0).distance_squared(lamp.position);
+            let cos = 10.0 / d2.sqrt();
+            let range = (100.0f32 * 255.0 * 12.92).sqrt();
+            let window = (1.0 - (d2 / (range * range)).powi(2)).clamp(0.0, 1.0).powi(2);
+            100.0 * blender(cos, blend) * window * cos / d2
+        };
+        for x in [0.0f32, 8.0, 14.0, 16.0, 17.0, 20.0] {
+            let got = ground_light(&baked, &scene, Vec3::new(x, 0.0, 0.0)).x;
+            // The texel holding x is a quarter meter wide: Blender's light anywhere across it, give or take 2%.
+            let span: Vec<f32> = (0..=10).map(|k| want(x - 0.3 + 0.06 * k as f32)).collect();
+            let (low, high) = (span.iter().cloned().fold(f32::MAX, f32::min), span.iter().cloned().fold(0.0, f32::max));
+            assert!(got >= low * 0.98 - 1e-4 && got <= high * 1.02 + 1e-4, "blend {blend} x {x}: {got} not in {low}..{high}");
+        }
+    }
 }

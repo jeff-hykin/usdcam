@@ -193,7 +193,7 @@ pub struct Sun {
     pub shadows: bool,
 }
 
-/// A lamp (RectLight, DiskLight, SphereLight) as a point at its center: radiant intensity `intensity` along its axis, falling off as cos(angle) off it unless it shines every way.
+/// A lamp (RectLight, DiskLight, SphereLight) as a point at its center: radiant intensity `intensity` along its axis; off it, `world::lamp_shaping` (Blender's spot mask with a cone, cos(angle) without one) unless it shines every way.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Lamp {
     pub position: Vec3,

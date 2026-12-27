@@ -118,6 +118,7 @@ pub(crate) fn spawn(world: &mut World, scene: &Scene, light: impl Fn(glam::Vec3)
             // The sort key is distance squared's float bits: 24 of them keep 15 bits of mantissa (a tenth of a
             // millimeter at 10 m), as good an order as 32, in three radix passes instead of four.
             radix_sort_depth_bits: bevy_gaussian_splatting::gaussian::settings::RadixSortDepthBits::Bits24,
+            sort_mode: if std::env::var_os("USDCAM_DIAG_SPLAT_NOSORT").is_some() { bevy_gaussian_splatting::sort::SortMode::None } else { Default::default() },
             ..default()
         };
         world.spawn((PlanarGaussian3dHandle(handle.clone()), settings.clone(), transform));

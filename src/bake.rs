@@ -149,7 +149,7 @@ pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, 
 }
 
 /// Changes whenever this module's bake would differ for the same inputs.
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 
 /// A mesh's lightmap layout: its triangle soup's uv per vertex in its own meters, and the layout's size in meters.
 struct Layout {

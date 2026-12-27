@@ -69,24 +69,29 @@ pub(crate) struct Lamp {
 }
 
 /// A one-sided lamp's light by direction, for a point light's texture (Bevy's `SequenceHorizontal` cubemap: faces
-/// +x, -x, +y, -y, -z, +z side by side, each read as `pbr_lighting.wesl`'s `cubemap_uv` reads it): cos(angle) off the
-/// light's -z, times UsdLux shaping's cone (`cone` its half-angle's cosine, -1 none) with its outer `softness` fading,
-/// as usdcam 0.1 shaded a lamp.
+/// +x, -x, +y, -y, -z, +z side by side, each read as `pbr_lighting.wesl`'s `cubemap_uv` reads it): `lamp_shaping` off
+/// the light's -z (`cone` its half-angle's cosine, -1 none), as Blender shades the lamp.
 /// A lamp's reach: where a white surface facing it shows the darkest 8-bit code above black (1/255 of sRGB's range
 /// is 1/(255 * 12.92) linear); past that it changes no pixel.
 pub(crate) fn lamp_reach(peak: f32) -> f32 {
     if peak <= 0.0 { 0.0 } else { (peak * 255.0 * 12.92).sqrt() }
 }
 
-/// A one-sided lamp's share of its axis' light `off_axis` (the cosine) away from it: cos(angle), narrowed to its UsdLux cone.
+/// A one-sided lamp's share of its axis' light `off_axis` (the cosine) away from it, as Blender lights it. With a
+/// UsdLux cone (Blender imports one as a spot light: its size twice the cone's angle, its blend the softness) it is
+/// Cycles' spot mask, a point light's full intensity inside the cone fading to nothing at its edge over the softness:
+/// smoothstep((cos - cos cone) / ((1 - cos cone) softness)), a hard edge at softness 0. Without one it is a
+/// Lambertian emitter's cos(angle), as Blender's area lights.
 pub(crate) fn lamp_shaping(off_axis: f32, cone: f32, softness: f32) -> f32 {
-    let mut light = off_axis.max(0.0);
-    if cone > -1.0 {
-        let (edge, full) = (cone, cone + (1.0 - cone) * softness.clamp(0.0, 1.0) + 1e-4);
-        let f = ((off_axis - edge) / (full - edge)).clamp(0.0, 1.0);
-        light *= f * f * (3.0 - 2.0 * f);
+    if cone <= -1.0 {
+        return off_axis.max(0.0);
     }
-    light
+    let blend = (1.0 - cone) * softness.clamp(0.0, 1.0);
+    if blend <= 0.0 {
+        return if off_axis > cone { 1.0 } else { 0.0 };
+    }
+    let f = ((off_axis - cone) / blend).clamp(0.0, 1.0);
+    f * f * (3.0 - 2.0 * f)
 }
 
 /// The light at `p` in usdcam's units (what a white surface facing each light shows), as the meshes' lights give it
@@ -782,8 +787,8 @@ pub(crate) fn build(
             if options.grade.night.volumetric > 0.0 {
                 e.insert(VolumetricLight);
             }
-            // A one-sided emitter (RectLight, DiskLight) falls off as cos(angle) off its axis, UsdLux shaping narrowing
-            // it to a cone: a point light seen through that mask (in the light's frame, its axis -z).
+            // A one-sided emitter (RectLight, DiskLight) is a point light seen through `lamp_shaping`'s mask (in the
+            // light's frame, its axis -z): Blender's spot within a UsdLux cone, cos(angle) without one.
             if !l.omni {
                 let key = (l.cone.to_bits(), l.softness.to_bits());
                 let mask = match masks.get(&key) {
