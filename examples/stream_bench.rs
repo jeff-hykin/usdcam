@@ -87,13 +87,14 @@ fn main() -> Result<(), String> {
     let mut warm = times[10..].to_vec();
     warm.sort_by(f64::total_cmp);
     println!(
-        "{} camera(s) 1920x1080 {} {} samples={}: {:.1} fps per camera, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms; scene {:.1} s, first frame at {:.1} s",
+        "{} camera(s) 1920x1080 {} {} samples={}: {:.1} fps per camera, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms; scene {:.1} s, first frame at {:.1} s",
         cameras,
         if lens.distorted() { "distorted" } else { "pinhole" },
         if pipelined { "pipelined" } else { "sync" },
         look.samples,
         frames as f64 / wall,
         percentile(&warm, 0.5),
+        percentile(&warm, 0.95),
         percentile(&warm, 0.99),
         warm[warm.len() - 1],
         scene_seconds,
