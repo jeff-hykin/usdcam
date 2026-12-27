@@ -814,7 +814,8 @@ fn dilate(lit: &mut [[f32; 4]], w: u32, h: u32) {
 pub fn baked_prims(scene: &Scene, baked: &Baked) -> std::collections::BTreeMap<String, (u32, u32)> {
     let mut prims: std::collections::BTreeMap<String, (u32, u32)> = std::collections::BTreeMap::new();
     for (p, slot) in scene.placements.iter().zip(&baked.placements) {
-        if p.prim.is_empty() {
+        // A coarser lod level is read from its model alone (its path is the model's, not the stage's) and never baked.
+        if p.prim.is_empty() || p.lod.is_some_and(|(_, level)| level > 0) {
             continue;
         }
         let triangles = (scene.meshes[p.mesh].vertices.len() / 3) as u32;
