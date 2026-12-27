@@ -57,6 +57,8 @@ pub(crate) struct Built {
     /// The uniform ambient radiance every surface's diffuse sees.
     pub ambient: Vec3,
     pub lamps: Vec<Lamp>,
+    /// Whether still geometry's light is baked (its occlusion with it).
+    pub baked: bool,
 }
 
 /// A lamp's light, where it is and its intensity (usdcam's units), to choose which few cast shadows.
@@ -798,7 +800,7 @@ pub(crate) fn build(
             lamps.push(Lamp { entity: e.id(), position: l.position, peak });
         }
     }
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight }
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some() }
 }
 
 #[cfg(test)]

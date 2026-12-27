@@ -340,7 +340,9 @@ impl Engine {
         let occlusion = options.grade.occlusion;
         if occlusion.on() {
             camera.insert((Msaa::Off, Smaa::default()));
-            if occlusion.strength > 0.0 {
+            // Baked surfaces hold their occlusion (the sky they see): screen-space ambient occlusion would darken
+            // only what is lit live, at the cost of a pass over every pixel.
+            if occlusion.strength > 0.0 && !self.built.baked {
                 camera.insert(ScreenSpaceAmbientOcclusion { radius: occlusion.radius.max(1e-3), ..default() });
             }
             if occlusion.contact > 0.0 {
