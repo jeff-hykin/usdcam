@@ -622,7 +622,18 @@ impl Engine {
                 .collect();
             order.sort_by(|a, b| b.0.total_cmp(&a.0));
             // On baked surfaces these lamps' light takes their live shadow in place of the bake's (a shadowmask).
-            let mut live: Vec<usize> = order.iter().take(self.lamp_shadows).map(|o| o.2).collect();
+            // A lamp drawing a live shadow keeps it until another lamp is brighter there than the next one down too, so
+            // two about as bright (the camera between them) do not trade it frame by frame.
+            let mut live: Vec<usize> = order.iter().take(self.lamp_shadows + 1).map(|o| o.2).filter(|i| self.live_lamps.contains(i)).collect();
+            for o in &order {
+                if live.len() >= self.lamp_shadows {
+                    break;
+                }
+                if !live.contains(&o.2) {
+                    live.push(o.2);
+                }
+            }
+            live.truncate(self.lamp_shadows);
             live.sort_unstable();
             // The next nearest are likely to join them: their kept shadows' casters are gathered ahead.
             if let Some(still) = self.still.as_mut() {
@@ -644,8 +655,8 @@ impl Engine {
                 }
                 self.live_lamps = live;
             }
-            for (rank, (_, entity, _)) in order.into_iter().enumerate() {
-                let wanted = rank < self.lamp_shadows;
+            for (_, entity, index) in order {
+                let wanted = self.live_lamps.contains(&index);
                 // Keep the lamp's range fixed: the shadow-range clamp introduced in 0.2.0
                 // triggers intermittent mesh/material corruption on Metal. Full-range shadows cost more draw work.
                 if let Some(mut light) = world.get_mut::<PointLight>(entity) {
