@@ -565,6 +565,7 @@ impl Engine {
         let queue: wgpu::Queue = (**render.resource::<RenderQueue>()).clone();
         let adapter: wgpu::AdapterInfo = (**render.resource::<RenderAdapterInfo>()).clone();
         PLAIN_MATERIALS.store(plain_materials(&adapter), std::sync::atomic::Ordering::Relaxed);
+        crate::world::BC_TEXTURES.store(device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC), std::sync::atomic::Ordering::Relaxed);
         let world = apps.main.world_mut();
         let mut built = crate::world::build(world, scene, moving, hidden, options);
         let still = built.still.take().map(|(casters, image)| crate::still_shadow::StillShadows::new(&device, &queue, casters, image));
