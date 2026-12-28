@@ -191,27 +191,28 @@ fn kept_still(still: texture_2d<f32>, still_sampling: sampler, lamp: u32, p: vec
         let size = vec2<f32>(dims);
         let at = vec2<f32>((f32(s) + ndc.x * 0.5 + 0.5) * side, (0.5 - ndc.y * 0.5) * side);
         let far = length(d) - texel;
-        // 3 by 3 taps a texel apart, each blending the four texels around it by where it falls between them (as a
-        // hardware comparison sampler does), so the shadow's edge is smooth however large a texel is.
+        // 2 by 2 taps a texel apart, each blending the four texels around it by where it falls between them (as a
+        // hardware comparison sampler does): a smooth edge however large a texel is, from 3 by 3 texels.
         let corner = vec2<i32>(floor(at - 0.5));
         let blend = fract(at - 0.5);
         let low = vec2<i32>(i32(f32(s) * side), 0);
         let high = vec2<i32>(i32((f32(s) + 1.0) * side) - 1, i32(side) - 1);
-        var open: array<f32, 16>;
-        for (var j = 0; j < 4; j++) {
-            for (var i = 0; i < 4; i++) {
-                let t = clamp(corner + vec2<i32>(i - 1, j - 1), low, high);
-                open[j * 4 + i] = select(0.0, 1.0, far <= textureLoad(still, t, 0).r);
+        var open: array<f32, 9>;
+        for (var j = 0; j < 3; j++) {
+            for (var i = 0; i < 3; i++) {
+                let t = clamp(corner + vec2<i32>(i, j), low, high);
+                open[j * 3 + i] = select(0.0, 1.0, far <= textureLoad(still, t, 0).r);
             }
         }
         var lit = 0.0;
-        for (var j = 0; j < 3; j++) {
-            for (var i = 0; i < 3; i++) {
-                let top = mix(open[j * 4 + i], open[j * 4 + i + 1], blend.x);
-                let bottom = mix(open[(j + 1) * 4 + i], open[(j + 1) * 4 + i + 1], blend.x);
+        for (var j = 0; j < 2; j++) {
+            for (var i = 0; i < 2; i++) {
+                let top = mix(open[j * 3 + i], open[j * 3 + i + 1], blend.x);
+                let bottom = mix(open[(j + 1) * 3 + i], open[(j + 1) * 3 + i + 1], blend.x);
                 lit += mix(top, bottom, blend.y);
             }
         }
+        lit *= 9.0 / 4.0;
         // Look spotShadowWeight (in the state row): a partly shadowed point darkened, its gradient kept (lit to a
         // power above 1), so a small picture's wider soft edge is as heavy as a large one's.
         let weight = textureLoad(still, vec2<i32>(i32(STATE_SLOTS_AT + STILL_SLOTS), row), 0).r;
