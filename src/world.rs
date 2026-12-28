@@ -339,15 +339,63 @@ fn level_size(w: u32, h: u32) -> usize {
 }
 
 /// An RGBA8 image and its whole mip chain (box filtered, as usdcam 0.1 mipmapped) as a Bevy image.
-fn mipmapped(mut level: image::RgbaImage, srgb: bool, wrap: [Wrap; 2]) -> Image {
+/// Whether the GPU takes BC block-compressed textures (set by the engine before `build`): then textures go to it
+/// compressed, a quarter to an eighth of their size (a street's 2.7 GB of textures overran an 8 GB laptop GPU beside
+/// its other work), as games keep theirs.
+pub(crate) static BC_TEXTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a texture holds, for its compressed format.
+#[derive(Clone, Copy, PartialEq)]
+enum Texels {
+    /// Colour (with alpha when any is below opaque): BC1, or BC3 with alpha.
+    Colour,
+    /// A tangent-space normal in red and green (blue rebuilt by Bevy): BC5.
+    Normal,
+    /// Values in channels (roughness green, metalness blue): BC1.
+    Data,
+}
+
+/// `chain`'s levels (`w` by `h` first, each half the last) compressed as `kind`'s BC format, or None when not taken.
+fn compressed(chain: &[image::RgbaImage], kind: Texels, srgb: bool) -> Option<(Vec<u8>, TextureFormat)> {
+    let (w, h) = chain.first()?.dimensions();
+    if !BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed) || w % 4 != 0 || h % 4 != 0 {
+        return None;
+    }
+    let opaque = chain[0].pixels().all(|p| p[3] == 255);
+    let (format, gpu) = match kind {
+        Texels::Colour if opaque => (texpresso::Format::Bc1, if srgb { TextureFormat::Bc1RgbaUnormSrgb } else { TextureFormat::Bc1RgbaUnorm }),
+        Texels::Colour => (texpresso::Format::Bc3, if srgb { TextureFormat::Bc3RgbaUnormSrgb } else { TextureFormat::Bc3RgbaUnorm }),
+        Texels::Normal => (texpresso::Format::Bc5, TextureFormat::Bc5RgUnorm),
+        Texels::Data => (texpresso::Format::Bc1, TextureFormat::Bc1RgbaUnorm),
+    };
+    let params = texpresso::Params { algorithm: texpresso::Algorithm::RangeFit, ..Default::default() };
+    let mut data = Vec::new();
+    for level in chain {
+        let (lw, lh) = (level.width() as usize, level.height() as usize);
+        let mut out = vec![0u8; format.compressed_size(lw, lh)];
+        format.compress(level.as_raw(), lw, lh, params, &mut out);
+        data.extend_from_slice(&out);
+    }
+    Some((data, gpu))
+}
+
+fn mipmapped(level: image::RgbaImage, srgb: bool, wrap: [Wrap; 2], kind: Texels) -> Image {
     let (w, h) = level.dimensions();
     let levels = 32 - w.max(h).leading_zeros();
-    let mut data = Vec::new();
-    for _ in 0..levels {
-        data.extend_from_slice(level.as_raw());
-        let (nw, nh) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
-        level = image::imageops::resize(&level, nw, nh, image::imageops::FilterType::Triangle);
+    let mut chain = vec![level];
+    for _ in 1..levels {
+        let last = chain.last().expect("a first level");
+        let (nw, nh) = ((last.width() / 2).max(1), (last.height() / 2).max(1));
+        chain.push(image::imageops::resize(last, nw, nh, image::imageops::FilterType::Triangle));
     }
+    if let Some((data, format)) = compressed(&chain, kind, srgb) {
+        let mut out = Image::new_uninit(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, format, RenderAssetUsages::RENDER_WORLD);
+        out.data = Some(data);
+        out.texture_descriptor.mip_level_count = levels;
+        out.sampler = sampler(wrap);
+        return out;
+    }
+    let data: Vec<u8> = chain.iter().flat_map(|l| l.as_raw().iter().copied()).collect();
     // Made from its first level (`Image::new` checks the data is one level), then given the whole chain.
     let first = level_size(w, h);
     let mut out = Image::new(
@@ -368,10 +416,68 @@ fn channel_of(image: &image::RgbaImage, channel: u8) -> impl Fn(u32, u32) -> u8 
     move |x, y| image.get_pixel(x, y)[c]
 }
 
+/// BC formats a compressed texture's cache file names by index.
+const CACHED_FORMATS: [TextureFormat; 5] =
+    [TextureFormat::Bc1RgbaUnorm, TextureFormat::Bc1RgbaUnormSrgb, TextureFormat::Bc3RgbaUnorm, TextureFormat::Bc3RgbaUnormSrgb, TextureFormat::Bc5RgUnorm];
+
+/// `decode`, its block-compressed result kept in usdcam's cache (compressing a street's textures took ~30 s a start):
+/// keyed by what is wanted and its files' sizes and modification times.
+fn decode_cached(wanted: &Wanted) -> Option<Image> {
+    use std::hash::{Hash, Hasher};
+    let file = (BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed)).then(crate::cache::directory).flatten().map(|dir| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        1u32.hash(&mut h);
+        format!("{wanted:?}").hash(&mut h);
+        let files: Vec<&String> = match wanted {
+            Wanted::Color { file, .. } | Wanted::Normal { file, .. } => vec![file],
+            Wanted::MetalRough { roughness, metallic, .. } => roughness.iter().chain(metallic).map(|(f, _)| f).collect(),
+        };
+        for f in files {
+            if let Ok(m) = std::fs::metadata(f) {
+                m.len().hash(&mut h);
+                m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).hash(&mut h);
+            }
+        }
+        dir.join(format!("texture-{:016x}.bc", h.finish()))
+    });
+    let wrap = match wanted {
+        Wanted::Color { wrap, .. } | Wanted::Normal { wrap, .. } | Wanted::MetalRough { wrap, .. } => *wrap,
+    };
+    if let Some(bytes) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
+        // Format index, width, height, levels, then the levels' blocks.
+        if bytes.len() > 13 {
+            let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or_default());
+            if let Some(&format) = CACHED_FORMATS.get(usize::from(bytes[0])) {
+                let mut out = Image::new_uninit(Extent3d { width: word(1), height: word(5), depth_or_array_layers: 1 }, TextureDimension::D2, format, RenderAssetUsages::RENDER_WORLD);
+                out.texture_descriptor.mip_level_count = word(9);
+                out.data = Some(bytes[13..].to_vec());
+                out.sampler = sampler(wrap);
+                return Some(out);
+            }
+        }
+    }
+    let image = decode(wanted)?;
+    if let (Some(file), Some(index)) = (&file, CACHED_FORMATS.iter().position(|f| *f == image.texture_descriptor.format)) {
+        let size = image.texture_descriptor.size;
+        let mut bytes = vec![index as u8];
+        for v in [size.width, size.height, image.texture_descriptor.mip_level_count] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(image.data.as_deref().unwrap_or_default());
+        let partial = file.with_extension(format!("{}.partial", std::process::id()));
+        if std::fs::write(&partial, &bytes).and_then(|_| std::fs::rename(&partial, file)).is_ok() {
+            if let Some(dir) = file.parent() {
+                crate::cache::evict(dir, file);
+            }
+        }
+    }
+    Some(image)
+}
+
 fn decode(wanted: &Wanted) -> Option<Image> {
     match wanted {
-        Wanted::Color { file, raw, wrap } => Some(mipmapped(image::open(file).ok()?.to_rgba8(), !raw, *wrap)),
-        Wanted::Normal { file, wrap } => Some(mipmapped(image::open(file).ok()?.to_rgba8(), false, *wrap)),
+        Wanted::Color { file, raw, wrap } => Some(mipmapped(image::open(file).ok()?.to_rgba8(), !raw, *wrap, Texels::Colour)),
+        Wanted::Normal { file, wrap } => Some(mipmapped(image::open(file).ok()?.to_rgba8(), false, *wrap, Texels::Normal)),
         Wanted::MetalRough { roughness, metallic, wrap } => {
             let rough = roughness.as_ref().and_then(|(f, _)| image::open(f).ok()).map(|i| i.to_rgba8());
             let metal = metallic.as_ref().and_then(|(f, _)| image::open(f).ok()).map(|i| i.to_rgba8());
@@ -392,7 +498,7 @@ fn decode(wanted: &Wanted) -> Option<Image> {
                 });
                 *p = image::Rgba([255, g, b, 255]);
             }
-            Some(mipmapped(out, false, *wrap))
+            Some(mipmapped(out, false, *wrap, Texels::Data))
         }
     }
 }
@@ -533,7 +639,7 @@ pub(crate) fn build(
     let decoded: Vec<Option<Image>> = std::thread::scope(|s| {
         let handles: Vec<_> = wanted
             .chunks(wanted.len().div_ceil(threads).max(1))
-            .map(|chunk| s.spawn(move || chunk.iter().map(decode).collect::<Vec<_>>()))
+            .map(|chunk| s.spawn(move || chunk.iter().map(decode_cached).collect::<Vec<_>>()))
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
@@ -673,22 +779,28 @@ pub(crate) fn build(
         // The lamps each texel is lit by live, laid out alike: two lamps (bytes 0..4 of its slots, then 4..8) in an
         // rgba8 texel each, read texel by texel (lamp indices do not blend); a 1x1 blank when the bake keeps fewer.
         // Both filled in one pass, each page of slots let go once read.
-        let used = |from: usize| 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize > from;
-        let sized = |from: usize| if used(from) { (width, down * size) } else { (1, 1) };
-        let (first_size, more_size) = (sized(0), sized(4));
-        let mut first = vec![0u8; (first_size.0 * first_size.1 * 4) as usize];
-        let mut more = vec![0u8; (more_size.0 * more_size.1 * 4) as usize];
+        // The lamps each texel is lit by live, laid out alike: up to four in an rgba8 texel, a byte each (the lamp plus
+        // one in its low seven bits, its top bit set when still geometry leaves it unshadowed), read texel by texel
+        // (lamp indices do not blend). One texture where two (a byte a lamp and a byte its share) took twice the GPU
+        // memory: a street's 16k-square atlas is 1 GB of it. The moon's share is soft, so its byte holds it in 126
+        // steps: low seven bits 65 to 127, then the same with the top bit set.
+        let mut packed_slots = vec![0u8; (width * down * size * 4) as usize];
+        let keep = 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize;
         for (k, texels) in std::mem::take(&mut slot_pages).into_iter().enumerate() {
             let (px, py) = (k as u32 % across * size, k as u32 / across * size);
             for y in 0..size {
                 for x in 0..size {
                     let at = (((py + y) * width + px + x) * 4) as usize;
                     let t = &texels[(y * size + x) as usize];
-                    if used(0) {
-                        first[at..at + 4].copy_from_slice(&t[0..4]);
-                    }
-                    if used(4) {
-                        more[at..at + 4].copy_from_slice(&t[4..8]);
+                    for slot in 0..crate::bake::MAX_SLOTS {
+                        if 2 * slot < keep {
+                            packed_slots[at + slot] = if t[2 * slot] as usize == crate::bake::MOON_SLOT {
+                                let step = (t[2 * slot + 1] as u32 * 125 + 127) / 255;
+                                if step < 63 { 65 + step as u8 } else { 0x80 | (2 + step as u8) }
+                            } else {
+                                (t[2 * slot] & 0x7f) | if t[2 * slot + 1] >= 128 { 0x80 } else { 0 }
+                            };
+                        }
                     }
                 }
             }
@@ -698,7 +810,7 @@ pub(crate) fn build(
             image.sampler = ImageSampler::nearest();
             image
         };
-        let (slots, more_slots) = (slot_image(first_size, first), slot_image(more_size, more));
+        let (slots, more_slots) = (slot_image((width, down * size), packed_slots), slot_image((1, 1), vec![0; 4]));
         let moon_map = baked.as_ref().and_then(|b| b.moon.as_ref());
         let mut lamps: Vec<bevy::math::Vec4> = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
         lamps.resize(3 * crate::bake::SLOT_LAMPS, bevy::math::Vec4::ZERO);

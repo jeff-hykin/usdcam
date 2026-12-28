@@ -322,7 +322,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             @else
             let more_slots = more_slots_texture;
             // The next two only where the bake keeps more than two (its texture is the atlas's size).
-            let more = all(textureDimensions(more_slots) == textureDimensions(slots));
             let texel = uv * vec2<f32>(textureDimensions(slots)) - 0.5;
             let corner_texel = vec2<i32>(floor(texel));
             let blend = texel - floor(texel);
@@ -333,17 +332,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             for (var c = 0u; c < 4u; c++) {
                 let offset = vec2<i32>(i32(c & 1u), i32(c >> 1u));
                 let weight = select(1.0 - blend.x, blend.x, offset.x == 1) * select(1.0 - blend.y, blend.y, offset.y == 1);
-                let first = textureLoad(slots, corner_texel + offset, 0) * 255.0;
-                var next = vec4<f32>(0.0);
-                if more {
-                    next = textureLoad(more_slots, corner_texel + offset, 0) * 255.0;
-                }
+                // A byte a lamp (world.rs): the lamp plus one in its low seven bits, its top bit when unshadowed.
+                let packed = vec4<u32>(round(textureLoad(slots, corner_texel + offset, 0) * 255.0));
                 for (var k = 0u; k < 4u; k++) {
-                    let s = select(next, first, k < 2u);
-                    let at_k = 2u * (k & 1u);
-                    let lamp = u32(round(s[at_k]));
-                    // 1 to 64 a lamp, 65 the moon (`bake::MOON_SLOT`).
-                    if lamp == 0u || lamp > 65u {
+                    // 1 to 64 a lamp; 65 to 127 the moon (`bake::MOON_SLOT`), its share in the rest (world.rs).
+                    let low = packed[k] & 0x7fu;
+                    let is_moon = low > 64u;
+                    let lamp = select(low, 65u, is_moon);
+                    if lamp == 0u {
                         continue;
                     }
                     var j = 0u;
@@ -354,7 +350,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                         names[j] = lamp;
                         count++;
                     }
-                    shares[j] += weight * s[at_k + 1u] / 255.0;
+                    shares[j] += weight * select(f32(packed[k] >> 7u), f32(low - 65u + 63u * (packed[k] >> 7u)) / 125.0, is_moon);
                     covered[j] += weight;
                 }
             }
