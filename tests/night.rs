@@ -79,7 +79,7 @@ fn fog_veils_what_is_far() {
 fn under_over_open(contact: f32, slab_x: f32) -> f32 {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contact.usda");
     let mut stage = Stage::open(path, &Look::default(), &Default::default()).unwrap();
-    stage.scene.grade.occlusion = usdcam::ao::Occlusion { strength: 0.0, radius: 1.0, contact, contact_distance: 1.5 };
+    stage.scene.grade.occlusion = usdcam::ao::Occlusion { strength: 0.0, radius: 1.0, contact, contact_distance: 1.5, ..Default::default() };
     // Low and in front, so the ground under each slab's near edge shows.
     let lens = Lens::from_fovy(640, 480, 60.0);
     let pose = Pose::look_at([slab_x, -6.0, 1.5], [slab_x, 0.0, 0.2], [0.0, 0.0, 1.0]);
