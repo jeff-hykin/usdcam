@@ -94,6 +94,9 @@ pub(crate) struct StillShadows {
     blank: wgpu::TextureView,
     /// Per slot: the lamp (scene index) whose still shadow it holds, and whether it is drawn yet.
     slots: [Option<(usize, bool)>; STILL_SLOTS],
+    /// The lamps drawing live shadows, and whether the picture's state row is to be written again.
+    live: Vec<usize>,
+    state_stale: bool,
 }
 
 /// A lamp's view: clip from world, as the shader projects a point into its picture.
@@ -157,11 +160,16 @@ struct ViewUniform {
 /// What the pictures hold where nothing is: farther than any lamp reaches (half's largest).
 const NOTHING: f64 = 65504.0;
 
-/// The pictures of `STILL_SLOTS` lamps side by side, `size` texels on a side each, as materials bind them.
+/// The pictures of `STILL_SLOTS` lamps side by side, `size` texels on a side each, as materials bind them, and a last
+/// row of state: per lamp of the lamp table (`bake::SLOT_LAMPS`) 1 while it draws a live shadow, and from
+/// `STATE_SLOTS_AT` per slot its lamp plus one (0: none). Marked there, not in the materials, a change of the live
+/// lamps changes no material (each changed one Bevy would prepare again).
+pub(crate) const STATE_SLOTS_AT: u32 = crate::bake::SLOT_LAMPS as u32;
+
 pub(crate) fn image(world: &mut World, size: u32) -> Handle<Image> {
     let size = size.max(1);
     let mut image = Image::new_fill(
-        bevy::render::render_resource::Extent3d { width: size * STILL_SLOTS as u32, height: size, depth_or_array_layers: 1 },
+        bevy::render::render_resource::Extent3d { width: (size * STILL_SLOTS as u32).max(STATE_SLOTS_AT + STILL_SLOTS as u32), height: size + 1, depth_or_array_layers: 1 },
         bevy::render::render_resource::TextureDimension::D2,
         &half::f16::from_f64(NOTHING).to_le_bytes(),
         bevy::render::render_resource::TextureFormat::R16Float,
@@ -179,7 +187,7 @@ impl StillShadows {
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("still shadow depth"),
                 // As large as the picture (a pass's attachments are one size); each slot uses its square.
-                size: wgpu::Extent3d { width: size * STILL_SLOTS as u32, height: size, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: (size * STILL_SLOTS as u32).max(STATE_SLOTS_AT + STILL_SLOTS as u32), height: size + 1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -280,12 +288,14 @@ impl StillShadows {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        StillShadows { casters: Arc::new(casters), ready: Default::default(), gathering: Default::default(), gathered: std::sync::mpsc::channel(), image, depth, pipeline, clear, layout, sampler, blank: blank.create_view(&Default::default()), slots: [None; STILL_SLOTS] }
+        StillShadows { casters: Arc::new(casters), ready: Default::default(), gathering: Default::default(), gathered: std::sync::mpsc::channel(), image, depth, pipeline, clear, layout, sampler, blank: blank.create_view(&Default::default()), slots: [None; STILL_SLOTS], live: Vec::new(), state_stale: true }
     }
 
     /// Give the lamps drawing live shadows (`live`, scene indices) slots, keeping a lamp's where it already has one.
     /// Per slot, the lamp it holds; true when that changed.
     pub(crate) fn assign(&mut self, live: &[usize]) -> bool {
+        self.live = live.to_vec();
+        self.state_stale = true;
         let wanted: Vec<usize> = live.iter().copied().filter(|&i| StillCasters::keeps(&self.casters.lamps, i)).take(STILL_SLOTS).collect();
         let mut changed = false;
         for slot in &mut self.slots {
@@ -304,22 +314,6 @@ impl StillShadows {
             }
         }
         changed
-    }
-
-    /// Per slot: its view (`lamp_view`), lamp (scene index, -1 none) and a texel's width a meter away, as materials
-    /// take them.
-    pub(crate) fn uniform(&self) -> ([bevy::math::Mat4; STILL_SLOTS], bevy::math::Vec4, bevy::math::Vec4) {
-        let mut views = [bevy::math::Mat4::IDENTITY; STILL_SLOTS];
-        let (mut lamps, mut texels) = ([-1.0f32; STILL_SLOTS], [0.0f32; STILL_SLOTS]);
-        for (k, slot) in self.slots.iter().enumerate() {
-            if let Some((lamp, _)) = slot {
-                let l = &self.casters.lamps[*lamp];
-                views[k] = bevy::math::Mat4::from_cols_array(&lamp_view(l, self.casters.range).to_cols_array());
-                lamps[k] = *lamp as f32;
-                texels[k] = 2.0 * half_angle(l).tan() / self.casters.size.max(1) as f32;
-            }
-        }
-        (views, bevy::math::Vec4::from_array(lamps), bevy::math::Vec4::from_array(texels))
     }
 
     /// Gather the casters of `lamps` (the next nearest, likely to draw a live shadow soon) on other cores, so a lamp
@@ -358,11 +352,40 @@ impl StillShadows {
     /// Draw the slots not drawn yet, once their picture and the casters' textures are on the GPU (`render`, the render
     /// world). Whether a frame drawn before this one lacks them (one is still waiting, or was drawn just now).
     pub(crate) fn draw(&mut self, render: &World, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        if !self.pending() {
+        if !self.pending() && !self.state_stale {
             return false;
         }
         let images = render.resource::<RenderAssets<GpuImage>>();
         let Some(target) = images.get(&self.image) else { return true };
+        let drawn = self.draw_slots(images, target, device, queue);
+        // The state row, once the slots it names are drawn.
+        if !self.pending() && self.state_stale {
+            let size = self.casters.size.max(1);
+            let mut row = vec![half::f16::ZERO; (STATE_SLOTS_AT as usize) + STILL_SLOTS];
+            for &l in self.live.iter().filter(|&&l| l < STATE_SLOTS_AT as usize) {
+                row[l] = half::f16::ONE;
+            }
+            for (k, slot) in self.slots.iter().enumerate() {
+                row[STATE_SLOTS_AT as usize + k] = half::f16::from_f32(slot.map_or(0.0, |(l, _)| l as f32 + 1.0));
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &target.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: size, z: 0 }, aspect: wgpu::TextureAspect::All },
+                bytemuck::cast_slice(&row),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row.len() as u32 * 2), rows_per_image: None },
+                wgpu::Extent3d { width: row.len() as u32, height: 1, depth_or_array_layers: 1 },
+            );
+            self.state_stale = false;
+            return true;
+        }
+        drawn
+    }
+
+    /// Draw the slots not drawn yet, once the casters' textures are on the GPU. Whether a frame drawn before this one
+    /// lacks them.
+    fn draw_slots(&mut self, images: &RenderAssets<GpuImage>, target: &GpuImage, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if !self.pending() {
+            return false;
+        }
         let looks: Vec<Option<wgpu::TextureView>> = self
             .casters
             .looks

@@ -124,13 +124,10 @@ impl MaterialHandle {
                 more_slots: lightmap.map(|l| l.more_slots.clone()),
                 lamps: lightmap.map_or_else(Vec::new, |l| l.lamps.clone()),
                 still: lightmap.and_then(|l| l.still.clone()),
-                still_views: Default::default(),
-                still_lamps: bevy::math::Vec4::splat(-1.0),
-                still_texels: bevy::math::Vec4::ZERO,
             };
             if still {
-                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still, still_views, still_lamps, still_texels } = extension;
-                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps, still, still_views, still_lamps, still_texels } };
+                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still } = extension;
+                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps, still } };
                 return MaterialHandle::Still(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().add(extended));
             }
             let extended = ExtendedMaterial { base: material, extension };
@@ -172,15 +169,11 @@ pub(crate) struct BakedOcclusion {
     more_slots: Option<Handle<Image>>,
     /// The slots' lamps (`LAMP_TABLE`).
     lamps: Vec<bevy::math::Vec4>,
-    /// The kept still shadows of the lamps drawing live ones (`still_shadow`): their picture, each slot's view (clip
-    /// from world) and lamp (scene index, -1 none).
+    /// The kept still shadows of the lamps drawing live ones (`still_shadow`): their picture, and in its last row which
+    /// lamps draw live shadows and which each slot holds.
     #[texture(57)]
     #[sampler(58)]
     still: Option<Handle<Image>>,
-    still_views: [bevy::math::Mat4; crate::still_shadow::STILL_SLOTS],
-    still_lamps: bevy::math::Vec4,
-    /// Per slot: a texel of its picture's width a meter away, meters (its view's spread).
-    still_texels: bevy::math::Vec4,
 }
 
 /// The bake as materials take it.
@@ -230,31 +223,27 @@ pub(crate) const BAKED_TAG: u32 = 1 << 31;
 pub(crate) struct BakedOcclusionUniform {
     contact: bevy::math::Vec4,
     lamps: [bevy::math::Vec4; LAMP_TABLE],
-    still_views: [bevy::math::Mat4; crate::still_shadow::STILL_SLOTS],
-    still_lamps: bevy::math::Vec4,
-    /// Per slot: a texel of its picture's width a meter away, meters (its view's spread).
-    still_texels: bevy::math::Vec4,
 }
 
 impl BakedOcclusionUniform {
-    fn of(contact: bevy::math::Vec4, lamps: &[bevy::math::Vec4], still_views: [bevy::math::Mat4; crate::still_shadow::STILL_SLOTS], still_lamps: bevy::math::Vec4, still_texels: bevy::math::Vec4) -> Self {
+    fn of(contact: bevy::math::Vec4, lamps: &[bevy::math::Vec4]) -> Self {
         let mut table = [bevy::math::Vec4::ZERO; LAMP_TABLE];
         for (t, l) in table.iter_mut().zip(lamps) {
             *t = *l;
         }
-        Self { contact, lamps: table, still_views, still_lamps, still_texels }
+        Self { contact, lamps: table }
     }
 }
 
 impl Default for BakedOcclusionUniform {
     fn default() -> Self {
-        Self::of(bevy::math::Vec4::ZERO, &[], Default::default(), bevy::math::Vec4::splat(-1.0), bevy::math::Vec4::ZERO)
+        Self::of(bevy::math::Vec4::ZERO, &[])
     }
 }
 
 impl From<&BakedOcclusion> for BakedOcclusionUniform {
     fn from(value: &BakedOcclusion) -> Self {
-        Self::of(value.contact, &value.lamps, value.still_views, value.still_lamps, value.still_texels)
+        Self::of(value.contact, &value.lamps)
     }
 }
 
@@ -289,15 +278,11 @@ pub(crate) struct StillOcclusion {
     #[texture(57)]
     #[sampler(58)]
     still: Option<Handle<Image>>,
-    still_views: [bevy::math::Mat4; crate::still_shadow::STILL_SLOTS],
-    still_lamps: bevy::math::Vec4,
-    /// Per slot: a texel of its picture's width a meter away, meters (its view's spread).
-    still_texels: bevy::math::Vec4,
 }
 
 impl From<&StillOcclusion> for BakedOcclusionUniform {
     fn from(value: &StillOcclusion) -> Self {
-        Self::of(value.contact, &value.lamps, value.still_views, value.still_lamps, value.still_texels)
+        Self::of(value.contact, &value.lamps)
     }
 }
 
@@ -645,18 +630,16 @@ impl Engine {
                 still.prefetch(&next, &self.device, &self.queue);
             }
             if live != self.live_lamps {
-                // The kept still shadows follow the live lamps: a lamp new among them has its slot drawn (below).
-                let still = self.still.as_mut().and_then(|s| s.assign(&live).then(|| s.uniform()));
-                for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().iter_mut() {
-                    set_live(&mut m.extension.lamps, &live);
-                    if let Some((views, lamps, texels)) = still {
-                        (m.extension.still_views, m.extension.still_lamps, m.extension.still_texels) = (views, lamps, texels);
+                // With kept still shadows the live lamps are marked in their picture (no material changes, which
+                // would make Bevy prepare every material again); else in each material's lamp table.
+                if let Some(still) = self.still.as_mut() {
+                    still.assign(&live);
+                } else {
+                    for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().iter_mut() {
+                        set_live(&mut m.extension.lamps, &live);
                     }
-                }
-                for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().iter_mut() {
-                    set_live(&mut m.extension.lamps, &live);
-                    if let Some((views, lamps, texels)) = still {
-                        (m.extension.still_views, m.extension.still_lamps, m.extension.still_texels) = (views, lamps, texels);
+                    for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().iter_mut() {
+                        set_live(&mut m.extension.lamps, &live);
                     }
                 }
                 self.live_lamps = live;

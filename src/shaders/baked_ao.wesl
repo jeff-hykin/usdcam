@@ -46,11 +46,6 @@ struct BakedOcclusionUniform {
     // Three per lamp a texel's slots name (render.rs `lamp_entry`): position and softness, intensity and reach
     // (negative while its live shadow stands in for the bake's), axis and cone (-2: omni).
     lamps: array<vec4<f32>, 192>,
-    // The kept still shadows (render.rs `still_shadow`): per slot its view (clip from world), lamp (-1: none) and a
-    // texel's width a meter away.
-    still_views: array<mat4x4<f32>, 4>,
-    still_lamps: vec4<f32>,
-    still_texels: vec4<f32>,
 }
 @if(BINDLESS) {
 struct BakedOcclusionIndices {
@@ -145,30 +140,57 @@ fn live_shadow(place: vec3<f32>, world_position: vec4<f32>, world_normal: vec3<f
     return 1.0;
 }
 
-// How much of lamp `lamp`'s light (scene index) its kept still shadow lets reach `p` (1: it keeps none): its picture
-// of how far it sees, 3 by 3 texels around `p`'s, compared with how far `p` is.
-@if(!PREPASS_PIPELINE)
-fn kept_still(lamp: u32, p: vec3<f32>, normal: vec3<f32>, still: texture_2d<f32>, still_sampling: sampler, views: array<mat4x4<f32>, 4>, lamps: vec4<f32>, texels: vec4<f32>, place: vec3<f32>) -> f32 {
-    for (var s = 0u; s < 4u; s++) {
-        if lamps[s] < 0.0 || u32(lamps[s]) != lamp {
+// The kept still shadows' picture (still_shadow.rs): its slots' squares, `side` texels each, then a row of state:
+// per lamp 1 while it draws a live shadow, and from STATE_SLOTS_AT per slot its lamp plus one.
+const STATE_SLOTS_AT: u32 = 64u;
+const STILL_SLOTS: u32 = 4u;
+// What lies this close to a lamp casts it no shadow (still_shadow.rs NEAR, Bevy's spot shadow near plane).
+const STILL_NEAR: f32 = 0.1;
+
+// Whether the stage keeps still shadows (its picture has the state row; a 1x1 fallback otherwise).
+fn keeps_still(still: texture_2d<f32>) -> bool {
+    return textureDimensions(still).y > 1u;
+}
+
+// Whether lamp `lamp` (its index in the lamp table) draws a live shadow, by the picture's state row.
+fn live_in_still(still: texture_2d<f32>, lamp: u32) -> bool {
+    let row = i32(textureDimensions(still).y) - 1;
+    return abs(textureLoad(still, vec2<i32>(i32(lamp), row), 0).r - 1.0) < 0.25;
+}
+
+// How much of lamp `lamp`'s light its kept still shadow lets reach `p` (1: none kept): the picture of how far the
+// lamp sees (its view from `place` along `aim`, as still_shadow.rs lamp_view), 3 by 3 texels around `p`'s, against
+// how far `p` is.
+fn kept_still(still: texture_2d<f32>, still_sampling: sampler, lamp: u32, p: vec3<f32>, normal: vec3<f32>, place: vec3<f32>, aim: vec4<f32>) -> f32 {
+    let dims = textureDimensions(still);
+    let row = i32(dims.y) - 1;
+    let side = f32(dims.y - 1u);
+    for (var s = 0u; s < STILL_SLOTS; s++) {
+        let held = textureLoad(still, vec2<i32>(i32(STATE_SLOTS_AT + s), row), 0).r;
+        if held < 0.5 || held > 1000.0 || u32(round(held)) != lamp + 1u {
             continue;
         }
-        let distance_to = distance(place, p);
+        let axis = normalize(aim.xyz);
+        let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.z) > 0.9);
+        let side_axis = normalize(cross(axis, up));
+        let up_axis = cross(side_axis, axis);
+        let half_angle = clamp(acos(clamp(aim.w, -1.0, 1.0)), 0.05, radians(85.0));
+        let focal = 1.0 / tan(half_angle);
         // Pushed off the surface by a texel's width there, so it does not shadow itself.
-        let texel = texels[s] * distance_to;
+        let texel = distance(place, p) * 2.0 / (focal * side);
         let q = p + normal * 1.5 * texel;
-        let clip = views[s] * vec4<f32>(q, 1.0);
-        if clip.w <= 0.0 {
+        let d = q - place;
+        let depth = dot(d, axis);
+        if depth <= STILL_NEAR {
             return 1.0;
         }
-        let ndc = clip.xy / clip.w;
+        let ndc = vec2<f32>(dot(d, side_axis), dot(d, up_axis)) * focal / depth;
         if any(abs(ndc) > vec2<f32>(1.0)) {
             return 1.0;
         }
-        let size = vec2<f32>(textureDimensions(still));
-        let side = size.y;
+        let size = vec2<f32>(dims);
         let at = vec2<f32>((f32(s) + ndc.x * 0.5 + 0.5) * side, (0.5 - ndc.y * 0.5) * side);
-        let far = distance(place, q) - texel;
+        let far = length(d) - texel;
         var lit = 0.0;
         for (var y = -1; y <= 1; y++) {
             for (var x = -1; x <= 1; x++) {
@@ -320,30 +342,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 let shadow_range = occlusion_array[occlusion_indices[slot2].material].contact.y;
                 @if(!BINDLESS)
                 let shadow_range = occlusion_uniform.contact.y;
-                if power.w < 0.0 && d2 < shadow_range * shadow_range {
+                @if(BINDLESS)
+                let still = bindless_textures_2d[occlusion_indices[slot2].still_texture];
+                @if(!BINDLESS)
+                let still = still_texture;
+                @if(BINDLESS)
+                let still_sampling = bindless_samplers_filtering[occlusion_indices[slot2].still_sampler];
+                @if(!BINDLESS)
+                let still_sampling = still_sampler;
+                // Drawing a live shadow: marked in the kept still shadows' state row when kept, else by the table.
+                let live = select(power.w < 0.0, live_in_still(still, names[j] - 1u), keeps_still(still));
+                if live && d2 < shadow_range * shadow_range {
                     // Bevy's live shadow holds what moves; the kept still one what does not (a spot lamp's).
                     let normal = normalize(pbr_input.world_normal);
-                    @if(BINDLESS)
-                    let still_views = occlusion_array[occlusion_indices[slot2].material].still_views;
-                    @if(BINDLESS)
-                    let still_lamps = occlusion_array[occlusion_indices[slot2].material].still_lamps;
-                    @if(BINDLESS)
-                    let still_texels = occlusion_array[occlusion_indices[slot2].material].still_texels;
-                    @if(!BINDLESS)
-                    let still_views = occlusion_uniform.still_views;
-                    @if(!BINDLESS)
-                    let still_lamps = occlusion_uniform.still_lamps;
-                    @if(!BINDLESS)
-                    let still_texels = occlusion_uniform.still_texels;
-                    @if(BINDLESS)
-                    let still = bindless_textures_2d[occlusion_indices[slot2].still_texture];
-                    @if(!BINDLESS)
-                    let still = still_texture;
-                    @if(BINDLESS)
-                    let still_sampling = bindless_samplers_filtering[occlusion_indices[slot2].still_sampler];
-                    @if(!BINDLESS)
-                    let still_sampling = still_sampler;
-                    let still_lit = kept_still(names[j] - 1u, p, normal, still, still_sampling, still_views, still_lamps, still_texels, place.xyz);
+                    let still_lit = kept_still(still, still_sampling, names[j] - 1u, p, normal, place.xyz, aim);
                     share = covered[j] * live_shadow(place.xyz, pbr_input.world_position, normal, pbr_input.frag_coord, pbr_input.is_orthographic) * still_lit;
                 }
                 lamp_light += power.xyz * (share * shaped * max(dot(pbr_input.N, toward), 0.0) / d2);
