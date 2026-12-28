@@ -401,6 +401,8 @@ pub(crate) struct Engine {
     /// The splats' sort buffers were in place after the last update, and before the one before it (see `settle_splats`).
     splats_ready: bool,
     splats_settled: bool,
+    /// A frame was handed back with pipelines never made (said once).
+    stall_warned: bool,
 }
 
 /// Where the sky's environment map is in being made (see `Engine::settle_environment`).
@@ -409,6 +411,12 @@ enum Environment {
     Generating,
     Swapped { uniform: AssetId<Image>, present: bool },
     Done,
+}
+
+impl Environment {
+    fn generating(&self) -> bool {
+        matches!(self, Environment::Generating)
+    }
 }
 
 /// The tracing subscriber, Ctrl-C handler, window loop and render thread are the host's or not wanted: Bevy's own are left out.
@@ -489,7 +497,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false })
+        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false })
     }
 
     /// A camera drawing into `output`'s light target as `options` say; its index.
@@ -719,9 +727,23 @@ impl Engine {
         // A frame drawn before every pipeline it needs exists (a shader still loading, a pipeline still compiling)
         // leaves things out, and one drawn before its environment map was made whole lights it otherwise: draw it
         // again until neither is so.
+        // Only while that makes progress: a pipeline the driver never makes (Bevy's environment filtering and SSAO stay
+        // queued on NVIDIA's Vulkan driver) would otherwise have every frame drawn MAX_REDRAWS times.
+        let mut last = (usize::MAX, false);
+        let mut stalled = 0;
         for _ in 0..MAX_REDRAWS {
             let settling = self.settle_environment() | self.settle_splats() | self.draw_still();
-            if !settling && !self.waiting() {
+            let waiting = self.waiting_count();
+            if !settling && waiting == 0 {
+                return;
+            }
+            stalled = if (waiting, self.environment.generating()) == last { stalled + 1 } else { 0 };
+            last = (waiting, self.environment.generating());
+            if stalled >= STALLED_REDRAWS {
+                if !self.stall_warned {
+                    eprintln!("usdcam: {waiting} pipelines never made (the environment map unfiltered: {}); frames are drawn without them", self.environment.generating());
+                    self.stall_warned = true;
+                }
                 return;
             }
             self.apps.update();
@@ -826,17 +848,20 @@ impl Engine {
     }
 
     /// Whether any of Bevy's pipelines is queued or compiling.
-    fn waiting(&self) -> bool {
+    fn waiting_count(&self) -> usize {
         self.apps
             .sub_apps
             .get(&RenderApp.intern())
             .and_then(|r| r.world().get_resource::<PipelineCache>())
-            .is_some_and(|cache| cache.pipelines().any(|p| matches!(p.state, CachedPipelineState::Queued | CachedPipelineState::Creating(_))))
+            .map_or(0, |cache| cache.pipelines().filter(|p| matches!(p.state, CachedPipelineState::Queued | CachedPipelineState::Creating(_))).count())
     }
 }
 
 /// How many times a frame is drawn again while its pipelines are still being made before it is handed back as it is (a shader that never loads).
 const MAX_REDRAWS: usize = 1000;
+
+/// Redraws in a row with nothing new made (no pipeline, no environment step) after which a frame is handed back as it is.
+const STALLED_REDRAWS: usize = 8;
 
 /// Bevy's own tone curve a look names, its sRGB encoding left to the output (`output::curve` takes these as linear).
 pub(crate) fn bevy_tone_map(name: Option<&str>) -> Option<Tonemapping> {
