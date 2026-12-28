@@ -577,7 +577,7 @@ pub(crate) fn build(
     let headlight_on = options.headlight.unwrap_or(!lit_by_stage);
     let still = |body: Option<usize>| drawn(body) && carried_by(body).is_none();
     // The look's bake: still geometry's light from the lamps and the sky, as the live lights below would give it.
-    let baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
+    let mut baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
         let started = std::time::Instant::now();
         let texture = crate::sky::SkyTexture::open(scene);
         let dome = scene.dome.as_ref().map_or(glam::Vec3::ZERO, |d| d.radiance);
@@ -606,57 +606,72 @@ pub(crate) fn build(
         baked
     });
     // The bake's pages as one texture, a grid of them (four across at most), Rgb9e5.
-    materials.lightmap = baked.as_ref().filter(|b| !b.pages.is_empty()).map(|b| {
-        let (size, count) = (b.page_size, b.pages.len() as u32);
+    // The bake's pages and slots go to the textures and are let go as soon as they are packed (a street's are
+    // gigabytes): only its layout stays.
+    let mut pages = baked.as_mut().map_or_else(Vec::new, |b| std::mem::take(&mut b.pages));
+    let mut slot_pages = baked.as_mut().map_or_else(Vec::new, |b| std::mem::take(&mut b.slots));
+    let page_size = baked.as_ref().map_or(0, |b| b.page_size);
+    materials.lightmap = (!pages.is_empty()).then(|| {
+        let (size, count) = (page_size, pages.len() as u32);
         let across = count.min(4);
         let down = count.div_ceil(across);
         let width = across * size;
-        let mut packed = vec![0u32; (width * down * size) as usize];
-        for (k, texels) in b.pages.iter().enumerate() {
+        let mut packed = vec![0u8; (width * down * size * 4) as usize];
+        // Each page let go once packed, so the bake is never held twice over.
+        for (k, texels) in std::mem::take(&mut pages).into_iter().enumerate() {
             let (px, py) = (k as u32 % across * size, k as u32 / across * size);
             for y in 0..size {
                 for x in 0..size {
                     let t = texels[(y * size + x) as usize];
-                    packed[((py + y) * width + px + x) as usize] = rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]);
+                    let at = (((py + y) * width + px + x) * 4) as usize;
+                    packed[at..at + 4].copy_from_slice(&rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]).to_le_bytes());
                 }
             }
         }
         let mut image = Image::new(
             Extent3d { width, height: down * size, depth_or_array_layers: 1 },
             TextureDimension::D2,
-            bytemuck::cast_slice(&packed).to_vec(),
+            packed,
             TextureFormat::Rgb9e5Ufloat,
             RenderAssetUsages::RENDER_WORLD,
         );
         image.sampler = ImageSampler::linear();
-        // The lamps each texel is lit by live, laid out alike: two lamps (bytes `from..from + 4` of its slots) in an
-        // rgba8 texel, read texel by texel (lamp indices do not blend); a 1x1 blank when the bake keeps fewer.
-        let slot_image = |from: usize| {
-            let used = 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize > from;
-            let (w, h) = if used { (width, down * size) } else { (1, 1) };
-            let mut slots = vec![0u8; (w * h * 4) as usize];
-            if used {
-                for (k, texels) in b.slots.iter().enumerate() {
-                    let (px, py) = (k as u32 % across * size, k as u32 / across * size);
-                    for y in 0..size {
-                        for x in 0..size {
-                            let at = (((py + y) * width + px + x) * 4) as usize;
-                            slots[at..at + 4].copy_from_slice(&texels[(y * size + x) as usize][from..from + 4]);
-                        }
+        // The lamps each texel is lit by live, laid out alike: two lamps (bytes 0..4 of its slots, then 4..8) in an
+        // rgba8 texel each, read texel by texel (lamp indices do not blend); a 1x1 blank when the bake keeps fewer.
+        // Both filled in one pass, each page of slots let go once read.
+        let used = |from: usize| 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize > from;
+        let sized = |from: usize| if used(from) { (width, down * size) } else { (1, 1) };
+        let (first_size, more_size) = (sized(0), sized(4));
+        let mut first = vec![0u8; (first_size.0 * first_size.1 * 4) as usize];
+        let mut more = vec![0u8; (more_size.0 * more_size.1 * 4) as usize];
+        for (k, texels) in std::mem::take(&mut slot_pages).into_iter().enumerate() {
+            let (px, py) = (k as u32 % across * size, k as u32 / across * size);
+            for y in 0..size {
+                for x in 0..size {
+                    let at = (((py + y) * width + px + x) * 4) as usize;
+                    let t = &texels[(y * size + x) as usize];
+                    if used(0) {
+                        first[at..at + 4].copy_from_slice(&t[0..4]);
+                    }
+                    if used(4) {
+                        more[at..at + 4].copy_from_slice(&t[4..8]);
                     }
                 }
             }
-            let mut image = Image::new(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, slots, TextureFormat::Rgba8Unorm, RenderAssetUsages::RENDER_WORLD);
+        }
+        let slot_image = |(w, h): (u32, u32), texels: Vec<u8>| {
+            let mut image = Image::new(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, texels, TextureFormat::Rgba8Unorm, RenderAssetUsages::RENDER_WORLD);
             image.sampler = ImageSampler::nearest();
             image
         };
-        let (slots, more_slots) = (slot_image(0), slot_image(4));
+        let (slots, more_slots) = (slot_image(first_size, first), slot_image(more_size, more));
+        let moon_map = baked.as_ref().and_then(|b| b.moon.as_ref());
         let mut lamps: Vec<bevy::math::Vec4> = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
         lamps.resize(3 * crate::bake::SLOT_LAMPS, bevy::math::Vec4::ZERO);
         lamps.extend(crate::render::moon_entry(scene.sun.as_ref(), options.grade.night.moon_shadows == 3));
-        lamps.extend(crate::render::moon_map_entry(b.moon.as_ref()));
+        lamps.extend(crate::render::moon_map_entry(moon_map));
         // The moon's picture as rg16 float: a depth's whole meters (exact to 2047) and the rest.
-        let moon = b.moon.as_ref().map(|m| {
+        let moon = moon_map.map(|m| {
             let texels: Vec<u8> = m.depth.iter().flat_map(|&d| [half::f16::from_f32(d.floor()), half::f16::from_f32(d - d.floor())]).flat_map(|h| h.to_le_bytes()).collect();
             let mut image = Image::new(Extent3d { width: m.size, height: m.size, depth_or_array_layers: 1 }, TextureDimension::D2, texels, TextureFormat::Rg16Float, RenderAssetUsages::RENDER_WORLD);
             image.sampler = ImageSampler::nearest();
