@@ -367,6 +367,71 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             pbr_input.material.base_color = vec4<f32>(base.rgb * pbr_input.material.metallic, base.a);
         }
     }
+    // A surface lit live (what moves, small props) takes the kept still shadows too: Bevy's shadow of a kept lamp holds
+    // only what moves, so the share of the lamp's diffuse light still geometry blocks is taken back out (as the bake's
+    // lamp light is put in, as light the surface gives off).
+    @if(!PREPASS_PIPELINE) {
+        if !baked {
+            @if(BINDLESS)
+            let slot3 = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+            @if(BINDLESS)
+            let still = bindless_textures_2d[occlusion_indices[slot3].still_texture];
+            @if(!BINDLESS)
+            let still = still_texture;
+            @if(BINDLESS)
+            let still_sampling = bindless_samplers_filtering[occlusion_indices[slot3].still_sampler];
+            @if(!BINDLESS)
+            let still_sampling = still_sampler;
+            if keeps_still(still) {
+                @if(BINDLESS)
+                let shadow_range = occlusion_array[occlusion_indices[slot3].material].contact.y;
+                @if(!BINDLESS)
+                let shadow_range = occlusion_uniform.contact.y;
+                let dims = textureDimensions(still);
+                let row = i32(dims.y) - 1;
+                let p = pbr_input.world_position.xyz;
+                let normal = normalize(pbr_input.world_normal);
+                var blocked = vec3<f32>(0.0);
+                for (var s = 0u; s < STILL_SLOTS; s++) {
+                    let held = textureLoad(still, vec2<i32>(i32(STATE_SLOTS_AT + s), row), 0).r;
+                    if held < 0.5 || held > 1000.0 {
+                        continue;
+                    }
+                    let lamp = u32(round(held)) - 1u;
+                    let at = 3u * lamp;
+                    @if(BINDLESS)
+                    let place = occlusion_array[occlusion_indices[slot3].material].lamps[at];
+                    @if(BINDLESS)
+                    let power = occlusion_array[occlusion_indices[slot3].material].lamps[at + 1u];
+                    @if(BINDLESS)
+                    let aim = occlusion_array[occlusion_indices[slot3].material].lamps[at + 2u];
+                    @if(!BINDLESS)
+                    let place = occlusion_uniform.lamps[at];
+                    @if(!BINDLESS)
+                    let power = occlusion_uniform.lamps[at + 1u];
+                    @if(!BINDLESS)
+                    let aim = occlusion_uniform.lamps[at + 2u];
+                    let to = place.xyz - p;
+                    let d2 = max(dot(to, to), 1e-4);
+                    let reach2 = power.w * power.w;
+                    if d2 >= reach2 || d2 >= shadow_range * shadow_range {
+                        continue;
+                    }
+                    let still_lit = kept_still(still, still_sampling, lamp, p, normal, place.xyz, aim);
+                    if still_lit >= 1.0 {
+                        continue;
+                    }
+                    let toward = to * inverseSqrt(d2);
+                    let window = pow(clamp(1.0 - (d2 / reach2) * (d2 / reach2), 0.0, 1.0), 2.0);
+                    let shaped = lamp_shaping(dot(-toward, aim.xyz), aim.w, place.w) * window;
+                    let moving_lit = live_shadow(place.xyz, pbr_input.world_position, normal, pbr_input.frag_coord, pbr_input.is_orthographic);
+                    blocked += power.xyz * (moving_lit * (1.0 - still_lit) * shaped * max(dot(pbr_input.N, toward), 0.0) / d2);
+                }
+                let diffuse = pbr_input.material.base_color.rgb * (1.0 - pbr_input.material.metallic);
+                pbr_input.material.emissive = vec4<f32>(pbr_input.material.emissive.rgb - blocked * diffuse, pbr_input.material.emissive.a);
+            }
+        }
+    }
     var out: FragmentOutput;
 @if(PREPASS_PIPELINE) {
     out = deferred_output(in, pbr_input);
