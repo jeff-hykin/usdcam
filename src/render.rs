@@ -108,6 +108,16 @@ pub(crate) enum MaterialHandle {
     Standard(Handle<StandardMaterial>),
     Baked(Handle<ExtendedMaterial<StandardMaterial, BakedOcclusion>>),
     Still(Handle<ExtendedMaterial<StandardMaterial, StillOcclusion>>),
+    BakedPlain(Handle<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>),
+    StillPlain(Handle<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>),
+}
+
+/// Whether materials are made without bindless tables (`BakedOcclusionPlain`): on NVIDIA's Vulkan driver.
+static PLAIN_MATERIALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `PLAIN_MATERIALS` for the GPU the engine runs on.
+fn plain_materials(adapter: &wgpu::AdapterInfo) -> bool {
+    adapter.backend == wgpu::Backend::Vulkan && adapter.vendor == 0x10de
 }
 
 impl MaterialHandle {
@@ -129,9 +139,19 @@ impl MaterialHandle {
             if still {
                 let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } = extension;
                 let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } };
+                if PLAIN_MATERIALS.load(std::sync::atomic::Ordering::Relaxed) {
+                    let StillOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } = extended.extension;
+                    let plain = ExtendedMaterial { base: extended.base, extension: StillOcclusionPlain { contact, lightmap, slots, more_slots, lamps, still, moon } };
+                    return MaterialHandle::StillPlain(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>>().add(plain));
+                }
                 return MaterialHandle::Still(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().add(extended));
             }
             let extended = ExtendedMaterial { base: material, extension };
+            if PLAIN_MATERIALS.load(std::sync::atomic::Ordering::Relaxed) {
+                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } = extended.extension;
+                let plain = ExtendedMaterial { base: extended.base, extension: BakedOcclusionPlain { contact, lightmap, slots, more_slots, lamps, still, moon } };
+                return MaterialHandle::BakedPlain(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>>().add(plain));
+            }
             MaterialHandle::Baked(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().add(extended))
         } else {
             MaterialHandle::Standard(world.resource_mut::<Assets<StandardMaterial>>().add(material))
@@ -143,11 +163,14 @@ impl MaterialHandle {
             MaterialHandle::Standard(h) => entity.insert(MeshMaterial3d(h.clone())),
             MaterialHandle::Baked(h) => entity.insert(MeshMaterial3d(h.clone())),
             MaterialHandle::Still(h) => entity.insert(MeshMaterial3d(h.clone())),
+            MaterialHandle::BakedPlain(h) => entity.insert(MeshMaterial3d(h.clone())),
+            MaterialHandle::StillPlain(h) => entity.insert(MeshMaterial3d(h.clone())),
         };
     }
 }
 
 /// A mesh's `primvars:ao` (its second uv set's x) and the look's contact occlusion on the ambient and environment light.
+/// Bindless (all materials one bind group, Bevy's batching); `BakedOcclusionPlain` where that crashes (`plain_materials`).
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
 #[bindless(index_table(range(50..61), binding(100)))]
@@ -335,6 +358,99 @@ impl MaterialExtension for StillOcclusion {
     }
 }
 
+
+/// `BakedOcclusion` and `StillOcclusion` not bindless (a bind group per material), for NVIDIA's Vulkan driver: Bevy's
+/// bindless tables with this shader crashed its shader compiler (driver 595, `libnvidia-gpucomp`) on some pipelines.
+/// Elsewhere the bindless ones are used: on Metal a bind group per material drew 2x1080p at a quarter of the speed.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[uniform(50, BakedOcclusionUniform)]
+pub(crate) struct BakedOcclusionPlain {
+    /// x: how much of the ambient a surface loses with something straight above it; y: how far a lamp's live shadow
+    /// reaches (`Lightmap::shadow_range`); z: the bake's atlas pages across; w: texels on a side of a page.
+    contact: bevy::math::Vec4,
+    /// The bake's atlas (`crate::bake`): a mesh instance tagged as baked (`BAKED_TAG`) takes its diffuse light from
+    /// it instead of the live lights.
+    #[texture(51)]
+    #[sampler(52)]
+    lightmap: Option<Handle<Image>>,
+    /// The lamps each texel of the atlas is lit by live (`bake::Baked::slots`, rgba8: lamp plus one and how much of it
+    /// is unshadowed, twice), its first two and its next two.
+    #[texture(53)]
+    #[sampler(54)]
+    slots: Option<Handle<Image>>,
+    #[texture(55)]
+    #[sampler(56)]
+    more_slots: Option<Handle<Image>>,
+    /// The slots' lamps (`LAMP_TABLE`).
+    lamps: Vec<bevy::math::Vec4>,
+    /// The kept still shadows of the lamps drawing live ones (`still_shadow`): their picture, and in its last row which
+    /// lamps draw live shadows and which each slot holds.
+    #[texture(57)]
+    #[sampler(58)]
+    still: Option<Handle<Image>>,
+    #[texture(59)]
+    #[sampler(60)]
+    moon: Option<Handle<Image>>,
+}
+
+impl From<&BakedOcclusionPlain> for BakedOcclusionUniform {
+    fn from(value: &BakedOcclusionPlain) -> Self {
+        Self::of(value.contact, &value.lamps)
+    }
+}
+
+impl MaterialExtension for BakedOcclusionPlain {
+    fn fragment_shader() -> ShaderRef {
+        ShaderRef::Path(AssetPath::from_path_buf(bevy::asset::embedded_path!("shaders/baked_ao.wesl")).with_source("embedded"))
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        BakedOcclusion::fragment_shader()
+    }
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[uniform(50, BakedOcclusionUniform)]
+pub(crate) struct StillOcclusionPlain {
+    contact: bevy::math::Vec4,
+    #[texture(51)]
+    #[sampler(52)]
+    lightmap: Option<Handle<Image>>,
+    #[texture(53)]
+    #[sampler(54)]
+    slots: Option<Handle<Image>>,
+    #[texture(55)]
+    #[sampler(56)]
+    more_slots: Option<Handle<Image>>,
+    lamps: Vec<bevy::math::Vec4>,
+    #[texture(57)]
+    #[sampler(58)]
+    still: Option<Handle<Image>>,
+    #[texture(59)]
+    #[sampler(60)]
+    moon: Option<Handle<Image>>,
+}
+
+impl From<&StillOcclusionPlain> for BakedOcclusionUniform {
+    fn from(value: &StillOcclusionPlain) -> Self {
+        Self::of(value.contact, &value.lamps)
+    }
+}
+
+impl MaterialExtension for StillOcclusionPlain {
+    fn fragment_shader() -> ShaderRef {
+        BakedOcclusion::fragment_shader()
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        BakedOcclusion::fragment_shader()
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+}
+
 /// An OpenCV pinhole (any principal point, fx and fy apart) as Bevy's projection: usdcam's reversed-depth, far-less
 /// matrix, which is the form Bevy's own perspective takes.
 #[derive(Clone, Debug)]
@@ -403,6 +519,8 @@ pub(crate) struct Engine {
     splats_settled: bool,
     /// A frame was handed back with pipelines never made (said once).
     stall_warned: bool,
+    /// Where the last stall stood (things waiting, environment still filtering): a frame there is not drawn again.
+    stalled_at: Option<(usize, bool)>,
 }
 
 /// Where the sky's environment map is in being made (see `Engine::settle_environment`).
@@ -461,6 +579,8 @@ fn headless() -> Result<SubApps, String> {
     bevy::asset::embedded_asset!(app, "shaders/baked_ao.wesl");
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusion>>::default());
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, StillOcclusion>>::default());
+    app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>::default());
+    app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>::default());
     crate::gaussians::add(&mut app);
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
@@ -485,6 +605,7 @@ impl Engine {
         let device = render.resource::<RenderDevice>().wgpu_device().clone();
         let queue: wgpu::Queue = (**render.resource::<RenderQueue>()).clone();
         let adapter: wgpu::AdapterInfo = (**render.resource::<RenderAdapterInfo>()).clone();
+        PLAIN_MATERIALS.store(plain_materials(&adapter), std::sync::atomic::Ordering::Relaxed);
         let world = apps.main.world_mut();
         let mut built = crate::world::build(world, scene, moving, hidden, options);
         let still = built.still.take().map(|(casters, image)| crate::still_shadow::StillShadows::new(&device, &queue, casters, image));
@@ -497,7 +618,13 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        Ok(Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false })
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
+        // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
+        let staged = std::mem::take(&mut engine.built.staged);
+        engine.stage(staged);
+        let uploads = std::mem::take(&mut engine.built.uploads);
+        engine.upload(uploads);
+        Ok(engine)
     }
 
     /// A camera drawing into `output`'s light target as `options` say; its index.
@@ -695,6 +822,12 @@ impl Engine {
                     for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().iter_mut() {
                         set_live(&mut m.extension.lamps, &live);
                     }
+                    for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>>().iter_mut() {
+                        set_live(&mut m.extension.lamps, &live);
+                    }
+                    for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>>().iter_mut() {
+                        set_live(&mut m.extension.lamps, &live);
+                    }
                 }
                 self.live_lamps = live;
             }
@@ -731,15 +864,20 @@ impl Engine {
         // queued on NVIDIA's Vulkan driver) would otherwise have every frame drawn MAX_REDRAWS times.
         let mut last = (usize::MAX, false);
         let mut stalled = 0;
-        for _ in 0..MAX_REDRAWS {
+        for round in 0..MAX_REDRAWS {
             let settling = self.settle_environment() | self.settle_splats() | self.draw_still();
             let waiting = self.waiting_count();
             if !settling && waiting == 0 {
                 return;
             }
+            // Stalled at the same point a frame before: nothing will change by drawing this one again.
+            if round == 0 && self.stalled_at == Some((waiting, self.environment.generating())) {
+                return;
+            }
             stalled = if (waiting, self.environment.generating()) == last { stalled + 1 } else { 0 };
             last = (waiting, self.environment.generating());
             if stalled >= STALLED_REDRAWS {
+                self.stalled_at = Some(last);
                 if !self.stall_warned {
                     eprintln!("usdcam: {waiting} pipelines never made (the environment map unfiltered: {}); frames are drawn without them", self.environment.generating());
                     self.stall_warned = true;
@@ -848,12 +986,84 @@ impl Engine {
     }
 
     /// Whether any of Bevy's pipelines is queued or compiling.
+    /// Pipelines still being made.
     fn waiting_count(&self) -> usize {
         self.apps
             .sub_apps
             .get(&RenderApp.intern())
             .and_then(|r| r.world().get_resource::<PipelineCache>())
             .map_or(0, |cache| cache.pipelines().filter(|p| matches!(p.state, CachedPipelineState::Queued | CachedPipelineState::Creating(_))).count())
+    }
+
+    /// Hand Bevy `images` (their handles reserved) about `STAGE_BATCH` bytes an update, waiting for each batch to be on
+    /// the GPU, so their staging copies are never all there at once (a street's ~2.7 GB of textures, with the bake's,
+    /// overran an 8 GB laptop GPU, and Bevy then drew nothing).
+    fn stage(&mut self, images: Vec<(Handle<Image>, Image)>) {
+        let mut pending = images.into_iter().peekable();
+        while pending.peek().is_some() {
+            let mut bytes = 0;
+            let mut batch = Vec::new();
+            while let Some((_, image)) = pending.peek() {
+                let size = image.data.as_ref().map_or(0, Vec::len);
+                if !batch.is_empty() && bytes + size > STAGE_BATCH {
+                    break;
+                }
+                bytes += size;
+                batch.extend(pending.next());
+            }
+            let mut assets = self.apps.main.world_mut().resource_mut::<Assets<Image>>();
+            let ids: Vec<AssetId<Image>> = batch.iter().map(|(h, _)| h.id()).collect();
+            for (handle, image) in batch {
+                let _ = assets.insert(handle.id(), image);
+            }
+            for _ in 0..MAX_REDRAWS {
+                self.apps.update();
+                let on_gpu = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()).is_some_and(|gpu| ids.iter().all(|id| gpu.get(*id).is_some()));
+                if on_gpu {
+                    break;
+                }
+            }
+            let index = self.queue.submit([]);
+            let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+        }
+    }
+
+    /// Write the large images' texels (`world::Upload`) in pieces of `UPLOAD_PIECE` bytes, each submitted and waited
+    /// for, so one piece's staging copy is on the GPU at a time. Their (empty) textures are made on Bevy's next updates.
+    fn upload(&mut self, uploads: Vec<crate::world::Upload>) {
+        if uploads.is_empty() {
+            return;
+        }
+        for _ in 0..MAX_REDRAWS {
+            let ready = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()).is_some_and(|gpu| uploads.iter().all(|u| gpu.get(&u.image).is_some()));
+            if ready {
+                break;
+            }
+            self.apps.update();
+        }
+        let Some(gpu) = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()) else { return };
+        for u in &uploads {
+            let Some(image) = gpu.get(&u.image) else {
+                tracing::warn!("an image to upload in pieces never reached the GPU");
+                continue;
+            };
+            let rows_per_piece = (UPLOAD_PIECE as u32 / u.row_bytes.max(1)).max(1);
+            let mut row = 0;
+            while row < u.rows {
+                let rows = rows_per_piece.min(u.rows - row);
+                let start = (row * u.row_bytes) as usize;
+                let width = image.texture_descriptor.size.width;
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &image.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: row, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    &u.texels[start..start + (rows * u.row_bytes) as usize],
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(u.row_bytes), rows_per_image: Some(rows) },
+                    wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
+                );
+                let index = self.queue.submit([]);
+                let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+                row += rows;
+            }
+        }
     }
 }
 
@@ -862,6 +1072,13 @@ const MAX_REDRAWS: usize = 1000;
 
 /// Redraws in a row with nothing new made (no pipeline, no environment step) after which a frame is handed back as it is.
 const STALLED_REDRAWS: usize = 8;
+
+/// Bytes of textures handed to Bevy in one update before the first frame (`Engine::stage`).
+const STAGE_BATCH: usize = 256 << 20;
+
+/// Bytes of a large image written to the GPU at a time (`Engine::upload`).
+const UPLOAD_PIECE: usize = 64 << 20;
+
 
 /// Bevy's own tone curve a look names, its sRGB encoding left to the output (`output::curve` takes these as linear).
 pub(crate) fn bevy_tone_map(name: Option<&str>) -> Option<Tonemapping> {

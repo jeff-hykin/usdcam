@@ -61,6 +61,34 @@ pub(crate) struct Built {
     pub baked: bool,
     /// The still geometry casting the kept lamp shadows, and their picture (`still_shadow`).
     pub still: Option<(crate::still_shadow::StillCasters, Handle<Image>)>,
+    /// Images too large to hand Bevy whole (the bake's): made empty, their texels written in pieces once on the GPU.
+    pub uploads: Vec<Upload>,
+    /// The materials' textures, their handles reserved, handed to Bevy a batch at a time (`render::Engine::stage`).
+    pub staged: Vec<(Handle<Image>, Image)>,
+}
+
+/// An image made empty whose texels are written in pieces (`render::Engine::upload`): Bevy uploads each image from one
+/// staging copy as large as itself, and a baked street's (three of 1 GB at once) overran an 8 GB laptop GPU.
+pub(crate) struct Upload {
+    pub image: Handle<Image>,
+    pub texels: Vec<u8>,
+    /// Bytes a row of texels takes, and rows.
+    pub row_bytes: u32,
+    pub rows: u32,
+}
+
+/// Images whose texels are at least this many bytes go to the GPU in pieces (`Upload`).
+const UPLOAD_IN_PIECES: usize = 64 << 20;
+
+/// `image` as Bevy makes it: whole, or empty with its texels kept for `Upload` when large.
+fn deferred(mut image: Image, uploads: &mut Vec<(usize, Vec<u8>, u32, u32)>, at: usize) -> Image {
+    if image.data.as_ref().is_some_and(|d| d.len() >= UPLOAD_IN_PIECES) {
+        let texels = image.data.take().unwrap_or_default();
+        let size = image.texture_descriptor.size;
+        let row_bytes = texels.len() as u32 / size.height.max(1);
+        uploads.push((at, texels, row_bytes, size.height));
+    }
+    image
 }
 
 /// A lamp's light, where it is and its intensity (usdcam's units), to choose which few cast shadows.
@@ -509,13 +537,18 @@ pub(crate) fn build(
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
+    // Handed to Bevy a batch at a time before the first frame (`render::Engine::stage`), not all at once: each goes up
+    // from a staging copy as large as itself.
     let mut images: HashMap<Wanted, Handle<Image>> = HashMap::new();
+    let mut staged: Vec<(Handle<Image>, Image)> = Vec::new();
     {
-        let mut assets = world.resource_mut::<Assets<Image>>();
+        let assets = world.resource::<Assets<Image>>();
         for (w, img) in wanted.iter().zip(decoded) {
             match img {
                 Some(img) => {
-                    images.insert(w.clone(), assets.add(img));
+                    let handle = assets.reserve_handle();
+                    images.insert(w.clone(), handle.clone());
+                    staged.push((handle, img));
                 }
                 None => tracing::warn!(?w, "a texture that does not decode is left out"),
             }
@@ -608,6 +641,7 @@ pub(crate) fn build(
     // The bake's pages as one texture, a grid of them (four across at most), Rgb9e5.
     // The bake's pages and slots go to the textures and are let go as soon as they are packed (a street's are
     // gigabytes): only its layout stays.
+    let mut uploads: Vec<Upload> = Vec::new();
     let mut pages = baked.as_mut().map_or_else(Vec::new, |b| std::mem::take(&mut b.pages));
     let mut slot_pages = baked.as_mut().map_or_else(Vec::new, |b| std::mem::take(&mut b.slots));
     let page_size = baked.as_ref().map_or(0, |b| b.page_size);
@@ -677,9 +711,15 @@ pub(crate) fn build(
             image.sampler = ImageSampler::nearest();
             image
         });
+        let mut pieces = Vec::new();
+        let (image, slots, more_slots) = (deferred(image, &mut pieces, 0), deferred(slots, &mut pieces, 1), deferred(more_slots, &mut pieces, 2));
+        let moon = moon.map(|m| deferred(m, &mut pieces, 3));
         let mut images = world.resource_mut::<Assets<Image>>();
+        let handles = [images.add(image), images.add(slots), images.add(more_slots)];
         let moon = moon.map(|m| images.add(m));
-        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slots), more_slots: images.add(more_slots), across, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None, moon }
+        uploads.extend(pieces.into_iter().map(|(at, texels, row_bytes, rows)| Upload { image: if at == 3 { moon.clone().unwrap_or_default() } else { handles[at].clone() }, texels, row_bytes, rows }));
+        let [atlas, slots, more_slots] = handles;
+        crate::render::Lightmap { atlas, slots, more_slots, across, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None, moon }
     });
     // In a baked stage, a spot lamp drawing a live shadow keeps its still geometry's shadow, drawn once
     // (`still_shadow`): its live shadow draws only what moves.
@@ -1036,7 +1076,7 @@ pub(crate) fn build(
         };
         (casters, image)
     });
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still }
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged }
 }
 
 #[cfg(test)]
