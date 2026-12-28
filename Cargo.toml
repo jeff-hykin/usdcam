@@ -65,11 +65,11 @@ bevy = { version = "0.20.1", default-features = false, features = [
 ] }
 bevy_gaussian_splatting = { version = "9.0.1", default-features = false, features = ["planar", "buffer_storage", "sh3", "sort_radix", "io_flexbuffers"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+obvhs = "0.4"
+rayon = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
-obvhs = "0.4"
-rayon = "1"
 
 [profile.release]
 lto = "thin"
