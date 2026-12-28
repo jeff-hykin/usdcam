@@ -416,6 +416,64 @@ fn channel_of(image: &image::RgbaImage, channel: u8) -> impl Fn(u32, u32) -> u8 
     move |x, y| image.get_pixel(x, y)[c]
 }
 
+/// BC formats a compressed texture's cache file names by index.
+const CACHED_FORMATS: [TextureFormat; 5] =
+    [TextureFormat::Bc1RgbaUnorm, TextureFormat::Bc1RgbaUnormSrgb, TextureFormat::Bc3RgbaUnorm, TextureFormat::Bc3RgbaUnormSrgb, TextureFormat::Bc5RgUnorm];
+
+/// `decode`, its block-compressed result kept in usdcam's cache (compressing a street's textures took ~30 s a start):
+/// keyed by what is wanted and its files' sizes and modification times.
+fn decode_cached(wanted: &Wanted) -> Option<Image> {
+    use std::hash::{Hash, Hasher};
+    let file = (BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed)).then(crate::cache::directory).flatten().map(|dir| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        1u32.hash(&mut h);
+        format!("{wanted:?}").hash(&mut h);
+        let files: Vec<&String> = match wanted {
+            Wanted::Color { file, .. } | Wanted::Normal { file, .. } => vec![file],
+            Wanted::MetalRough { roughness, metallic, .. } => roughness.iter().chain(metallic).map(|(f, _)| f).collect(),
+        };
+        for f in files {
+            if let Ok(m) = std::fs::metadata(f) {
+                m.len().hash(&mut h);
+                m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).hash(&mut h);
+            }
+        }
+        dir.join(format!("texture-{:016x}.bc", h.finish()))
+    });
+    let wrap = match wanted {
+        Wanted::Color { wrap, .. } | Wanted::Normal { wrap, .. } | Wanted::MetalRough { wrap, .. } => *wrap,
+    };
+    if let Some(bytes) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
+        // Format index, width, height, levels, then the levels' blocks.
+        if bytes.len() > 13 {
+            let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or_default());
+            if let Some(&format) = CACHED_FORMATS.get(usize::from(bytes[0])) {
+                let mut out = Image::new_uninit(Extent3d { width: word(1), height: word(5), depth_or_array_layers: 1 }, TextureDimension::D2, format, RenderAssetUsages::RENDER_WORLD);
+                out.texture_descriptor.mip_level_count = word(9);
+                out.data = Some(bytes[13..].to_vec());
+                out.sampler = sampler(wrap);
+                return Some(out);
+            }
+        }
+    }
+    let image = decode(wanted)?;
+    if let (Some(file), Some(index)) = (&file, CACHED_FORMATS.iter().position(|f| *f == image.texture_descriptor.format)) {
+        let size = image.texture_descriptor.size;
+        let mut bytes = vec![index as u8];
+        for v in [size.width, size.height, image.texture_descriptor.mip_level_count] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(image.data.as_deref().unwrap_or_default());
+        let partial = file.with_extension(format!("{}.partial", std::process::id()));
+        if std::fs::write(&partial, &bytes).and_then(|_| std::fs::rename(&partial, file)).is_ok() {
+            if let Some(dir) = file.parent() {
+                crate::cache::evict(dir, file);
+            }
+        }
+    }
+    Some(image)
+}
+
 fn decode(wanted: &Wanted) -> Option<Image> {
     match wanted {
         Wanted::Color { file, raw, wrap } => Some(mipmapped(image::open(file).ok()?.to_rgba8(), !raw, *wrap, Texels::Colour)),
@@ -581,7 +639,7 @@ pub(crate) fn build(
     let decoded: Vec<Option<Image>> = std::thread::scope(|s| {
         let handles: Vec<_> = wanted
             .chunks(wanted.len().div_ceil(threads).max(1))
-            .map(|chunk| s.spawn(move || chunk.iter().map(decode).collect::<Vec<_>>()))
+            .map(|chunk| s.spawn(move || chunk.iter().map(decode_cached).collect::<Vec<_>>()))
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });

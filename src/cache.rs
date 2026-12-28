@@ -273,7 +273,7 @@ fn max_bytes() -> u64 {
 }
 
 /// Delete the least recently used scenes until the directory is under the cap, never `keep` (the one just written).
-fn evict(dir: &Path, keep: &Path) {
+pub(crate) fn evict(dir: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
