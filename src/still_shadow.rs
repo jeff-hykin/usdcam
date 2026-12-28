@@ -79,7 +79,11 @@ impl StillCasters {
 
 /// The pictures, and which lamp each slot holds.
 pub(crate) struct StillShadows {
-    casters: StillCasters,
+    casters: Arc<StillCasters>,
+    /// The casters of lamps gathered ahead (the next nearest), on the GPU, and those being gathered.
+    ready: std::collections::HashMap<usize, Ready>,
+    gathering: std::collections::HashSet<usize>,
+    gathered: (std::sync::mpsc::Sender<(usize, Gathered)>, std::sync::mpsc::Receiver<(usize, Gathered)>),
     /// The pictures side by side (R16Float, the lamp's distance to what it sees), as materials bind it.
     pub(crate) image: Handle<Image>,
     depth: wgpu::TextureView,
@@ -276,7 +280,7 @@ impl StillShadows {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        StillShadows { casters, image, depth, pipeline, clear, layout, sampler, blank: blank.create_view(&Default::default()), slots: [None; STILL_SLOTS] }
+        StillShadows { casters: Arc::new(casters), ready: Default::default(), gathering: Default::default(), gathered: std::sync::mpsc::channel(), image, depth, pipeline, clear, layout, sampler, blank: blank.create_view(&Default::default()), slots: [None; STILL_SLOTS] }
     }
 
     /// Give the lamps drawing live shadows (`live`, scene indices) slots, keeping a lamp's where it already has one.
@@ -318,6 +322,34 @@ impl StillShadows {
         (views, bevy::math::Vec4::from_array(lamps), bevy::math::Vec4::from_array(texels))
     }
 
+    /// Gather the casters of `lamps` (the next nearest, likely to draw a live shadow soon) on other cores, so a lamp
+    /// joining the live ones draws its picture without gathering then; the oldest gathered beyond a few are dropped.
+    pub(crate) fn prefetch(&mut self, lamps: &[usize], device: &wgpu::Device, queue: &wgpu::Queue) {
+        while let Ok((lamp, gathered)) = self.gathered.1.try_recv() {
+            self.gathering.remove(&lamp);
+            self.ready.insert(lamp, Ready::new(device, queue, gathered));
+        }
+        let held: Vec<usize> = self.slots.iter().flatten().map(|(l, _)| *l).collect();
+        // Kept a while (a lamp's rank flickers as the camera moves), the farthest dropped past a few.
+        while self.ready.len() > 2 * STILL_SLOTS {
+            let position = |l: &usize| self.casters.lamps[*l].position;
+            let at = lamps.first().map_or(Vec3::ZERO, |l| position(l));
+            let Some(&far) = self.ready.keys().max_by(|a, b| position(a).distance(at).total_cmp(&position(b).distance(at))) else { break };
+            self.ready.remove(&far);
+        }
+        for &lamp in lamps.iter().filter(|&&i| StillCasters::keeps(&self.casters.lamps, i)) {
+            if self.ready.contains_key(&lamp) || self.gathering.contains(&lamp) || held.contains(&lamp) {
+                continue;
+            }
+            self.gathering.insert(lamp);
+            let (casters, send) = (self.casters.clone(), self.gathered.0.clone());
+            // On one core: the frame being drawn keeps the rest.
+            rayon::spawn(move || {
+                let _ = send.send((lamp, gather(&casters, lamp, false)));
+            });
+        }
+    }
+
     /// Whether a slot's lamp is not drawn yet.
     pub(crate) fn pending(&self) -> bool {
         self.slots.iter().any(|s| s.is_some_and(|(_, drawn)| !drawn))
@@ -348,45 +380,10 @@ impl StillShadows {
             let Some((lamp, false)) = self.slots[k] else { continue };
             let l = &self.casters.lamps[lamp];
             let view = lamp_view(l, self.casters.range);
-            // What lies within the lamp's live-shadow range, by material.
-            // What lies in its cone within its live-shadow range, placed on every core.
-            let near: Vec<&Caster> = self.casters.casters.iter().filter(|c| crate::world::lit_by(l, self.casters.range, c.center, c.radius)).collect();
-            let placed: Vec<(usize, std::borrow::Cow<[[f32; 5]]>)> = near
-                .par_iter()
-                .map(|c| match &c.corners {
-                    Corners::Own(corners) => (c.material, std::borrow::Cow::Borrowed(&corners[..])),
-                    Corners::Placed { mesh, transform } => (
-                        c.material,
-                        std::borrow::Cow::Owned(
-                            self.casters.meshes[*mesh]
-                                .iter()
-                                .map(|v| {
-                                    let p = transform.transform_point3(Vec3::new(v[0], v[1], v[2]));
-                                    [p.x, p.y, p.z, v[3], v[4]]
-                                })
-                                .collect(),
-                        ),
-                    ),
-                })
-                .collect();
-            let mut by_look: Vec<Vec<[f32; 5]>> = vec![Vec::new(); self.casters.looks.len()];
-            for (material, corners) in &placed {
-                by_look[*material].extend_from_slice(corners);
-            }
-            let vertices: Vec<[f32; 5]> = by_look.iter().flatten().copied().collect();
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("still shadow casters"),
-                size: (vertices.len().max(1) * 20) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&vertices));
+            let ready = self.ready.remove(&lamp).unwrap_or_else(|| Ready::new(device, queue, gather(&self.casters, lamp, true)));
+            let buffer = &ready.buffer;
             let mut draws = Vec::new();
-            let mut at = 0u32;
-            for (m, part) in by_look.iter().enumerate() {
-                if part.is_empty() {
-                    continue;
-                }
+            for (m, range) in ready.ranges.iter().cloned() {
                 let look = &self.casters.looks[m];
                 let uniform = ViewUniform {
                     clip_from_world: view.to_cols_array_2d(),
@@ -412,9 +409,7 @@ impl StillShadows {
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                     ],
                 });
-                let count = part.len() as u32;
-                draws.push((bind, at..at + count));
-                at += count;
+                draws.push((bind, range));
             }
             let mut encoder = device.create_command_encoder(&Default::default());
             {
@@ -452,5 +447,67 @@ impl StillShadows {
             self.slots[k] = Some((lamp, true));
         }
         true
+    }
+}
+
+/// A lamp's casters: what lies in its cone within its live-shadow range, placed, by material.
+pub(crate) struct Gathered {
+    corners: Vec<[f32; 5]>,
+    /// Per material with any: its corners' range.
+    ranges: Vec<(usize, std::ops::Range<u32>)>,
+}
+
+/// `parallel`: on every core (the frame waits on it), else on the calling thread alone.
+fn gather(casters: &StillCasters, lamp: usize, parallel: bool) -> Gathered {
+    let l = &casters.lamps[lamp];
+    let near: Vec<&Caster> = casters.casters.iter().filter(|c| crate::world::lit_by(l, casters.range, c.center, c.radius)).collect();
+    fn place<'a>(c: &&'a Caster, meshes: &[Arc<Vec<[f32; 5]>>]) -> (usize, std::borrow::Cow<'a, [[f32; 5]]>) {
+        match &c.corners {
+            Corners::Own(corners) => (c.material, std::borrow::Cow::Borrowed(&corners[..])),
+            Corners::Placed { mesh, transform } => (
+                c.material,
+                std::borrow::Cow::Owned(
+                    meshes[*mesh]
+                        .iter()
+                        .map(|v| {
+                            let p = transform.transform_point3(Vec3::new(v[0], v[1], v[2]));
+                            [p.x, p.y, p.z, v[3], v[4]]
+                        })
+                        .collect(),
+                ),
+            ),
+        }
+    }
+    let placed: Vec<(usize, std::borrow::Cow<[[f32; 5]]>)> =
+        if parallel { near.par_iter().map(|c| place(c, &casters.meshes)).collect() } else { near.iter().map(|c| place(c, &casters.meshes)).collect() };
+    let mut by_look: Vec<Vec<[f32; 5]>> = vec![Vec::new(); casters.looks.len()];
+    for (material, corners) in &placed {
+        by_look[*material].extend_from_slice(corners);
+    }
+    let mut ranges = Vec::new();
+    let mut at = 0u32;
+    for (m, part) in by_look.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+        ranges.push((m, at..at + part.len() as u32));
+        at += part.len() as u32;
+    }
+    Gathered { corners: by_look.concat(), ranges }
+}
+
+/// Gathered casters on the GPU.
+struct Ready {
+    buffer: wgpu::Buffer,
+    ranges: Vec<(usize, std::ops::Range<u32>)>,
+}
+
+impl Ready {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, gathered: Gathered) -> Ready {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("still shadow casters"),
+            size: (gathered.corners.len().max(1) * 20) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&gathered.corners));
+        Ready { buffer, ranges: gathered.ranges }
     }
 }

@@ -639,6 +639,11 @@ impl Engine {
             // On baked surfaces these lamps' light takes their live shadow in place of the bake's (a shadowmask).
             let mut live: Vec<usize> = order.iter().take(self.lamp_shadows).map(|o| o.2).collect();
             live.sort_unstable();
+            // The next nearest are likely to join them: their kept shadows' casters are gathered ahead.
+            if let Some(still) = self.still.as_mut() {
+                let next: Vec<usize> = order.iter().skip(self.lamp_shadows).take(self.lamp_shadows.max(1)).map(|o| o.2).collect();
+                still.prefetch(&next, &self.device, &self.queue);
+            }
             if live != self.live_lamps {
                 // The kept still shadows follow the live lamps: a lamp new among them has its slot drawn (below).
                 let still = self.still.as_mut().and_then(|s| s.assign(&live).then(|| s.uniform()));
