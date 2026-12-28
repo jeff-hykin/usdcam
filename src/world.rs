@@ -591,7 +591,9 @@ pub(crate) fn build(
         };
         let lamps: &[crate::scene::Lamp] = if lamps_on { &scene.lamps } else { &[] };
         let settings = crate::bake::Settings { texels_per_meter: options.grade.bake_texels_per_meter, slot_lamps: options.grade.bake_lamps_per_texel, ..Default::default() };
-        let light = crate::bake::Light { lamps, sky: &sky };
+        // moonShadows 3: the moon's light and still geometry's shadow of it baked too, in a slot where it is the brightest.
+        let moon = scene.sun.as_ref().filter(|s| s.shadows && options.grade.night.moon_shadows == 3).map(|s| (s.direction.normalize_or(glam::Vec3::NEG_Z), s.irradiance));
+        let light = crate::bake::Light { lamps, sky: &sky, moon };
         let key = crate::bake::key(scene, &still, &light, &settings);
         let baked = crate::cache::baked(key, || crate::bake::bake(scene, &still, &light, &settings));
         // USDCAM_BAKE_USDA=<file>: the bake's marks as a layer to sublayer over the stage (`bake::marks_usda`).
@@ -649,9 +651,20 @@ pub(crate) fn build(
             image
         };
         let (slots, more_slots) = (slot_image(0), slot_image(4));
-        let lamps = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
+        let mut lamps: Vec<bevy::math::Vec4> = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
+        lamps.resize(3 * crate::bake::SLOT_LAMPS, bevy::math::Vec4::ZERO);
+        lamps.extend(crate::render::moon_entry(scene.sun.as_ref(), options.grade.night.moon_shadows == 3));
+        lamps.extend(crate::render::moon_map_entry(b.moon.as_ref()));
+        // The moon's picture as rg16 float: a depth's whole meters (exact to 2047) and the rest.
+        let moon = b.moon.as_ref().map(|m| {
+            let texels: Vec<u8> = m.depth.iter().flat_map(|&d| [half::f16::from_f32(d.floor()), half::f16::from_f32(d - d.floor())]).flat_map(|h| h.to_le_bytes()).collect();
+            let mut image = Image::new(Extent3d { width: m.size, height: m.size, depth_or_array_layers: 1 }, TextureDimension::D2, texels, TextureFormat::Rg16Float, RenderAssetUsages::RENDER_WORLD);
+            image.sampler = ImageSampler::nearest();
+            image
+        });
         let mut images = world.resource_mut::<Assets<Image>>();
-        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slots), more_slots: images.add(more_slots), across, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None }
+        let moon = moon.map(|m| images.add(m));
+        crate::render::Lightmap { atlas: images.add(image), slots: images.add(slots), more_slots: images.add(more_slots), across, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None, moon }
     });
     // In a baked stage, a spot lamp drawing a live shadow keeps its still geometry's shadow, drawn once
     // (`still_shadow`): its live shadow draws only what moves.
@@ -872,13 +885,18 @@ pub(crate) fn build(
             DirectionalLight {
                 illuminance: pi * peak,
                 color: Color::linear_rgb(sun.irradiance.x / peak, sun.irradiance.y / peak, sun.irradiance.z / peak),
-                shadow_maps_enabled: options.shadows && sun.shadows,
+                shadow_maps_enabled: sun.shadows && if baked.is_some() { options.grade.night.moon_shadows > 0 } else { options.shadows },
                 ..default()
             },
-            // The cascades reach across the whole stage and no further: nothing past it casts or catches a shadow.
-            CascadeShadowConfigBuilder { maximum_distance: (high - low).length().max(1.0), ..default() }.build(),
-            // Everything casts the sun's shadow, still geometry too.
-            RenderLayers::from_layers(&[0, STILL_LAYER]),
+            // The cascades reach across the whole stage and no further: nothing past it casts or catches a shadow. In a
+            // baked stage (a moon over a night street) only what moves casts it, within the live-shadow range of the
+            // camera: still geometry takes the moon's light live, unshadowed, or (moonShadows 3) its bake's shadow of it.
+            if baked.is_some() && matches!(options.grade.night.moon_shadows, 1 | 3) {
+                CascadeShadowConfigBuilder { maximum_distance: options.grade.night.lamp_shadow_range.max(1.0), ..default() }.build()
+            } else {
+                CascadeShadowConfigBuilder { maximum_distance: (high - low).length().max(1.0), ..default() }.build()
+            },
+            if baked.is_some() && matches!(options.grade.night.moon_shadows, 1 | 3) { RenderLayers::layer(0) } else { RenderLayers::from_layers(&[0, STILL_LAYER]) },
             Transform::IDENTITY.looking_to(d, if d.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z }),
         ));
     }

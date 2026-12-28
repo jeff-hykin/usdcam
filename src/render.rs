@@ -124,10 +124,11 @@ impl MaterialHandle {
                 more_slots: lightmap.map(|l| l.more_slots.clone()),
                 lamps: lightmap.map_or_else(Vec::new, |l| l.lamps.clone()),
                 still: lightmap.and_then(|l| l.still.clone()),
+                moon: lightmap.and_then(|l| l.moon.clone()),
             };
             if still {
-                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still } = extension;
-                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps, still } };
+                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } = extension;
+                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } };
                 return MaterialHandle::Still(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().add(extended));
             }
             let extended = ExtendedMaterial { base: material, extension };
@@ -149,7 +150,7 @@ impl MaterialHandle {
 /// A mesh's `primvars:ao` (its second uv set's x) and the look's contact occlusion on the ambient and environment light.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
-#[bindless(index_table(range(50..59), binding(100)))]
+#[bindless(index_table(range(50..61), binding(100)))]
 pub(crate) struct BakedOcclusion {
     /// x: how much of the ambient a surface loses with something straight above it; y: how far a lamp's live shadow
     /// reaches (`Lightmap::shadow_range`); z: the bake's atlas pages across; w: texels on a side of a page.
@@ -174,6 +175,10 @@ pub(crate) struct BakedOcclusion {
     #[texture(57)]
     #[sampler(58)]
     still: Option<Handle<Image>>,
+    /// The baked moon's still shadow (`bake::MoonMap`, rg16 float: a depth's whole meters and the rest).
+    #[texture(59)]
+    #[sampler(60)]
+    moon: Option<Handle<Image>>,
 }
 
 /// The bake as materials take it.
@@ -191,10 +196,37 @@ pub(crate) struct Lightmap {
     pub(crate) shadow_range: f32,
     /// The kept still lamp shadows' picture (`still_shadow`), when kept.
     pub(crate) still: Option<Handle<Image>>,
+    /// The baked moon's still shadow (`bake::MoonMap`), when the bake holds the moon.
+    pub(crate) moon: Option<Handle<Image>>,
 }
 
-/// Vec4s in the lamp table, three per lamp.
-pub(crate) const LAMP_TABLE: usize = 3 * crate::bake::SLOT_LAMPS;
+/// Vec4s in the lamp table: three per lamp, then the moon's (`moon_entry`), then its picture's (`moon_map_entry`).
+pub(crate) const LAMP_TABLE: usize = 3 * crate::bake::SLOT_LAMPS + 5;
+
+/// The sun or moon in the lamp table (after the lamps): the way its light travels and whether there is one (1; 2 when
+/// the bake holds it, `bake::Light::moon`), and its irradiance. Baked surfaces take its light live, shadowed by what
+/// moves (`world::build`) and, baked, by the bake's slot.
+pub(crate) fn moon_entry(sun: Option<&crate::scene::Sun>, baked: bool) -> [bevy::math::Vec4; 2] {
+    match sun {
+        Some(s) => [
+            bevy::math::Vec4::new(s.direction.x, s.direction.y, s.direction.z, if baked { 2.0 } else { 1.0 }),
+            bevy::math::Vec4::new(s.irradiance.x, s.irradiance.y, s.irradiance.z, 0.0),
+        ],
+        None => [bevy::math::Vec4::ZERO; 2],
+    }
+}
+
+/// The moon's picture in the lamp table (`bake::MoonMap`): its corner and meters a texel, its axes with its texels on
+/// a side (0: none) and nothing.
+pub(crate) fn moon_map_entry(map: Option<&crate::bake::MoonMap>) -> [bevy::math::Vec4; 3] {
+    match map {
+        Some(m) => {
+            let v = |a: [f32; 3], w: f32| bevy::math::Vec4::new(a[0], a[1], a[2], w);
+            [v(m.origin, m.cell), v(m.u, m.size as f32), v(m.v, 0.0)]
+        }
+        None => [bevy::math::Vec4::ZERO; 3],
+    }
+}
 
 /// A lamp in the table: its position and softness, its intensity and reach (negative while it draws a live shadow,
 /// which then stands in for the bake's), its axis and cone (-2: omni).
@@ -262,7 +294,7 @@ impl MaterialExtension for BakedOcclusion {
 /// shades (its sky rays see every still occluder): only moving meshes, whose occlusion the bake cannot hold, are in it.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, BakedOcclusionUniform, binding_array(101))]
-#[bindless(index_table(range(50..59), binding(100)))]
+#[bindless(index_table(range(50..61), binding(100)))]
 pub(crate) struct StillOcclusion {
     contact: bevy::math::Vec4,
     #[texture(51)]
@@ -278,6 +310,9 @@ pub(crate) struct StillOcclusion {
     #[texture(57)]
     #[sampler(58)]
     still: Option<Handle<Image>>,
+    #[texture(59)]
+    #[sampler(60)]
+    moon: Option<Handle<Image>>,
 }
 
 impl From<&StillOcclusion> for BakedOcclusionUniform {

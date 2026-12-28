@@ -44,8 +44,8 @@ fn main() -> Result<(), String> {
     lamp.omni = true;
     let one = |_: Vec3| Vec3::ONE;
     let none = |_: Vec3| Vec3::ZERO;
-    let sky = bake(scene, &|_| true, &Light { lamps: &[], sky: &one }, &settings);
-    let lit = bake(scene, &|_| true, &Light { lamps: std::slice::from_ref(&lamp), sky: &none }, &settings);
+    let sky = bake(scene, &|_| true, &Light { lamps: &[], sky: &one, moon: None }, &settings);
+    let lit = bake(scene, &|_| true, &Light { lamps: std::slice::from_ref(&lamp), sky: &none, moon: None }, &settings);
     // The layout is the same for both (it depends on the geometry and settings alone).
     let page = sky.page_size as f32;
     let near = |v: Vec3| (v.x - cx).hypot(v.y - cy) <= radius;

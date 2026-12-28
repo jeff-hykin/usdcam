@@ -47,6 +47,9 @@ pub struct Settings {
     /// lands, times that surface's color); 0 for direct light alone.
     #[serde(default)]
     pub bounce_rays: u32,
+    /// Rays from each bounce's surface gathering a second bounce onto it; 0 for one bounce.
+    #[serde(default)]
+    pub second_bounce_rays: u32,
     /// How many of the lamps lighting a texel its shadowmask keeps apart (1 to `MAX_SLOTS`, Unity's 4): the renderer
     /// lights those per pixel (normal maps, live shadows near the camera), the rest are in its baked light.
     #[serde(default = "default_slot_lamps")]
@@ -62,7 +65,7 @@ pub const MAX_SLOTS: usize = 4;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, slot_lamps: MAX_SLOTS as u32 }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, slot_lamps: MAX_SLOTS as u32 }
     }
 }
 
@@ -72,6 +75,9 @@ pub struct Light<'a> {
     pub lamps: &'a [Lamp],
     /// The sky's radiance from a direction (z up), what a surface open to all of it shows.
     pub sky: &'a (dyn Fn(Vec3) -> Vec3 + Sync),
+    /// The moon baked with the lamps (the way its light travels, a surface facing it lit this), its shadow in a slot
+    /// (`MOON_SLOT`) where it lights a texel more than the lamps; None leaves it to the live lights.
+    pub moon: Option<(Vec3, Vec3)>,
 }
 
 /// A still instance's place in the atlas: its page and the rectangle (in that page's uv, min then max) its mesh's
@@ -106,7 +112,31 @@ pub struct Baked {
     pub placements: Vec<Option<Slot>>,
     /// Per part (geometry merged across the stage): its baked tiles, each its own instance.
     pub parts: Vec<Vec<Tile>>,
+    /// With a baked moon (`Light::moon`), still geometry's shadow of it for what is lit live (`MoonMap`).
+    #[serde(default)]
+    pub moon: Option<MoonMap>,
 }
+
+/// Still geometry's shadow of the moon, as a picture looking along its light (an orthographic shadow map, drawn once
+/// as games cache a static one): per texel the distance along the light from a plane above the stage to the first
+/// still surface, so what is lit live (props too fine to bake, cars, people) takes the shadow of a roof above it.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct MoonMap {
+    /// Texels on a side, and meters a texel spans.
+    pub size: u32,
+    pub cell: f32,
+    /// Texel (0, 0)'s corner on the plane, and the plane's axes (across, down); the light travels along their cross.
+    pub origin: [f32; 3],
+    pub u: [f32; 3],
+    pub v: [f32; 3],
+    /// Rows from the first, meters (`MOON_MAP_FAR` where nothing still lies below).
+    pub depth: Vec<f32>,
+}
+
+/// Texels on a side of `MoonMap` (a street 400 m across: 10 cm a texel).
+pub const MOON_MAP_SIZE: u32 = 4096;
+/// `MoonMap::depth` where the light meets nothing (the largest whole number a half float holds exactly).
+pub const MOON_MAP_FAR: f32 = 2047.0;
 
 /// A square of a part's triangles (`TILE` meters on a side, by their centers), baked as an instance of its own.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -133,6 +163,7 @@ impl Baked {
             mesh_texels: self.mesh_texels.clone(),
             placements: self.placements.clone(),
             parts: self.parts.clone(),
+            moon: self.moon.clone(),
         }
     }
 }
@@ -157,6 +188,11 @@ pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, 
         bytes(&[u8::from(still(part.body))]);
         bytes(&part.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
         bytes(bytemuck::cast_slice(&part.vertices));
+    }
+    if let Some((way, irradiance)) = light.moon {
+        // The moon's bake has its own version (3: a texel's share of it, its bounce, its picture), so a change to it leaves lamp-only bakes be.
+        bytes(&3u32.to_le_bytes());
+        bytes(bytemuck::cast_slice(&[way.to_array(), irradiance.to_array()]));
     }
     for l in light.lamps {
         bytes(bytemuck::cast_slice(&[l.position.to_array(), l.axis.to_array(), l.intensity.to_array()]));
@@ -413,8 +449,8 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
     // Too small to say anything a live light would not, or too large for a page: lit live.
     instances.retain(|(_, _, inst)| inst.texels.0.min(inst.texels.1) >= SMALLEST && (inst.texels.0.max(inst.texels.1) as f32) <= max);
     // Only what a lamp lights is baked (its shadows are what live lights cannot afford); the rest keeps the live
-    // ambient. A stage without lamps bakes everything.
-    if !light.lamps.is_empty() {
+    // ambient. A stage without lamps, or with a baked moon, bakes everything.
+    if !light.lamps.is_empty() && light.moon.is_none() {
         instances.retain(|(_, _, inst)| {
             let (center, radius) = crate::world::bounding_sphere(inst.vertices.iter().map(|v| v.position), inst.transform);
             light.lamps.iter().zip(&reaches).any(|(l, &reach)| reach > 0.0 && crate::world::lit_by(l, reach, center, radius))
@@ -509,12 +545,12 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
     let albedos = albedos(scene);
     // The light a still surface first met along `dir` from `from` gives back: the lamps' light on it (through their
     // cone masks, range fade and shadows, as `texel_light` lights a texel) times its color; black where none is met.
-    let bounced = |from: Vec3, dir: Vec3| -> Vec3 {
-        let Some(bvh) = &bvh else { return Vec3::ZERO };
+    let first_bounce = |from: Vec3, dir: Vec3| -> Option<(Vec3, Vec3, Vec3, Vec3)> {
+        let Some(bvh) = &bvh else { return None };
         let ray = obvhs::ray::Ray::new_inf(Vec3A::from_array(from.to_array()), Vec3A::from_array(dir.to_array()));
         let mut found = obvhs::ray::RayHit::none();
         if !bvh.ray_traverse(ray, &mut found, |ray, id| hit(ray, bvh.primitive_indices[id] as usize)) {
-            return Vec3::ZERO;
+            return None;
         }
         let id = bvh.primitive_indices[found.primitive_id as usize] as usize;
         let tri = &triangles[id];
@@ -544,7 +580,44 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
                 e += incoming;
             }
         }
-        e * albedos[surfaces[id].0]
+        // The baked moon's light there too, so a covered spot it does not reach takes what it lights around it.
+        if let Some((way, irradiance)) = light.moon {
+            let cosine = normal.dot(-way);
+            if cosine > 0.0 && sky_open(off, -way) {
+                e += irradiance * cosine;
+            }
+        }
+        // And the sky's, one ray halfway between its face and straight up (a ground outside a garage throws the sky's
+        // light in too; a ceiling, facing down, sees none).
+        if settings.second_bounce_rays > 0 {
+            let up = (normal + Vec3::Z).normalize_or(Vec3::Z);
+            if normal.z > -0.99 && sky_open(off, up) {
+                e += (light.sky)(up) * (0.5 + 0.5 * normal.z);
+            }
+        }
+        let albedo = albedos[surfaces[id].0];
+        Some((e * albedo, off, normal, albedo))
+    };
+    // What a still surface met along `dir` gives back: its own light (`first_bounce`) and, with
+    // `Settings::second_bounce_rays`, what the surfaces it sees give it in turn, times its color (two bounces, so a
+    // covered spot takes the light the ground outside throws onto the walls and ceiling around it).
+    let bounced = |from: Vec3, dir: Vec3| -> Vec3 {
+        let Some((given, off, normal, albedo)) = first_bounce(from, dir) else { return Vec3::ZERO };
+        let k = settings.second_bounce_rays;
+        if k == 0 {
+            return given;
+        }
+        let (tangent, bitangent) = (normal.any_orthonormal_vector(), normal.cross(normal.any_orthonormal_vector()));
+        // A fixed rotation per hit, from where it lies, so neighbouring texels' gathers do not line up.
+        let spin = (off.x * 12.9898 + off.y * 78.233 + off.z * 37.719).sin().fract().abs() * std::f32::consts::TAU;
+        let mut second = Vec3::ZERO;
+        for j in 0..k {
+            let (r, phi) = (((j as f32 + 0.5) / k as f32).sqrt(), spin + j as f32 * 2.399_963);
+            let (x, y) = (r * phi.cos(), r * phi.sin());
+            let d = (tangent * x + bitangent * y + normal * (1.0 - x * x - y * y).max(0.0).sqrt()).normalize();
+            second += first_bounce(off, d).map_or(Vec3::ZERO, |(g, ..)| g);
+        }
+        given + albedo * second / k as f32
     };
     // A texel's point moved off what it lies inside (as Godot's lightmapper unoccludes): a ray along the surface
     // that meets a back face within a texel has started inside a wall, so the point goes to that wall's outside.
@@ -627,8 +700,9 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
         let light_of: Vec<(Vec3, [u8; 2 * MAX_SLOTS])> = texels
             .par_iter()
             .map(|&(at, point, nrm, face)| {
-                let point = unocclude(point, face, 1.0 / inst.density.max(1e-6));
-                texel_light(point, nrm, face, &lamps, light, &reaches, settings, (i as u64) << 32 | at as u64, &open, &sky_open, &bounced)
+                let texel = 1.0 / inst.density.max(1e-6);
+                let point = unocclude(point, face, texel);
+                texel_light(point, nrm, face, texel, &lamps, light, &reaches, settings, (i as u64) << 32 | at as u64, &open, &sky_open, &bounced)
             })
             .collect();
         for (&(at, ..), (e, s)) in texels.iter().zip(light_of) {
@@ -654,6 +728,28 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
         }
     });
     log("lit every texel");
+    // The moon's picture: a plane past the stage's far side from it, square to its light, one ray a texel.
+    let moon = light.moon.zip(bvh.as_ref()).map(|((way, _), bvh)| {
+        let way = way.normalize_or(Vec3::NEG_Z);
+        let (low, high) = scene.bounds;
+        let center = (low + high) / 2.0;
+        let radius = ((high - low) / 2.0).length().clamp(1.0, MOON_MAP_FAR / 2.0 - 1.0);
+        let (u, v) = (way.any_orthonormal_vector(), way.cross(way.any_orthonormal_vector()));
+        let size = MOON_MAP_SIZE;
+        let cell = 2.0 * radius / size as f32;
+        let origin = center - way * radius - (u + v) * radius;
+        let depth: Vec<f32> = (0..size * size)
+            .into_par_iter()
+            .map(|k| {
+                let from = origin + u * ((k % size) as f32 + 0.5) * cell + v * ((k / size) as f32 + 0.5) * cell;
+                let ray = obvhs::ray::Ray::new_inf(Vec3A::from_array(from.to_array()), Vec3A::from_array(way.to_array()));
+                let mut found = obvhs::ray::RayHit::none();
+                if bvh.ray_traverse(ray, &mut found, |ray, id| hit(ray, bvh.primitive_indices[id] as usize)) { found.t.min(MOON_MAP_FAR) } else { MOON_MAP_FAR }
+            })
+            .collect();
+        MoonMap { size, cell, origin: origin.to_array(), u: u.to_array(), v: v.to_array(), depth }
+    });
+    log("drew the moon's still shadow");
     // Where each instance is, in its page's uv; each mesh's layout as uv in [0, 1].
     let mut baked = Baked {
         page_size: page,
@@ -663,6 +759,7 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
         mesh_texels: vec![None; scene.meshes.len()],
         placements: vec![None; scene.placements.len()],
         parts: vec![Vec::new(); scene.parts.len()],
+        moon,
     };
     let unit = |l: &Layout| l.uv.iter().map(|q| (*q / l.size).to_array()).collect::<Vec<_>>();
     let mut used = vec![false; layouts.len()];
@@ -801,6 +898,7 @@ fn texel_light(
     point: Vec3,
     normal: Vec3,
     face: Vec3,
+    texel: f32,
     lamps: &[usize],
     light: &Light,
     reaches: &[f32],
@@ -814,7 +912,7 @@ fn texel_light(
     let from = point + face * (1e-3 + point.abs().max_element() * 2e-6);
     let luminance = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
     // Each lamp that reaches it: (lamp, its light before its cone and fade, those, whether nothing shadows it).
-    let mut reaching: Vec<(usize, Vec3, f32, bool)> = Vec::new();
+    let mut reaching: Vec<(usize, Vec3, f32, f32)> = Vec::new();
     for &i in lamps {
         let l = &light.lamps[i];
         let to = point - l.position;
@@ -832,7 +930,16 @@ fn texel_light(
         let window = (1.0 - (d2 / reach2).powi(2)).clamp(0.0, 1.0).powi(2);
         let incoming = l.intensity * cosine / d2;
         if (incoming * shaping * window).max_element() > 0.0 {
-            reaching.push((i, incoming, shaping * window, open(from, l.position, settings.lamp_near)));
+            reaching.push((i, incoming, shaping * window, f32::from(u8::from(open(from, l.position, settings.lamp_near)))));
+        }
+    }
+    if let Some((way, irradiance)) = light.moon {
+        let cosine = normal.dot(-way);
+        if cosine > 0.0 {
+            // How much of the texel sees it: a 4x4 grid of rays across it, so a shadow's edge is a gradient, not a step.
+            let (u, v) = (face.any_orthonormal_vector(), face.cross(face.any_orthonormal_vector()));
+            let seen = (0..16).filter(|k| sky_open(from + (u * ((k % 4) as f32 - 1.5) + v * ((k / 4) as f32 - 1.5)) * (texel / 4.0), -way)).count();
+            reaching.push((MOON_SLOT - 1, irradiance * cosine, 1.0, seen as f32 / 16.0));
         }
     }
     // The brightest (unshadowed, so a shadow is in its slot) go in the slots, the rest in the light.
@@ -842,10 +949,10 @@ fn texel_light(
     let mut e = Vec3::ZERO;
     let mut taken = 0;
     for &(i, incoming, shaped, unshadowed) in &reaching {
-        let shown = if unshadowed { shaped } else { 0.0 };
-        if taken < keep && i < SLOT_LAMPS {
+        let shown = shaped * unshadowed;
+        if taken < keep && (i < SLOT_LAMPS || i == MOON_SLOT - 1) {
             slots[2 * taken] = (i + 1) as u8;
-            slots[2 * taken + 1] = if unshadowed { 255 } else { 0 };
+            slots[2 * taken + 1] = (unshadowed * 255.0).round() as u8;
             taken += 1;
         } else {
             e += incoming * shown;
@@ -891,6 +998,9 @@ fn texel_light(
 
 /// The lamps a texel's slots can name (an index in a byte, and the renderer's table of them): the rest are baked whole.
 pub const SLOT_LAMPS: usize = 64;
+
+/// A slot naming the moon (`Light::moon`), past the lamps': the renderer's table holds it after theirs.
+pub const MOON_SLOT: usize = SLOT_LAMPS + 1;
 
 /// `dilate` for the slots: an uncovered texel takes a covered neighbor's (lamp indices are not averaged).
 fn dilate_nearest(slots: &mut [[u8; 2 * MAX_SLOTS]], mut covered: Vec<bool>, w: u32, h: u32) {

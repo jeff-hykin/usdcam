@@ -356,7 +356,9 @@ fn read_bake(file: &Path) -> Option<crate::bake::Baked> {
     let mut at = 16 + length;
     // The light's pages (8 bytes a texel), then as many of their slots.
     let slot_bytes = 2 * crate::bake::MAX_SLOTS;
-    let count = (bytes.len() - at) / (texels * (8 + slot_bytes));
+    // Last, the moon's picture (`bake::MoonMap`, its depths after the slots).
+    let moon_bytes = baked.moon.as_ref().map_or(0, |m| (m.size as usize).pow(2) * 4);
+    let count = bytes.len().checked_sub(at + moon_bytes)? / (texels * (8 + slot_bytes));
     for _ in 0..count {
         // The file's bytes have no alignment to speak of: copied into texels, not cast.
         baked.pages.push(bytemuck::pod_collect_to_vec::<u8, [half::f16; 4]>(bytes.get(at..at + texels * 8)?));
@@ -366,11 +368,19 @@ fn read_bake(file: &Path) -> Option<crate::bake::Baked> {
         baked.slots.push(bytemuck::pod_collect_to_vec::<u8, [u8; 2 * crate::bake::MAX_SLOTS]>(bytes.get(at..at + texels * slot_bytes)?));
         at += texels * slot_bytes;
     }
+    if let Some(moon) = &mut baked.moon {
+        moon.depth = bytemuck::pod_collect_to_vec::<u8, f32>(bytes.get(at..at + moon_bytes)?);
+        at += moon_bytes;
+    }
     (at == bytes.len()).then_some(baked)
 }
 
 fn write_bake(file: &Path, baked: &crate::bake::Baked) -> Result<(), String> {
-    let header = serde_json::to_vec(&crate::bake::Baked { pages: Vec::new(), ..baked.clone_without_pages() }).map_err(|e| e.to_string())?;
+    let mut head = baked.clone_without_pages();
+    if let Some(moon) = &mut head.moon {
+        moon.depth = Vec::new();
+    }
+    let header = serde_json::to_vec(&head).map_err(|e| e.to_string())?;
     let dir = file.parent().ok_or("no cache directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let partial = file.with_extension(format!("{}.partial", std::process::id()));
@@ -384,6 +394,9 @@ fn write_bake(file: &Path, baked: &crate::bake::Baked) -> Result<(), String> {
     }
     for page in &baked.slots {
         put(bytemuck::cast_slice(page))?;
+    }
+    if let Some(moon) = &baked.moon {
+        put(bytemuck::cast_slice(&moon.depth))?;
     }
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
@@ -410,6 +423,7 @@ mod tests {
                 mesh_texels: vec![Some([8.0, 4.0])],
                 placements: vec![None; extra],
                 parts: Vec::new(),
+                moon: (extra == 1).then(|| crate::bake::MoonMap { size: 2, cell: 1.0, depth: vec![1.0, 2.0, 3.0, 4.0], ..Default::default() }),
             };
             let file = dir.join(format!("{extra}.bake"));
             write_bake(&file, &baked).unwrap();

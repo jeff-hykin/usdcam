@@ -45,7 +45,9 @@ struct BakedOcclusionUniform {
     contact: vec4<f32>,
     // Three per lamp a texel's slots name (render.rs `lamp_entry`): position and softness, intensity and reach
     // (negative while its live shadow stands in for the bake's), axis and cone (-2: omni).
-    lamps: array<vec4<f32>, 192>,
+    // Then the moon's way (w: 1 lit live, 2 baked) and irradiance, then its still shadow picture's corner and meters a
+    // texel, across axis and texels on a side, down axis (render.rs `moon_map_entry`).
+    lamps: array<vec4<f32>, 197>,
 }
 @if(BINDLESS) {
 struct BakedOcclusionIndices {
@@ -58,6 +60,8 @@ struct BakedOcclusionIndices {
     more_slots_sampler: u32,
     still_texture: u32,
     still_sampler: u32,
+    moon_texture: u32,
+    moon_sampler: u32,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage> occlusion_indices: array<BakedOcclusionIndices>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage> occlusion_array: array<BakedOcclusionUniform>;
@@ -72,6 +76,8 @@ struct BakedOcclusionIndices {
 @group(constants::MATERIAL_BIND_GROUP) @binding(56) var more_slots_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(57) var still_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(58) var still_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(59) var moon_texture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(60) var moon_sampler: sampler;
 }
 
 // A mesh instance's tag when it is baked (render.rs BAKED_TAG): this bit, its page (bits 0..4), its texels' corner
@@ -221,6 +227,29 @@ fn kept_still(still: texture_2d<f32>, still_sampling: sampler, lamp: u32, p: vec
     return 1.0;
 }
 
+// How much of the moon still geometry leaves `p` (`bake::MoonMap`, drawn once): its picture's depth along the light at
+// `p`'s place against `p`'s own, over the four texels around it (smooth over a texel), from a texel off the surface.
+fn moon_still_lit(map: texture_2d<f32>, corner: vec4<f32>, across: vec4<f32>, down: vec4<f32>, way: vec3<f32>, p: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let size = i32(across.w);
+    if size < 1 {
+        return 1.0;
+    }
+    let cell = corner.w;
+    let rel = p + normal * (1.5 * cell) - corner.xyz;
+    let at = vec2<f32>(dot(rel, across.xyz), dot(rel, down.xyz)) / cell - 0.5;
+    let depth = dot(rel, way);
+    let base = vec2<i32>(floor(at));
+    let blend = at - floor(at);
+    var lit = 0.0;
+    for (var c = 0u; c < 4u; c++) {
+        let offset = vec2<i32>(i32(c & 1u), i32(c >> 1u));
+        let weight = select(1.0 - blend.x, blend.x, offset.x == 1) * select(1.0 - blend.y, blend.y, offset.y == 1);
+        let stored = textureLoad(map, clamp(base + offset, vec2<i32>(0), vec2<i32>(size - 1)), 0).rg;
+        lit += weight * select(0.0, 1.0, depth <= stored.r + stored.g + 2.0 * cell);
+    }
+    return lit;
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr_input = pbr_input_from_standard_material(in, is_front);
@@ -313,7 +342,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                     let s = select(next, first, k < 2u);
                     let at_k = 2u * (k & 1u);
                     let lamp = u32(round(s[at_k]));
-                    if lamp == 0u || lamp > 64u {
+                    // 1 to 64 a lamp, 65 the moon (`bake::MOON_SLOT`).
+                    if lamp == 0u || lamp > 65u {
                         continue;
                     }
                     var j = 0u;
@@ -331,6 +361,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             var lamp_light = vec3<f32>(0.0);
             let p = pbr_input.world_position.xyz;
             for (var j = 0u; j < count; j++) {
+                if names[j] == 65u {
+                    continue;
+                }
                 let at = 3u * (names[j] - 1u);
                 @if(BINDLESS)
                 let place = occlusion_array[occlusion_indices[slot2].material].lamps[at];
@@ -376,6 +409,37 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                     share = covered[j] * live_shadow(place.xyz, pbr_input.world_position, normal, pbr_input.frag_coord, pbr_input.is_orthographic) * still_lit;
                 }
                 lamp_light += power.xyz * (share * shaped * max(dot(pbr_input.N, toward), 0.0) / d2);
+            }
+            // The moon (the stage's sun, after the lamps in the table): its light live, its shadow of what moves.
+            @if(BINDLESS)
+            let moon_way = occlusion_array[occlusion_indices[slot2].material].lamps[192];
+            @if(BINDLESS)
+            let moon_irradiance = occlusion_array[occlusion_indices[slot2].material].lamps[193];
+            @if(!BINDLESS)
+            let moon_way = occlusion_uniform.lamps[192];
+            @if(!BINDLESS)
+            let moon_irradiance = occlusion_uniform.lamps[193];
+            // Baked (way.w 2): its light is the bake's where no slot holds it, else the slot's share of it.
+            var moon_share = 1.0;
+            if moon_way.w > 1.5 {
+                moon_share = 0.0;
+                for (var j = 0u; j < count; j++) {
+                    if names[j] == 65u {
+                        moon_share = shares[j];
+                    }
+                }
+            }
+            if moon_way.w > 0.5 && moon_share > 0.0 {
+                let toward_moon = -normalize(moon_way.xyz);
+                let facing = max(dot(pbr_input.N, toward_moon), 0.0);
+                if facing > 0.0 {
+                    var moon_lit = moon_share;
+                    if view_bindings::lights.n_directional_lights > 0u && (view_bindings::lights.directional_lights[0].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+                        let view_z = dot(vec4<f32>(view_bindings::view.view_from_world[0].z, view_bindings::view.view_from_world[1].z, view_bindings::view.view_from_world[2].z, view_bindings::view.view_from_world[3].z), pbr_input.world_position);
+                        moon_lit *= shadows::fetch_directional_shadow(0u, pbr_input.world_position, normalize(pbr_input.world_normal), view_z, pbr_input.frag_coord.xy);
+                    }
+                    lamp_light += moon_irradiance.rgb * (facing * moon_lit);
+                }
             }
             let light = (textureSampleLevel(texture, lightmap_sampler_used, uv, 0.0).rgb + lamp_light) * kept;
             let base = pbr_input.material.base_color;
@@ -446,6 +510,52 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 }
                 let diffuse = pbr_input.material.base_color.rgb * (1.0 - pbr_input.material.metallic);
                 pbr_input.material.emissive = vec4<f32>(pbr_input.material.emissive.rgb - blocked * diffuse, pbr_input.material.emissive.a);
+            }
+            // The baked moon likewise: Bevy's shadow of it holds only what moves, so the share still geometry blocks
+            // (its picture) is taken back out.
+            @if(BINDLESS)
+            let table3 = occlusion_indices[slot3].material;
+            @if(BINDLESS)
+            let moon_way3 = occlusion_array[table3].lamps[192];
+            @if(!BINDLESS)
+            let moon_way3 = occlusion_uniform.lamps[192];
+            if moon_way3.w > 1.5 {
+                let toward_moon = -normalize(moon_way3.xyz);
+                let facing = max(dot(pbr_input.N, toward_moon), 0.0);
+                if facing > 0.0 {
+                    @if(BINDLESS)
+                    let moon_irradiance3 = occlusion_array[table3].lamps[193];
+                    @if(BINDLESS)
+                    let corner = occlusion_array[table3].lamps[194];
+                    @if(BINDLESS)
+                    let across = occlusion_array[table3].lamps[195];
+                    @if(BINDLESS)
+                    let down = occlusion_array[table3].lamps[196];
+                    @if(BINDLESS)
+                    let moon_map = bindless_textures_2d[occlusion_indices[slot3].moon_texture];
+                    @if(!BINDLESS)
+                    let moon_irradiance3 = occlusion_uniform.lamps[193];
+                    @if(!BINDLESS)
+                    let corner = occlusion_uniform.lamps[194];
+                    @if(!BINDLESS)
+                    let across = occlusion_uniform.lamps[195];
+                    @if(!BINDLESS)
+                    let down = occlusion_uniform.lamps[196];
+                    @if(!BINDLESS)
+                    let moon_map = moon_texture;
+                    let normal = normalize(pbr_input.world_normal);
+                    let still_lit = moon_still_lit(moon_map, corner, across, down, normalize(moon_way3.xyz), pbr_input.world_position.xyz, normal);
+                    if still_lit < 1.0 {
+                        var moving_lit = 1.0;
+                        if view_bindings::lights.n_directional_lights > 0u && (view_bindings::lights.directional_lights[0].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+                            let view_z = dot(vec4<f32>(view_bindings::view.view_from_world[0].z, view_bindings::view.view_from_world[1].z, view_bindings::view.view_from_world[2].z, view_bindings::view.view_from_world[3].z), pbr_input.world_position);
+                            moving_lit = shadows::fetch_directional_shadow(0u, pbr_input.world_position, normal, view_z, pbr_input.frag_coord.xy);
+                        }
+                        let diffuse = pbr_input.material.base_color.rgb * (1.0 - pbr_input.material.metallic);
+                        let blocked_moon = moon_irradiance3.rgb * (facing * moving_lit * (1.0 - still_lit));
+                        pbr_input.material.emissive = vec4<f32>(pbr_input.material.emissive.rgb - blocked_moon * diffuse, pbr_input.material.emissive.a);
+                    }
+                }
             }
         }
     }

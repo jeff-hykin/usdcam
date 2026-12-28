@@ -289,6 +289,12 @@ pub struct Night {
     /// `spotShadowWeight` (0 to 1): how much darker a kept still lamp shadow's partly shadowed points are drawn (its
     /// gradient kept), so a small `spotShadowSize`'s wider soft edge stays as heavy as a large one's.
     pub spot_shadow_weight: f32,
+    /// `moonShadows`: in a baked stage, what casts the sun's (a moon's) shadow: 0 nothing, 1 what moves (within
+    /// `lampShadowRange` of the camera), 2 everything (still geometry too, its shadow drawn live every frame), 3 what
+    /// moves live and still geometry's shadow baked (a slot of the bake's, where the moon outshines the lamps).
+    pub moon_shadows: u32,
+    /// `moonStrength`: the sun's (a night stage's moon's) light, times this.
+    pub moon_strength: f32,
     /// `lampShadowRange`: in a baked stage, how far from a lamp casting a live shadow that shadow reaches, meters (only
     /// what lies within casts it; the bake's shadow beyond, where the lamp is dim). It does not clamp lamp ranges.
     pub lamp_shadow_range: f32,
@@ -322,6 +328,8 @@ impl Default for Night {
             lamp_shadow_size: 1024,
             spot_shadow_size: 1024,
             spot_shadow_weight: 1.0,
+            moon_shadows: 1,
+            moon_strength: 1.0,
             lamp_shadow_range: 30.0,
             bloom: 0.0,
             bloom_threshold: 1.0,
@@ -1704,7 +1712,7 @@ impl Gather {
             // A body's lod model (a car, a walker) is merged per level and material, as one placed once is: a
             // model of thousands of meshes would otherwise be thousands of entities, each moved every frame. The
             // world's own lod models stay placed (instanced, a bench's meshes shared by every bench).
-            let merged = if p.lod.is_some() { p.body.is_some() } else { uses[p.mesh] == 1 };
+            let merged = if p.lod.is_some() { p.body.is_some() && std::env::var_os("USDCAM_TMP_NO_LOD_MERGE").is_none() } else { uses[p.mesh] == 1 };
             if !merged {
                 kept.push(p);
                 continue;
@@ -2191,6 +2199,8 @@ pub fn load_with_layers(
                 lamp_shadow_size: graded("dimos:look:lampShadowSize", d.lamp_shadow_size as f32).max(1.0) as u32,
                 spot_shadow_size: graded("dimos:look:spotShadowSize", d.spot_shadow_size as f32).max(1.0) as u32,
                 spot_shadow_weight: graded("dimos:look:spotShadowWeight", d.spot_shadow_weight).clamp(0.0, 1.0),
+                moon_shadows: graded("dimos:look:moonShadows", d.moon_shadows as f32).clamp(0.0, 3.0) as u32,
+                moon_strength: graded("dimos:look:moonStrength", d.moon_strength).max(0.0),
                 lamp_shadow_range: graded("dimos:look:lampShadowRange", d.lamp_shadow_range).max(0.1),
                 bloom: graded("dimos:look:bloom", d.bloom),
                 bloom_threshold: graded("dimos:look:bloomThreshold", d.bloom_threshold),
@@ -2208,7 +2218,7 @@ pub fn load_with_layers(
     };
     // The camera's exposure scales every light it sees.
     if let Some(sun) = &mut sun {
-        sun.irradiance *= exposure;
+        sun.irradiance *= exposure * grade.night.moon_strength;
     }
     if let Some(dome) = &mut dome {
         dome.radiance *= exposure;

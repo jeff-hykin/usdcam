@@ -12,7 +12,7 @@ fn main() -> Result<(), String> {
     let stage = usdcam::Stage::open(path, &Default::default(), &Default::default())?;
     let started = std::time::Instant::now();
     let sky = |_: usdcam::glam::Vec3| usdcam::glam::Vec3::splat(0.1);
-    let baked = usdcam::bake::bake(&stage.scene, &|_| true, &usdcam::bake::Light { lamps: &stage.scene.lamps, sky: &sky }, &settings);
+    let baked = usdcam::bake::bake(&stage.scene, &|_| true, &usdcam::bake::Light { lamps: &stage.scene.lamps, sky: &sky, moon: None }, &settings);
     let covered: usize = baked.pages.iter().map(|p| p.iter().filter(|t| t[3].to_f32() >= 1.0).count()).sum();
     println!(
         "baked in {:.1} s: {} pages of {}^2, {} covered texels ({:.1} M), {} placements and {} parts, {} texels/m, {} sky rays",
