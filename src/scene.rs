@@ -321,7 +321,7 @@ impl Default for Night {
             lamp_shadows: 2,
             lamp_shadow_size: 1024,
             spot_shadow_size: 1024,
-            spot_shadow_weight: 0.5,
+            spot_shadow_weight: 1.0,
             lamp_shadow_range: 30.0,
             bloom: 0.0,
             bloom_threshold: 1.0,
