@@ -703,7 +703,7 @@ pub(crate) fn build(
                     let (center, radius) = bounding_sphere(corners_of(&soup), glam::Mat4::IDENTITY);
                     casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))) });
                 }
-                part_meshes.push((assets.add(mesh), part.material, part.body, false, corners, Some(tile.slot), tile_casts));
+                part_meshes.push((assets.add(mesh), part.material, part.body, false, corners, Some(tile.slot), tile_casts, part.lod));
             }
             let rest: Vec<Vertex> = part.vertices.chunks_exact(3).zip(&covered).filter(|(_, c)| !**c).flat_map(|(t, _)| t.iter().copied()).collect();
             if !rest.is_empty() {
@@ -715,7 +715,7 @@ pub(crate) fn build(
                     let (center, radius) = bounding_sphere(corners_of(&rest), glam::Mat4::IDENTITY);
                     casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut rest.iter()))) });
                 }
-                part_meshes.push((assets.add(mesh), part.material, part.body, ao, corners, None, rest_casts));
+                part_meshes.push((assets.add(mesh), part.material, part.body, ao, corners, None, rest_casts, part.lod));
             }
         }
     }
@@ -762,10 +762,16 @@ pub(crate) fn build(
     // A still mesh casts no shadow at all when no light it could shadow draws one (no shadowed sun, shadowless lamps):
     // Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
     let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows)) || (lamps_on && options.grade.night.lamp_shadows > 0);
-    for (mesh, material, body, ao, corners, slot, casts) in part_meshes {
+    let mut part_lods: Vec<((u32, u8), Entity)> = Vec::new();
+    for (mesh, material, body, ao, corners, slot, casts, lod) in part_meshes {
         let handle = materials.get(world, material, ao, carried_by(body).is_none());
         let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
         handle.insert(&mut e);
+        if let Some(lod) = lod {
+            // Shown once its level is chosen (on the first frame).
+            e.insert(Visibility::Hidden);
+            part_lods.push((lod, e.id()));
+        }
         if let Some(b) = carried_by(body) {
             carried.push(Carried { body: b, entity: e.id(), local: Mat4::IDENTITY });
         } else {
@@ -788,6 +794,15 @@ pub(crate) fn build(
         .iter()
         .map(|g| Lod { center: g.center, radius: g.radius, levels: g.levels, body: g.body, level: None, entities: Vec::new() })
         .collect();
+    for ((group, level), entity) in part_lods {
+        if let Some(g) = lods.get_mut(group as usize) {
+            let at = usize::from(level);
+            if g.entities.len() <= at {
+                g.entities.resize(at + 1, Vec::new());
+            }
+            g.entities[at].push(entity);
+        }
+    }
     for (index, p) in scene.placements.iter().enumerate().filter(|(_, p)| drawn(p.body) && scene.materials[p.material].opacity > 0.0) {
         let local = mat4(p.transform);
         let slot = baked.as_ref().and_then(|b| b.placements[index].as_ref()).filter(|_| carried_by(p.body).is_none());

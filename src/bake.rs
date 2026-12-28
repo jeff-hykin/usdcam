@@ -155,6 +155,7 @@ pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, 
     }
     for part in &scene.parts {
         bytes(&[u8::from(still(part.body))]);
+        bytes(&part.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
         bytes(bytemuck::cast_slice(&part.vertices));
     }
     for l in light.lamps {
@@ -333,7 +334,7 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
     };
     // Parts in tiles: (part, its triangles in the tile, the tile's triangle soup).
     let mut tiles: Vec<(usize, Vec<u32>, Vec<Vertex>)> = Vec::new();
-    for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| still(p.body) && !p.vertices.is_empty()) {
+    for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| still(p.body) && p.lod.is_none_or(|(_, level)| level == 0) && !p.vertices.is_empty()) {
         let mut by_tile: std::collections::BTreeMap<(i32, i32), Vec<u32>> = std::collections::BTreeMap::new();
         for (t, tri) in part.vertices.chunks_exact(3).enumerate() {
             let p = [0, 1, 2].map(|k| Vec3::from(tri[k].position));
@@ -468,7 +469,7 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
             surfaces.push((p.material, [t[0].uv, t[1].uv, t[2].uv]));
         }
     }
-    for part in scene.parts.iter().filter(|p| still(p.body)) {
+    for part in scene.parts.iter().filter(|p| still(p.body) && p.lod.is_none_or(|(_, level)| level == 0)) {
         for t in part.vertices.chunks_exact(3) {
             triangles.push(obvhs::triangle::Triangle { v0: world(Mat4::IDENTITY, t[0].position), v1: world(Mat4::IDENTITY, t[1].position), v2: world(Mat4::IDENTITY, t[2].position) });
             surfaces.push((part.material, [t[0].uv, t[1].uv, t[2].uv]));

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placement, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM12";
+const MAGIC: &[u8; 8] = b"USDCAM13";
 
 /// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another. It holds a few stages' scenes
 /// and bakes (a street's bake is about 3.5 GB): under one bake, each stage written evicts the last one's, and every
@@ -53,6 +53,8 @@ struct Header {
     parts: Vec<(Option<usize>, usize, usize, usize)>,
     /// Per part: the gprims its vertices came from (`Part::prims`).
     part_prims: Vec<Vec<(String, u32)>>,
+    /// Per part: its level of detail (`Part::lod`).
+    part_lods: Vec<Option<(u32, u8)>>,
     /// Per shared mesh: its distinct vertices and triangle corners, and its box.
     meshes: Vec<(usize, usize, [f32; 3], [f32; 3])>,
     placements: Vec<Placement>,
@@ -119,8 +121,8 @@ fn read(file: &Path) -> Option<Scene> {
         indices.iter().map(|&i| distinct.get(i as usize).copied()).collect()
     };
     let mut parts = Vec::with_capacity(header.parts.len());
-    for (&(body, material, unique, count), prims) in header.parts.iter().zip(&header.part_prims) {
-        parts.push(Part { body, material, vertices: next(unique, count)?, prims: prims.clone() });
+    for ((&(body, material, unique, count), prims), &lod) in header.parts.iter().zip(&header.part_prims).zip(&header.part_lods) {
+        parts.push(Part { body, material, vertices: next(unique, count)?, prims: prims.clone(), lod });
     }
     let mut meshes = Vec::with_capacity(header.meshes.len());
     for &(unique, count, low, high) in &header.meshes {
@@ -211,6 +213,7 @@ fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
             .map(|((distinct, indices), p)| (p.body, p.material, distinct.len(), indices.len()))
             .collect(),
         part_prims: scene.parts.iter().map(|p| p.prims.clone()).collect(),
+        part_lods: scene.parts.iter().map(|p| p.lod).collect(),
         meshes: shared
             .iter()
             .zip(&scene.meshes)

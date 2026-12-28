@@ -31,7 +31,7 @@ fn stage() -> (Scene, Lamp) {
     let scene = Scene {
         shadowless: Default::default(),
         materials: Vec::new(),
-        parts: vec![Part { body: None, material: 0, vertices: ground, prims: Vec::new() }],
+        parts: vec![Part { body: None, material: 0, vertices: ground, prims: Vec::new(), lod: None }],
         meshes: vec![Mesh { vertices: unit_box(), low: Vec3::ZERO, high: Vec3::ONE }],
         placements: vec![Placement { mesh: 0, material: 0, body: None, transform: Mat4::from_scale_rotation_translation(Vec3::new(2., 2., 2.), Default::default(), Vec3::new(4., -1., 0.)), lod: None, prim: String::new() }],
         lods: Vec::new(),

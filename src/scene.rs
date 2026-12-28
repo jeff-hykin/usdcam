@@ -188,6 +188,8 @@ pub struct Part {
     pub vertices: Vec<Vertex>,
     /// The gprims its vertices came from, in order: each one's path and how many vertices it gave.
     pub prims: Vec<(String, u32)>,
+    /// Its level of detail, as `Placement::lod`: a body's lod model is merged per level and material too.
+    pub lod: Option<(u32, u8)>,
 }
 
 /// A sun: light travelling along `direction`, a Lambert surface facing it lit `irradiance` (MuJoCo's diffuse).
@@ -1692,16 +1694,20 @@ impl Gather {
         for p in &placements {
             uses[p.mesh] += 1;
         }
-        let mut grouped: HashMap<(Option<usize>, usize), (Vec<Vertex>, Vec<(String, u32)>)> = HashMap::new();
+        let mut grouped: HashMap<(Option<usize>, usize, Option<(u32, u8)>), (Vec<Vertex>, Vec<(String, u32)>)> = HashMap::new();
         let mut kept = Vec::new();
         for p in placements {
-            if uses[p.mesh] > 1 || p.lod.is_some() {
+            // A body's lod model (a car, a walker) is merged per level and material, as one placed once is: a
+            // model of thousands of meshes would otherwise be thousands of entities, each moved every frame. The
+            // world's own lod models stay placed (instanced, a bench's meshes shared by every bench).
+            let merged = if p.lod.is_some() { p.body.is_some() } else { uses[p.mesh] == 1 };
+            if !merged {
                 kept.push(p);
                 continue;
             }
             let frame = p.transform.as_dmat4();
             let normals = frame.inverse().transpose();
-            let (out, prims) = grouped.entry((p.body, p.material)).or_default();
+            let (out, prims) = grouped.entry((p.body, p.material, p.lod)).or_default();
             prims.push((p.prim.clone(), meshes[p.mesh].vertices.len() as u32));
             for vertex in &meshes[p.mesh].vertices {
                 out.push(Vertex {
@@ -1721,9 +1727,9 @@ impl Gather {
         }
         let mut parts: Vec<Part> = grouped
             .into_iter()
-            .map(|((body, material), (vertices, prims))| Part { body, material, vertices, prims })
+            .map(|((body, material, lod), (vertices, prims))| Part { body, material, vertices, prims, lod })
             .collect();
-        parts.sort_by_key(|p| (p.body, p.material));
+        parts.sort_by_key(|p| (p.body, p.material, p.lod));
         // Only meshes still placed are kept, renumbered.
         let mut renumber = vec![usize::MAX; meshes.len()];
         let mut shared = Vec::new();
