@@ -2,7 +2,7 @@
 //!
 //! One file per stage and load settings, in `$USDCAM_CACHE` (`off` turns it off), else `$XDG_CACHE_HOME/usdcam` or `~/.cache/usdcam`. It is used only while every layer the stage composed has the size and modification time it had when the file was written.
 //!
-//! A part's triangles are stored indexed (each distinct vertex once), and the directory is kept under `$USDCAM_CACHE_MAX_GB` (3 GB by default) by deleting the least recently used files.
+//! A part's triangles are stored indexed (each distinct vertex once), and the directory is kept under `$USDCAM_CACHE_MAX_GB` (16 GB by default) by deleting the least recently used files.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -16,8 +16,10 @@ use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placemen
 
 const MAGIC: &[u8; 8] = b"USDCAM12";
 
-/// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another.
-const DEFAULT_MAX_BYTES: u64 = 3_000_000_000;
+/// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another. It holds a few stages' scenes
+/// and bakes (a street's bake is about 3.5 GB): under one bake, each stage written evicts the last one's, and every
+/// start bakes again.
+const DEFAULT_MAX_BYTES: u64 = 16_000_000_000;
 
 /// Where cached scenes go, None when caching is off.
 pub fn directory() -> Option<PathBuf> {
