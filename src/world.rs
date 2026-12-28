@@ -577,7 +577,7 @@ pub(crate) fn build(
     let headlight_on = options.headlight.unwrap_or(!lit_by_stage);
     let still = |body: Option<usize>| drawn(body) && carried_by(body).is_none();
     // The look's bake: still geometry's light from the lamps and the sky, as the live lights below would give it.
-    let baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
+    let mut baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
         let started = std::time::Instant::now();
         let texture = crate::sky::SkyTexture::open(scene);
         let dome = scene.dome.as_ref().map_or(glam::Vec3::ZERO, |d| d.radiance);
@@ -604,25 +604,32 @@ pub(crate) fn build(
         baked
     });
     // The bake's pages as one texture, a grid of them (four across at most), Rgb9e5.
-    materials.lightmap = baked.as_ref().filter(|b| !b.pages.is_empty()).map(|b| {
-        let (size, count) = (b.page_size, b.pages.len() as u32);
+    // The bake's pages and slots go to the textures and are let go as soon as they are packed (a street's are
+    // gigabytes): only its layout stays.
+    let mut pages = baked.as_mut().map_or_else(Vec::new, |b| std::mem::take(&mut b.pages));
+    let mut slot_pages = baked.as_mut().map_or_else(Vec::new, |b| std::mem::take(&mut b.slots));
+    let page_size = baked.as_ref().map_or(0, |b| b.page_size);
+    materials.lightmap = (!pages.is_empty()).then(|| {
+        let (size, count) = (page_size, pages.len() as u32);
         let across = count.min(4);
         let down = count.div_ceil(across);
         let width = across * size;
-        let mut packed = vec![0u32; (width * down * size) as usize];
-        for (k, texels) in b.pages.iter().enumerate() {
+        let mut packed = vec![0u8; (width * down * size * 4) as usize];
+        for (k, texels) in pages.iter().enumerate() {
             let (px, py) = (k as u32 % across * size, k as u32 / across * size);
             for y in 0..size {
                 for x in 0..size {
                     let t = texels[(y * size + x) as usize];
-                    packed[((py + y) * width + px + x) as usize] = rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]);
+                    let at = (((py + y) * width + px + x) * 4) as usize;
+                    packed[at..at + 4].copy_from_slice(&rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]).to_le_bytes());
                 }
             }
         }
+        pages = Vec::new();
         let mut image = Image::new(
             Extent3d { width, height: down * size, depth_or_array_layers: 1 },
             TextureDimension::D2,
-            bytemuck::cast_slice(&packed).to_vec(),
+            packed,
             TextureFormat::Rgb9e5Ufloat,
             RenderAssetUsages::RENDER_WORLD,
         );
@@ -634,7 +641,7 @@ pub(crate) fn build(
             let (w, h) = if used { (width, down * size) } else { (1, 1) };
             let mut slots = vec![0u8; (w * h * 4) as usize];
             if used {
-                for (k, texels) in b.slots.iter().enumerate() {
+                for (k, texels) in slot_pages.iter().enumerate() {
                     let (px, py) = (k as u32 % across * size, k as u32 / across * size);
                     for y in 0..size {
                         for x in 0..size {
@@ -649,6 +656,7 @@ pub(crate) fn build(
             image
         };
         let (slots, more_slots) = (slot_image(0), slot_image(4));
+        slot_pages = Vec::new();
         let lamps = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
         let mut images = world.resource_mut::<Assets<Image>>();
         crate::render::Lightmap { atlas: images.add(image), slots: images.add(slots), more_slots: images.add(more_slots), across, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None }

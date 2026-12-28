@@ -346,27 +346,38 @@ pub fn baked(key: u64, make: impl FnOnce() -> crate::bake::Baked) -> crate::bake
 }
 
 fn read_bake(file: &Path) -> Option<crate::bake::Baked> {
-    let bytes = std::fs::read(file).ok()?;
-    if bytes.get(..8)? != BAKE_MAGIC {
+    use std::io::Read;
+    // Read straight into the pages and slots (a street's bake is gigabytes: never the whole file and a copy at once).
+    let mut input = std::io::BufReader::new(std::fs::File::open(file).ok()?);
+    let size = std::fs::metadata(file).ok()?.len() as usize;
+    let mut head = [0u8; 16];
+    input.read_exact(&mut head).ok()?;
+    if &head[..8] != BAKE_MAGIC {
         return None;
     }
-    let length = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?) as usize;
-    let mut baked: crate::bake::Baked = serde_json::from_slice(bytes.get(16..16 + length)?).ok()?;
+    let length = u64::from_le_bytes(head[8..16].try_into().ok()?) as usize;
+    let mut header = vec![0u8; length];
+    input.read_exact(&mut header).ok()?;
+    let mut baked: crate::bake::Baked = serde_json::from_slice(&header).ok()?;
     let texels = (baked.page_size as usize).pow(2);
-    let mut at = 16 + length;
     // The light's pages (8 bytes a texel), then as many of their slots.
     let slot_bytes = 2 * crate::bake::MAX_SLOTS;
-    let count = (bytes.len() - at) / (texels * (8 + slot_bytes));
-    for _ in 0..count {
-        // The file's bytes have no alignment to speak of: copied into texels, not cast.
-        baked.pages.push(bytemuck::pod_collect_to_vec::<u8, [half::f16; 4]>(bytes.get(at..at + texels * 8)?));
-        at += texels * 8;
+    let rest = size.checked_sub(16 + length)?;
+    let count = rest / (texels * (8 + slot_bytes)).max(1);
+    if count * texels * (8 + slot_bytes) != rest {
+        return None;
     }
     for _ in 0..count {
-        baked.slots.push(bytemuck::pod_collect_to_vec::<u8, [u8; 2 * crate::bake::MAX_SLOTS]>(bytes.get(at..at + texels * slot_bytes)?));
-        at += texels * slot_bytes;
+        let mut page = vec![[half::f16::ZERO; 4]; texels];
+        input.read_exact(bytemuck::cast_slice_mut(&mut page)).ok()?;
+        baked.pages.push(page);
     }
-    (at == bytes.len()).then_some(baked)
+    for _ in 0..count {
+        let mut page = vec![[0u8; 2 * crate::bake::MAX_SLOTS]; texels];
+        input.read_exact(bytemuck::cast_slice_mut(&mut page)).ok()?;
+        baked.slots.push(page);
+    }
+    Some(baked)
 }
 
 fn write_bake(file: &Path, baked: &crate::bake::Baked) -> Result<(), String> {
