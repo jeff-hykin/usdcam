@@ -108,6 +108,16 @@ pub(crate) enum MaterialHandle {
     Standard(Handle<StandardMaterial>),
     Baked(Handle<ExtendedMaterial<StandardMaterial, BakedOcclusion>>),
     Still(Handle<ExtendedMaterial<StandardMaterial, StillOcclusion>>),
+    BakedPlain(Handle<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>),
+    StillPlain(Handle<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>),
+}
+
+/// Whether materials are made without bindless tables (`BakedOcclusionPlain`): on NVIDIA's Vulkan driver.
+static PLAIN_MATERIALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `PLAIN_MATERIALS` for the GPU the engine runs on.
+fn plain_materials(adapter: &wgpu::AdapterInfo) -> bool {
+    adapter.backend == wgpu::Backend::Vulkan && adapter.vendor == 0x10de
 }
 
 impl MaterialHandle {
@@ -128,9 +138,19 @@ impl MaterialHandle {
             if still {
                 let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still } = extension;
                 let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps, still } };
+                if PLAIN_MATERIALS.load(std::sync::atomic::Ordering::Relaxed) {
+                    let StillOcclusion { contact, lightmap, slots, more_slots, lamps, still } = extended.extension;
+                    let plain = ExtendedMaterial { base: extended.base, extension: StillOcclusionPlain { contact, lightmap, slots, more_slots, lamps, still } };
+                    return MaterialHandle::StillPlain(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>>().add(plain));
+                }
                 return MaterialHandle::Still(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().add(extended));
             }
             let extended = ExtendedMaterial { base: material, extension };
+            if PLAIN_MATERIALS.load(std::sync::atomic::Ordering::Relaxed) {
+                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still } = extended.extension;
+                let plain = ExtendedMaterial { base: extended.base, extension: BakedOcclusionPlain { contact, lightmap, slots, more_slots, lamps, still } };
+                return MaterialHandle::BakedPlain(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>>().add(plain));
+            }
             MaterialHandle::Baked(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().add(extended))
         } else {
             MaterialHandle::Standard(world.resource_mut::<Assets<StandardMaterial>>().add(material))
@@ -142,15 +162,17 @@ impl MaterialHandle {
             MaterialHandle::Standard(h) => entity.insert(MeshMaterial3d(h.clone())),
             MaterialHandle::Baked(h) => entity.insert(MeshMaterial3d(h.clone())),
             MaterialHandle::Still(h) => entity.insert(MeshMaterial3d(h.clone())),
+            MaterialHandle::BakedPlain(h) => entity.insert(MeshMaterial3d(h.clone())),
+            MaterialHandle::StillPlain(h) => entity.insert(MeshMaterial3d(h.clone())),
         };
     }
 }
 
 /// A mesh's `primvars:ao` (its second uv set's x) and the look's contact occlusion on the ambient and environment light.
-/// Not bindless (one bind group per material): Bevy's bindless tables with this shader crashed NVIDIA's Vulkan shader
-/// compiler (driver 595, `libnvidia-gpucomp`) on some pipeline variants; Metal was fine either way.
+/// Bindless (all materials one bind group, Bevy's batching); `BakedOcclusionPlain` where that crashes (`plain_materials`).
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
-#[uniform(50, BakedOcclusionUniform)]
+#[data(50, BakedOcclusionUniform, binding_array(101))]
+#[bindless(index_table(range(50..59), binding(100)))]
 pub(crate) struct BakedOcclusion {
     /// x: how much of the ambient a surface loses with something straight above it; y: how far a lamp's live shadow
     /// reaches (`Lightmap::shadow_range`); z: the bake's atlas pages across; w: texels on a side of a page.
@@ -262,7 +284,8 @@ impl MaterialExtension for BakedOcclusion {
 /// read by the contact ray (`shaders/baked_ao.wesl`), and what a still mesh would hold there the bake already
 /// shades (its sky rays see every still occluder): only moving meshes, whose occlusion the bake cannot hold, are in it.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
-#[uniform(50, BakedOcclusionUniform)]
+#[data(50, BakedOcclusionUniform, binding_array(101))]
+#[bindless(index_table(range(50..59), binding(100)))]
 pub(crate) struct StillOcclusion {
     contact: bevy::math::Vec4,
     #[texture(51)]
@@ -287,6 +310,93 @@ impl From<&StillOcclusion> for BakedOcclusionUniform {
 }
 
 impl MaterialExtension for StillOcclusion {
+    fn fragment_shader() -> ShaderRef {
+        BakedOcclusion::fragment_shader()
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        BakedOcclusion::fragment_shader()
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+}
+
+
+/// `BakedOcclusion` and `StillOcclusion` not bindless (a bind group per material), for NVIDIA's Vulkan driver: Bevy's
+/// bindless tables with this shader crashed its shader compiler (driver 595, `libnvidia-gpucomp`) on some pipelines.
+/// Elsewhere the bindless ones are used: on Metal a bind group per material drew 2x1080p at a quarter of the speed.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[uniform(50, BakedOcclusionUniform)]
+pub(crate) struct BakedOcclusionPlain {
+    /// x: how much of the ambient a surface loses with something straight above it; y: how far a lamp's live shadow
+    /// reaches (`Lightmap::shadow_range`); z: the bake's atlas pages across; w: texels on a side of a page.
+    contact: bevy::math::Vec4,
+    /// The bake's atlas (`crate::bake`): a mesh instance tagged as baked (`BAKED_TAG`) takes its diffuse light from
+    /// it instead of the live lights.
+    #[texture(51)]
+    #[sampler(52)]
+    lightmap: Option<Handle<Image>>,
+    /// The lamps each texel of the atlas is lit by live (`bake::Baked::slots`, rgba8: lamp plus one and how much of it
+    /// is unshadowed, twice), its first two and its next two.
+    #[texture(53)]
+    #[sampler(54)]
+    slots: Option<Handle<Image>>,
+    #[texture(55)]
+    #[sampler(56)]
+    more_slots: Option<Handle<Image>>,
+    /// The slots' lamps (`LAMP_TABLE`).
+    lamps: Vec<bevy::math::Vec4>,
+    /// The kept still shadows of the lamps drawing live ones (`still_shadow`): their picture, and in its last row which
+    /// lamps draw live shadows and which each slot holds.
+    #[texture(57)]
+    #[sampler(58)]
+    still: Option<Handle<Image>>,
+}
+
+impl From<&BakedOcclusionPlain> for BakedOcclusionUniform {
+    fn from(value: &BakedOcclusionPlain) -> Self {
+        Self::of(value.contact, &value.lamps)
+    }
+}
+
+impl MaterialExtension for BakedOcclusionPlain {
+    fn fragment_shader() -> ShaderRef {
+        ShaderRef::Path(AssetPath::from_path_buf(bevy::asset::embedded_path!("shaders/baked_ao.wesl")).with_source("embedded"))
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        BakedOcclusion::fragment_shader()
+    }
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[uniform(50, BakedOcclusionUniform)]
+pub(crate) struct StillOcclusionPlain {
+    contact: bevy::math::Vec4,
+    #[texture(51)]
+    #[sampler(52)]
+    lightmap: Option<Handle<Image>>,
+    #[texture(53)]
+    #[sampler(54)]
+    slots: Option<Handle<Image>>,
+    #[texture(55)]
+    #[sampler(56)]
+    more_slots: Option<Handle<Image>>,
+    lamps: Vec<bevy::math::Vec4>,
+    #[texture(57)]
+    #[sampler(58)]
+    still: Option<Handle<Image>>,
+}
+
+impl From<&StillOcclusionPlain> for BakedOcclusionUniform {
+    fn from(value: &StillOcclusionPlain) -> Self {
+        Self::of(value.contact, &value.lamps)
+    }
+}
+
+impl MaterialExtension for StillOcclusionPlain {
     fn fragment_shader() -> ShaderRef {
         BakedOcclusion::fragment_shader()
     }
@@ -428,6 +538,8 @@ fn headless() -> Result<SubApps, String> {
     bevy::asset::embedded_asset!(app, "shaders/baked_ao.wesl");
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusion>>::default());
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, StillOcclusion>>::default());
+    app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>::default());
+    app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>::default());
     crate::gaussians::add(&mut app);
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
@@ -452,6 +564,7 @@ impl Engine {
         let device = render.resource::<RenderDevice>().wgpu_device().clone();
         let queue: wgpu::Queue = (**render.resource::<RenderQueue>()).clone();
         let adapter: wgpu::AdapterInfo = (**render.resource::<RenderAdapterInfo>()).clone();
+        PLAIN_MATERIALS.store(plain_materials(&adapter), std::sync::atomic::Ordering::Relaxed);
         let world = apps.main.world_mut();
         let mut built = crate::world::build(world, scene, moving, hidden, options);
         let still = built.still.take().map(|(casters, image)| crate::still_shadow::StillShadows::new(&device, &queue, casters, image));
@@ -666,6 +779,12 @@ impl Engine {
                         set_live(&mut m.extension.lamps, &live);
                     }
                     for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().iter_mut() {
+                        set_live(&mut m.extension.lamps, &live);
+                    }
+                    for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>>().iter_mut() {
+                        set_live(&mut m.extension.lamps, &live);
+                    }
+                    for (_, m) in world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>>().iter_mut() {
                         set_live(&mut m.extension.lamps, &live);
                     }
                 }
