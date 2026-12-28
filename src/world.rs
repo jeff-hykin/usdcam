@@ -999,6 +999,7 @@ pub(crate) fn build(
             lamps: scene.lamps.clone(),
             range: options.grade.night.lamp_shadow_range,
             size: options.grade.night.spot_shadow_size,
+            weight: options.grade.night.spot_shadow_weight,
         };
         (casters, image)
     });

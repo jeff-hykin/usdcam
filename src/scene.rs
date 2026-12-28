@@ -286,6 +286,9 @@ pub struct Night {
     /// `spotShadowSize`: texels on a side of a spot lamp's shadow map. Its one view spans the whole cone (a street
     /// lamp's is about 145 degrees), so it takes more texels than a point lamp's 90-degree faces for as sharp a shadow.
     pub spot_shadow_size: u32,
+    /// `spotShadowWeight` (0 to 1): how much darker a kept still lamp shadow's partly shadowed points are drawn (its
+    /// gradient kept), so a small `spotShadowSize`'s wider soft edge stays as heavy as a large one's.
+    pub spot_shadow_weight: f32,
     /// `lampShadowRange`: in a baked stage, how far from a lamp casting a live shadow that shadow reaches, meters (only
     /// what lies within casts it; the bake's shadow beyond, where the lamp is dim). It does not clamp lamp ranges.
     pub lamp_shadow_range: f32,
@@ -317,7 +320,8 @@ impl Default for Night {
         Night {
             lamp_shadows: 2,
             lamp_shadow_size: 1024,
-            spot_shadow_size: 4096,
+            spot_shadow_size: 1024,
+            spot_shadow_weight: 0.5,
             lamp_shadow_range: 30.0,
             bloom: 0.0,
             bloom_threshold: 1.0,
@@ -2171,6 +2175,7 @@ pub fn load_with_layers(
             radius: graded("dimos:look:aoRadius", 1.0),
             contact: graded("dimos:look:contactShadow", 0.0),
             contact_distance: graded("dimos:look:contactDistance", 1.5),
+            contact_steps: graded("dimos:look:contactSteps", 16.0).max(1.0) as u32,
         },
         ambient_fill: graded("dimos:look:ambientFill", 0.0).clamp(0.0, 1.0),
         directional_sky: settings.as_ref().and_then(|s| flag(s, "dimos:look:directionalSky")).unwrap_or(false),
@@ -2185,6 +2190,7 @@ pub fn load_with_layers(
                 lamp_shadows: graded("dimos:look:lampShadows", d.lamp_shadows as f32).max(0.0) as u32,
                 lamp_shadow_size: graded("dimos:look:lampShadowSize", d.lamp_shadow_size as f32).max(1.0) as u32,
                 spot_shadow_size: graded("dimos:look:spotShadowSize", d.spot_shadow_size as f32).max(1.0) as u32,
+                spot_shadow_weight: graded("dimos:look:spotShadowWeight", d.spot_shadow_weight).clamp(0.0, 1.0),
                 lamp_shadow_range: graded("dimos:look:lampShadowRange", d.lamp_shadow_range).max(0.1),
                 bloom: graded("dimos:look:bloom", d.bloom),
                 bloom_threshold: graded("dimos:look:bloomThreshold", d.bloom_threshold),

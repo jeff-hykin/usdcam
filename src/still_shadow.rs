@@ -68,6 +68,8 @@ pub(crate) struct StillCasters {
     pub range: f32,
     /// Texels on a side of a lamp's picture (look `spotShadowSize`).
     pub size: u32,
+    /// Look `spotShadowWeight`: written in the state row for the shader.
+    pub weight: f32,
 }
 
 impl StillCasters {
@@ -169,7 +171,7 @@ pub(crate) const STATE_SLOTS_AT: u32 = crate::bake::SLOT_LAMPS as u32;
 pub(crate) fn image(world: &mut World, size: u32) -> Handle<Image> {
     let size = size.max(1);
     let mut image = Image::new_fill(
-        bevy::render::render_resource::Extent3d { width: (size * STILL_SLOTS as u32).max(STATE_SLOTS_AT + STILL_SLOTS as u32), height: size + 1, depth_or_array_layers: 1 },
+        bevy::render::render_resource::Extent3d { width: (size * STILL_SLOTS as u32).max(STATE_SLOTS_AT + STILL_SLOTS as u32 + 1), height: size + 1, depth_or_array_layers: 1 },
         bevy::render::render_resource::TextureDimension::D2,
         &half::f16::from_f64(NOTHING).to_le_bytes(),
         bevy::render::render_resource::TextureFormat::R16Float,
@@ -187,7 +189,7 @@ impl StillShadows {
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("still shadow depth"),
                 // As large as the picture (a pass's attachments are one size); each slot uses its square.
-                size: wgpu::Extent3d { width: (size * STILL_SLOTS as u32).max(STATE_SLOTS_AT + STILL_SLOTS as u32), height: size + 1, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: (size * STILL_SLOTS as u32).max(STATE_SLOTS_AT + STILL_SLOTS as u32 + 1), height: size + 1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -361,7 +363,8 @@ impl StillShadows {
         // The state row, once the slots it names are drawn.
         if !self.pending() && self.state_stale {
             let size = self.casters.size.max(1);
-            let mut row = vec![half::f16::ZERO; (STATE_SLOTS_AT as usize) + STILL_SLOTS];
+            let mut row = vec![half::f16::ZERO; (STATE_SLOTS_AT as usize) + STILL_SLOTS + 1];
+            row[STATE_SLOTS_AT as usize + STILL_SLOTS] = half::f16::from_f32(self.casters.weight);
             for &l in self.live.iter().filter(|&&l| l < STATE_SLOTS_AT as usize) {
                 row[l] = half::f16::ONE;
             }

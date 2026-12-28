@@ -505,7 +505,7 @@ impl Engine {
                 // The contact ray (straight up, `shaders/baked_ao.wesl`) reaches contactDistance. The depth buffer has
                 // no backs: what it passes behind counts as solid as deep as aoRadius, the reach the look gives occluders.
                 let length = occlusion.contact_distance.max(1e-3);
-                camera.insert(ContactShadows { length, thickness: occlusion.radius.max(1e-3), ..default() });
+                camera.insert(ContactShadows { length, thickness: occlusion.radius.max(1e-3), linear_steps: occlusion.contact_steps.max(1), ..default() });
             }
         } else {
             camera.insert(if options.samples > 1 { Msaa::Sample4 } else { Msaa::Off });
