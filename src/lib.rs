@@ -39,6 +39,7 @@ pub mod probe;
 pub mod render;
 pub mod scene;
 mod sky;
+mod stream;
 mod still_shadow;
 pub mod splat;
 mod world;

@@ -10,6 +10,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 fn main() -> Result<(), String> {
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
     let args: Vec<String> = std::env::args().collect();
     let frames: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(300);
     let cameras: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
