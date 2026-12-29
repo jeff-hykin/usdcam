@@ -1059,7 +1059,13 @@ pub(crate) fn build(
             // baked stage (a moon over a night street) only what moves casts it, within the live-shadow range of the
             // camera: still geometry takes the moon's light live, unshadowed, or (moonShadows 3) its bake's shadow of it.
             if baked.is_some() && matches!(options.grade.night.moon_shadows, 1 | 3) {
-                CascadeShadowConfigBuilder { maximum_distance: options.grade.night.lamp_shadow_range.max(1.0), ..default() }.build()
+                CascadeShadowConfigBuilder {
+                    num_cascades: options.grade.night.moon_cascades.max(1) as usize,
+                    first_cascade_far_bound: options.grade.night.lamp_shadow_range.max(1.0) / 4.0,
+                    maximum_distance: options.grade.night.lamp_shadow_range.max(1.0),
+                    ..default()
+                }
+                .build()
             } else {
                 CascadeShadowConfigBuilder { maximum_distance: (high - low).length().max(1.0), ..default() }.build()
             },

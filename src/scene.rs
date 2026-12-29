@@ -299,6 +299,11 @@ pub struct Night {
     /// `lampShadowRange`: in a baked stage, how far from a lamp casting a live shadow that shadow reaches, meters (only
     /// what lies within casts it; the bake's shadow beyond, where the lamp is dim). It does not clamp lamp ranges.
     pub lamp_shadow_range: f32,
+    /// `moonCascades`: how many shadow maps the sun's (a moon's) live shadow is split into across its reach, each a
+    /// shadow view drawn every frame for every camera. In a baked stage the moon's live shadow reaches only what moves
+    /// near the camera; 2 by default: live on the night street (2 cameras, traffic) the slowest 5% of frames ran
+    /// ~45 fps with 2 against ~39 with Bevy's 4 (1 lost the near detail: ~31).
+    pub moon_cascades: u32,
     /// `bloom`: how much of the light above the threshold spreads around it (0: none).
     pub bloom: f32,
     /// `bloomThreshold`: the linear light it starts at.
@@ -332,6 +337,7 @@ impl Default for Night {
             moon_shadows: 2,
             moon_strength: 1.0,
             lamp_shadow_range: 30.0,
+            moon_cascades: 2,
             bloom: 0.0,
             bloom_threshold: 1.0,
             fog_density: 0.0,
@@ -2203,6 +2209,7 @@ pub fn load_with_layers(
                 moon_shadows: graded("dimos:look:moonShadows", d.moon_shadows as f32).clamp(0.0, 3.0) as u32,
                 moon_strength: graded("dimos:look:moonStrength", d.moon_strength).max(0.0),
                 lamp_shadow_range: graded("dimos:look:lampShadowRange", d.lamp_shadow_range).max(0.1),
+                moon_cascades: graded("dimos:look:moonCascades", d.moon_cascades as f32).clamp(1.0, 4.0) as u32,
                 bloom: graded("dimos:look:bloom", d.bloom),
                 bloom_threshold: graded("dimos:look:bloomThreshold", d.bloom_threshold),
                 fog_density: graded("dimos:look:fogDensity", d.fog_density),
