@@ -74,7 +74,7 @@ pub(crate) struct Built {
 pub(crate) struct Upload {
     pub image: Handle<Image>,
     pub texels: Vec<u8>,
-    /// Bytes a row of texels takes, and rows.
+    /// Bytes a row takes, and rows: of texels, or of blocks for a block-compressed format.
     pub row_bytes: u32,
     pub rows: u32,
 }
@@ -87,8 +87,9 @@ fn deferred(mut image: Image, uploads: &mut Vec<(usize, Vec<u8>, u32, u32)>, at:
     if image.data.as_ref().is_some_and(|d| d.len() >= UPLOAD_IN_PIECES) {
         let texels = image.data.take().unwrap_or_default();
         let size = image.texture_descriptor.size;
-        let row_bytes = texels.len() as u32 / size.height.max(1);
-        uploads.push((at, texels, row_bytes, size.height));
+        let rows = size.height / image.texture_descriptor.format.block_dimensions().1.max(1);
+        let row_bytes = texels.len() as u32 / rows.max(1);
+        uploads.push((at, texels, row_bytes, rows));
     }
     image
 }
@@ -538,6 +539,52 @@ fn uv_transform(rows: [[f32; 3]; 2]) -> Affine2 {
 
 /// A Bevy mesh from usdcam's triangle soup (uvs with v flipped to Bevy's top-left origin), indexed by exact vertex;
 /// per-vertex colour when `colors` (displayColor), the baked `primvars:ao` in the second uv set's x when any vertex has it.
+/// The bake's pages (`size` texels square, `across` by `down` of them) as one BC6H atlas, its 4x4 blocks in rows:
+/// each page in strips of `STRIP` texel rows over every core (a strip's half floats are all a thread holds), each
+/// page let go once compressed.
+fn bc6h_atlas(pages: Vec<Vec<[half::f16; 4]>>, size: u32, across: u32, down: u32) -> Vec<u8> {
+    const STRIP: u32 = 256;
+    let (blocks_across, block_bytes) = (across * size / 4, 16usize);
+    let mut out = vec![0u8; (blocks_across * down * size / 4) as usize * block_bytes];
+    let settings = intel_tex_2::bc6h::very_fast_settings();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    for (k, texels) in pages.into_iter().enumerate() {
+        let (bx, by) = (k as u32 % across * size / 4, k as u32 / across * size / 4);
+        let strips: Vec<u32> = (0..size).step_by(STRIP as usize).collect();
+        let done: Vec<(u32, Vec<u8>)> = std::thread::scope(|s| {
+            let texels = &texels;
+            let workers: Vec<_> = strips
+                .chunks(strips.len().div_ceil(threads).max(1))
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&y0| {
+                                let rows = STRIP.min(size - y0);
+                                let mut rgba: Vec<half::f16> = Vec::with_capacity((size * rows * 4) as usize);
+                                for t in &texels[(y0 * size) as usize..((y0 + rows) * size) as usize] {
+                                    rgba.extend([t[0], t[1], t[2], half::f16::ONE]);
+                                }
+                                let surface = intel_tex_2::RgbaSurface { data: bytemuck::cast_slice(&rgba), width: size, height: rows, stride: size * 8 };
+                                (y0, intel_tex_2::bc6h::compress_blocks(&settings, &surface))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+        });
+        let page_row = (size / 4) as usize * block_bytes;
+        for (y0, blocks) in done {
+            for (r, row) in blocks.chunks(page_row).enumerate() {
+                let at = (((by + y0 / 4 + r as u32) * blocks_across + bx) as usize) * block_bytes;
+                out[at..at + row.len()].copy_from_slice(row);
+            }
+        }
+    }
+    out
+}
+
 /// Linear rgb (non-negative) as wgpu's Rgb9e5Ufloat: three 9-bit mantissas sharing a 5-bit exponent (half the bytes
 /// of Rgba16Float, the same range a light needs).
 fn rgb9e5(rgb: [f32; 3]) -> u32 {
@@ -791,25 +838,31 @@ pub(crate) fn build(
         let across = count.min(4);
         let down = count.div_ceil(across);
         let width = across * size;
-        let mut packed = vec![0u8; (width * down * size * 4) as usize];
-        // Each page let go once packed, so the bake is never held twice over.
-        for (k, texels) in std::mem::take(&mut pages).into_iter().enumerate() {
-            let (px, py) = (k as u32 % across * size, k as u32 / across * size);
-            for y in 0..size {
-                for x in 0..size {
-                    let t = texels[(y * size + x) as usize];
-                    let at = (((py + y) * width + px + x) * 4) as usize;
-                    packed[at..at + 4].copy_from_slice(&rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]).to_le_bytes());
+        // BC6H where the GPU takes block-compressed textures: a byte a texel against Rgb9e5's four (a street's atlas
+        // was ~1 GB of its ~3 GB), as games keep their light maps; its error on light is a few percent at most.
+        let bc6h = BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed) && size % 4 == 0;
+        let packed = if bc6h { bc6h_atlas(std::mem::take(&mut pages), size, across, down) } else {
+            let mut packed = vec![0u8; (width * down * size * 4) as usize];
+            // Each page let go once packed, so the bake is never held twice over.
+            for (k, texels) in std::mem::take(&mut pages).into_iter().enumerate() {
+                let (px, py) = (k as u32 % across * size, k as u32 / across * size);
+                for y in 0..size {
+                    for x in 0..size {
+                        let t = texels[(y * size + x) as usize];
+                        let at = (((py + y) * width + px + x) * 4) as usize;
+                        packed[at..at + 4].copy_from_slice(&rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]).to_le_bytes());
+                    }
                 }
             }
-        }
-        let mut image = Image::new(
+            packed
+        };
+        let mut image = Image::new_uninit(
             Extent3d { width, height: down * size, depth_or_array_layers: 1 },
             TextureDimension::D2,
-            packed,
-            TextureFormat::Rgb9e5Ufloat,
+            if bc6h { TextureFormat::Bc6hRgbUfloat } else { TextureFormat::Rgb9e5Ufloat },
             RenderAssetUsages::RENDER_WORLD,
         );
+        image.data = Some(packed);
         image.sampler = ImageSampler::linear();
         // The lamps each texel is lit by live, laid out alike: two lamps (bytes 0..4 of its slots, then 4..8) in an
         // rgba8 texel each, read texel by texel (lamp indices do not blend); a 1x1 blank when the bake keeps fewer.

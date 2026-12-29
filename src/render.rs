@@ -1094,11 +1094,13 @@ impl Engine {
                 let rows = rows_per_piece.min(u.rows - row);
                 let start = (row * u.row_bytes) as usize;
                 let width = image.texture_descriptor.size.width;
+                // A block-compressed image's rows are rows of blocks, each this many texels high.
+                let tall = image.texture_descriptor.format.block_dimensions().1;
                 self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture: &image.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: row, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: &image.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: row * tall, z: 0 }, aspect: wgpu::TextureAspect::All },
                     &u.texels[start..start + (rows * u.row_bytes) as usize],
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(u.row_bytes), rows_per_image: Some(rows) },
-                    wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
+                    wgpu::Extent3d { width, height: rows * tall, depth_or_array_layers: 1 },
                 );
                 let index = self.queue.submit([]);
                 let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
