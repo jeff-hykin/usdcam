@@ -74,7 +74,15 @@ fn main() -> Result<(), String> {
     }
     let mut times = Vec::new();
     let started = Instant::now();
+    // USDCAM_BENCH_HZ=<rate>: a frame started on each tick of that rate, as a sim's camera does, the GPU idle between.
+    let tick = std::env::var("USDCAM_BENCH_HZ").ok().and_then(|v| v.parse::<f64>().ok()).map(|hz| std::time::Duration::from_secs_f64(1.0 / hz));
     for i in 0..frames {
+        if let Some(tick) = tick {
+            let next = started + tick * i as u32;
+            if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+        }
         let t = i as f32 / frames as f32 * (poses.len() - 1) as f32;
         let (a, b) = (poses[t as usize], poses[(t as usize + 1).min(poses.len() - 1)]);
         let f = t.fract();
