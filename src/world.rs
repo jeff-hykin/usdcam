@@ -383,6 +383,14 @@ fn compressed(chain: &[image::RgbaImage], kind: Texels, srgb: bool) -> Option<(V
 }
 
 fn mipmapped(level: image::RgbaImage, srgb: bool, wrap: [Wrap; 2], kind: Texels) -> Image {
+    // Block compression takes whole 4x4 blocks: a side not a multiple of 4 (a 4095-square photo) is stretched to the
+    // next one, a fraction of a texel's difference, so it compresses too (uncompressed it was four to eight times the size).
+    let level = if BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed) && (level.width() % 4 != 0 || level.height() % 4 != 0) {
+        let (w, h) = (level.width().next_multiple_of(4), level.height().next_multiple_of(4));
+        image::imageops::resize(&level, w, h, image::imageops::FilterType::Triangle)
+    } else {
+        level
+    };
     let (w, h) = level.dimensions();
     let levels = 32 - w.max(h).leading_zeros();
     let mut chain = vec![level];
@@ -429,7 +437,7 @@ fn decode_cached(wanted: &Wanted) -> Option<(Image, Option<crate::stream::File>)
     use std::hash::{Hash, Hasher};
     let file = (BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed)).then(crate::cache::directory).flatten().map(|dir| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        1u32.hash(&mut h);
+        2u32.hash(&mut h);
         format!("{wanted:?}").hash(&mut h);
         let files: Vec<&String> = match wanted {
             Wanted::Color { file, .. } | Wanted::Normal { file, .. } => vec![file],
@@ -584,6 +592,12 @@ fn bc6h_atlas(pages: Vec<Vec<[half::f16; 4]>>, size: u32, across: u32, down: u32
     }
     out
 }
+
+/// The bake's lamp slots go to the GPU in tiles this many texels square, only those a lamp reaches (shaders/baked_ao.wesl
+/// `SLOT_TILE`): a page's side is a multiple of it.
+const SLOT_TILE: u32 = 64;
+/// Tiles a row of the slots' pool holds (shaders/baked_ao.wesl `SLOT_POOL_ACROSS`).
+const SLOT_POOL_ACROSS: u32 = 256;
 
 /// Linear rgb (non-negative) as wgpu's Rgb9e5Ufloat: three 9-bit mantissas sharing a 5-bit exponent (half the bytes
 /// of Rgba16Float, the same range a light needs).
@@ -872,33 +886,120 @@ pub(crate) fn build(
         // (lamp indices do not blend). One texture where two (a byte a lamp and a byte its share) took twice the GPU
         // memory: a street's 16k-square atlas is 1 GB of it. The moon's share is soft, so its byte holds it in 126
         // steps: low seven bits 65 to 127, then the same with the top bit set.
-        let mut packed_slots = vec![0u8; (width * down * size * 4) as usize];
         let keep = 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize;
+        let pack = |t: &[u8; 2 * crate::bake::MAX_SLOTS]| -> [u8; 4] {
+            let mut out = [0u8; 4];
+            for slot in 0..crate::bake::MAX_SLOTS {
+                if 2 * slot < keep {
+                    out[slot] = if t[2 * slot] as usize == crate::bake::MOON_SLOT {
+                        let step = (t[2 * slot + 1] as u32 * 125 + 127) / 255;
+                        if step < 63 { 65 + step as u8 } else { 0x80 | (2 + step as u8) }
+                    } else {
+                        (t[2 * slot] & 0x7f) | if t[2 * slot + 1] >= 128 { 0x80 } else { 0 }
+                    };
+                }
+            }
+            out
+        };
+        // Only the tiles some lamp or the moon reaches go to the GPU, each as narrow as it needs: a tile's lamps (the
+        // most a texel there has: 1, 2 or 4 bytes) and its moon share (a byte) are each a "piece" in some channels of
+        // a SLOT_TILE-square cell of one rgba8 pool, four one-byte pieces or two two-byte pieces sharing a cell (most
+        // of a street's tiles hold only the moon, or a lamp and the moon: a full four bytes everywhere was 1 GB). A
+        // grid two texels a tile (its lamps, then its moon) names each piece: its cell plus one (r, g), its first
+        // channel (b) and its width (a); 0 none. Shaders: baked_ao.wesl.
+        let (tiles_across, tiles_down) = (width / SLOT_TILE, down * size / SLOT_TILE);
+        let mut grid = vec![0u8; (2 * tiles_across * tiles_down * 4) as usize];
+        let mut pool: Vec<u8> = Vec::new();
+        let mut cells = 0u32;
+        // The cell still taking pieces of each width (1 and 2), and its next free channel.
+        let mut open: [Option<(u32, u8)>; 3] = [None; 3];
+        let mut census = [[0u32; 2]; 5];
+        let pool_width = (SLOT_POOL_ACROSS * SLOT_TILE) as usize;
         for (k, texels) in std::mem::take(&mut slot_pages).into_iter().enumerate() {
             let (px, py) = (k as u32 % across * size, k as u32 / across * size);
-            for y in 0..size {
-                for x in 0..size {
-                    let at = (((py + y) * width + px + x) * 4) as usize;
-                    let t = &texels[(y * size + x) as usize];
-                    for slot in 0..crate::bake::MAX_SLOTS {
-                        if 2 * slot < keep {
-                            packed_slots[at + slot] = if t[2 * slot] as usize == crate::bake::MOON_SLOT {
-                                let step = (t[2 * slot + 1] as u32 * 125 + 127) / 255;
-                                if step < 63 { 65 + step as u8 } else { 0x80 | (2 + step as u8) }
-                            } else {
-                                (t[2 * slot] & 0x7f) | if t[2 * slot + 1] >= 128 { 0x80 } else { 0 }
-                            };
+            for ty in 0..size / SLOT_TILE {
+                for tx in 0..size / SLOT_TILE {
+                    let tile: Vec<[u8; 4]> = (0..SLOT_TILE * SLOT_TILE).map(|n| pack(&texels[((ty * SLOT_TILE + n / SLOT_TILE) * size + tx * SLOT_TILE + n % SLOT_TILE) as usize])).collect();
+                    let is_moon = |b: u8| (b & 0x7f) > 64;
+                    // Each texel's lamps first in its bytes, the moon's byte apart.
+                    let split: Vec<([u8; 4], u8)> = tile
+                        .iter()
+                        .map(|t| {
+                            let mut lamps = [0u8; 4];
+                            let mut n = 0;
+                            let mut moon = 0u8;
+                            for &b in t {
+                                if b == 0 {
+                                    continue;
+                                }
+                                if is_moon(b) {
+                                    moon = b;
+                                } else {
+                                    lamps[n] = b;
+                                    n += 1;
+                                }
+                            }
+                            (lamps, moon)
+                        })
+                        .collect();
+                    let lamps = split.iter().map(|(l, _)| l.iter().filter(|&&b| b != 0).count()).max().unwrap_or(0);
+                    let moon = split.iter().any(|(_, m)| *m != 0);
+                    if lamps == 0 && !moon {
+                        continue;
+                    }
+                    census[lamps.min(4)][usize::from(moon)] += 1;
+                    let (gx, gy) = (px / SLOT_TILE + tx, py / SLOT_TILE + ty);
+                    let pieces = [(if lamps == 0 { 0 } else if lamps == 1 { 1 } else if lamps == 2 { 2 } else { 4 }, 0usize), (u8::from(moon), 1)];
+                    for (wide, which) in pieces {
+                        if wide == 0 {
+                            continue;
                         }
+                        // A cell for it: a new one for a four-byte piece, else the open one of its width (a new one
+                        // once that is full).
+                        let (cell, channel) = match (wide, open[wide as usize % 3]) {
+                            (1 | 2, Some((c, ch))) if ch + wide <= 4 => (c, ch),
+                            _ => {
+                                cells += 1;
+                                (cells - 1, 0)
+                            }
+                        };
+                        if wide < 4 {
+                            open[wide as usize % 3] = if channel + wide < 4 { Some((cell, channel + wide)) } else { None };
+                        }
+                        let (row, col) = (cell / SLOT_POOL_ACROSS, cell % SLOT_POOL_ACROSS);
+                        let need = ((row + 1) * SLOT_TILE) as usize * pool_width * 4;
+                        if pool.len() < need {
+                            pool.resize(need, 0);
+                        }
+                        for (n, (l, m)) in split.iter().enumerate() {
+                            let (r, c) = (n as u32 / SLOT_TILE, n as u32 % SLOT_TILE);
+                            let at = (((row * SLOT_TILE + r) as usize * pool_width) + (col * SLOT_TILE + c) as usize) * 4 + channel as usize;
+                            if which == 0 {
+                                pool[at..at + wide as usize].copy_from_slice(&l[..wide as usize]);
+                            } else {
+                                pool[at] = *m;
+                            }
+                        }
+                        let at = ((gy * 2 * tiles_across + 2 * gx + which as u32) * 4) as usize;
+                        grid[at..at + 2].copy_from_slice(&((cell + 1) as u16).to_le_bytes());
+                        grid[at + 2] = channel;
+                        grid[at + 3] = wide;
                     }
                 }
             }
         }
+        if pool.is_empty() {
+            pool = vec![0; 4];
+        }
+        let pool_height = (pool.len() / 4 / pool_width).max(1) as u32;
+        tracing::info!(cells, of_tiles = tiles_across * tiles_down, megabytes = pool.len() >> 20, census = ?census, "the bake's lamp slots, packed (census: tiles by most lamps a texel, without and with the moon)");
         let slot_image = |(w, h): (u32, u32), texels: Vec<u8>| {
             let mut image = Image::new(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, texels, TextureFormat::Rgba8Unorm, RenderAssetUsages::RENDER_WORLD);
             image.sampler = ImageSampler::nearest();
             image
         };
-        let (slots, more_slots) = (slot_image((width, down * size), packed_slots), slot_image((1, 1), vec![0; 4]));
+        let pool_width_px = if pool.len() == 4 { 1 } else { SLOT_POOL_ACROSS * SLOT_TILE };
+        let (slots, more_slots) = (slot_image((pool_width_px, pool_height), pool), slot_image((2 * tiles_across, tiles_down), grid));
         let moon_map = baked.as_ref().and_then(|b| b.moon.as_ref());
         let mut lamps: Vec<bevy::math::Vec4> = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
         lamps.resize(3 * crate::bake::SLOT_LAMPS, bevy::math::Vec4::ZERO);

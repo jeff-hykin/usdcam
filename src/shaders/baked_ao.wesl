@@ -228,6 +228,10 @@ fn kept_still(still: texture_2d<f32>, still_sampling: sampler, lamp: u32, p: vec
 }
 
 // How much of the moon still geometry leaves `p` (`bake::MoonMap`, drawn once): its picture's depth along the light at
+// The lamp slots' tiles (world.rs `SLOT_TILE`, `SLOT_POOL_ACROSS`).
+const SLOT_TILE: i32 = 64;
+const SLOT_POOL_ACROSS: u32 = 256u;
+
 // `p`'s place against `p`'s own, over the four texels around it (smooth over a texel), from a texel off the surface.
 fn moon_still_lit(map: texture_2d<f32>, corner: vec4<f32>, across: vec4<f32>, down: vec4<f32>, way: vec3<f32>, p: vec3<f32>, normal: vec3<f32>) -> f32 {
     let size = i32(across.w);
@@ -321,8 +325,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let more_slots = bindless_textures_2d[occlusion_indices[slot2].more_slots_texture];
             @else
             let more_slots = more_slots_texture;
-            // The next two only where the bake keeps more than two (its texture is the atlas's size).
-            let texel = uv * vec2<f32>(textureDimensions(slots)) - 0.5;
+            // `slots` is a pool of the atlas's tiles' lamp and moon bytes, packed narrow; `more_slots` names, two
+            // texels an atlas tile (its lamps, then its moon), each one's cell there plus one (r, g), first channel (b)
+            // and width (a) (world.rs `slot_tiles`).
+            let tiles = vec2<i32>(textureDimensions(more_slots)) / vec2<i32>(2, 1);
+            let atlas = tiles * SLOT_TILE;
+            let texel = uv * vec2<f32>(atlas) - 0.5;
             let corner_texel = vec2<i32>(floor(texel));
             let blend = texel - floor(texel);
             var names: array<u32, 16>;
@@ -333,7 +341,30 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 let offset = vec2<i32>(i32(c & 1u), i32(c >> 1u));
                 let weight = select(1.0 - blend.x, blend.x, offset.x == 1) * select(1.0 - blend.y, blend.y, offset.y == 1);
                 // A byte a lamp (world.rs): the lamp plus one in its low seven bits, its top bit when unshadowed.
-                let packed = vec4<u32>(round(textureLoad(slots, corner_texel + offset, 0) * 255.0));
+                let at = clamp(corner_texel + offset, vec2<i32>(0), atlas - 1);
+                let tile = at / SLOT_TILE;
+                let inner = at % SLOT_TILE;
+                var packed = vec4<u32>(0u);
+                for (var which = 0; which < 2; which++) {
+                    let piece = vec4<u32>(round(textureLoad(more_slots, vec2<i32>(2 * tile.x + which, tile.y), 0) * 255.0));
+                    let cell = piece.x + 256u * piece.y;
+                    if cell == 0u {
+                        continue;
+                    }
+                    let pooled = vec2<i32>(i32((cell - 1u) % SLOT_POOL_ACROSS), i32((cell - 1u) / SLOT_POOL_ACROSS));
+                    let bytes = vec4<u32>(round(textureLoad(slots, pooled * SLOT_TILE + inner, 0) * 255.0));
+                    if which == 0 {
+                        for (var i = 0u; i < piece.w; i++) {
+                            packed[i] = bytes[piece.z + i];
+                        }
+                    } else {
+                        // The moon after a texel's lamps (at most three where it is there).
+                        let moon = bytes[piece.z];
+                        if moon != 0u {
+                            packed.w = moon;
+                        }
+                    }
+                }
                 for (var k = 0u; k < 4u; k++) {
                     // 1 to 64 a lamp; 65 to 127 the moon (`bake::MOON_SLOT`), its share in the rest (world.rs).
                     let low = packed[k] & 0x7fu;

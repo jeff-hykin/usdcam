@@ -529,6 +529,8 @@ pub(crate) struct Engine {
     near: f32,
     /// Whether the streamed textures have been read for a first view (`stream::Streamer::settle`).
     textures_settled: bool,
+    /// Whether the GPU memory the images take has been logged (once, after the first frame: `log_image_memory`).
+    memory_logged: bool,
     environment: Environment,
     directional_sky: bool,
     /// How many lamps cast shadows.
@@ -642,7 +644,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -762,7 +764,46 @@ impl Engine {
 
     /// Draw cameras `views` (index, eye, optical axes) with the moving bodies at `poses`, one Bevy update; the
     /// others stay idle.
+    /// The GPU memory the images take (Bevy's render targets and shadow maps are not images: the rest of the process's),
+    /// grouped by format and size, largest first: what to make smaller.
+    fn log_image_memory(&self) {
+        let Some(gpu) = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()) else { return };
+        let mut groups: HashMap<String, (usize, u64)> = HashMap::new();
+        let mut total = 0u64;
+        for (_, image) in gpu.iter() {
+            let d = &image.texture_descriptor;
+            let (bw, bh) = d.format.block_dimensions();
+            let block = u64::from(d.format.block_copy_size(None).unwrap_or(4));
+            let layers = u64::from(d.size.depth_or_array_layers);
+            let bytes: u64 = (0..d.mip_level_count)
+                .map(|m| {
+                    let (w, h) = ((d.size.width >> m).max(1), (d.size.height >> m).max(1));
+                    u64::from(w.div_ceil(bw)) * u64::from(h.div_ceil(bh)) * block * layers
+                })
+                .sum();
+            total += bytes;
+            // Material textures (block-compressed with mips) pooled; any other image by its own format and size.
+            let key = if d.mip_level_count > 1 && d.format.is_compressed() {
+                format!("{:?} textures", d.format)
+            } else {
+                format!("{:?} {}x{}x{}", d.format, d.size.width, d.size.height, layers)
+            };
+            let g = groups.entry(key).or_default();
+            g.0 += 1;
+            g.1 += bytes;
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+        let largest: Vec<String> = groups.iter().take(12).map(|(k, (n, b))| format!("{} MB {k} (x{n})", b >> 20)).collect();
+        let meshes = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<bevy::render::mesh::allocator::MeshAllocator>()).map_or(0, |m| m.slabs_size());
+        tracing::info!(images_megabytes = total >> 20, meshes_megabytes = meshes >> 20, images = gpu.iter().count(), largest = largest.join("; "), "GPU memory of images and meshes");
+    }
+
     fn update(&mut self, views: &[(usize, Vec3, Mat3)], poses: &HashMap<usize, Mat4>) {
+        if self.textures_settled && !self.memory_logged {
+            self.memory_logged = true;
+            self.log_image_memory();
+        }
         // The streamed textures as fine as the (first) camera sees them: all read before the first frame, then as it moves.
         if let (Some(&(_, eye, _)), Some(mut stream)) = (views.first(), self.built.stream.take()) {
             
