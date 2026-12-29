@@ -6,12 +6,10 @@
 
 use bevy::prelude::*;
 
-/// Bytes of the GPU buffers meshes share while geometry streams (Bevy's own grow to 512 MB).
+/// Bytes of each GPU buffer meshes share while geometry streams (Bevy's own grow to 512 MB, every mesh in one), and
+/// of meshes loaded a frame. Meshes come back an area at a time, so each buffer holds one area's and empties (and is
+/// freed) once cameras have left it; loading a buffer's worth a frame keeps a camera's arrival from stalling a frame.
 pub(crate) const SLAB_BYTES: u64 = 8 << 20;
-/// A mesh's vertices or indices at least this many bytes get a buffer of their own while geometry streams, freed the
-/// moment it goes (meshes sharing a buffer free it only once all of them have gone, and a buffer holds meshes from all
-/// over a map).
-pub(crate) const OWN_BUFFER_BYTES: u64 = 16 << 10;
 /// A still mesh, the entities drawing it, and where: each one's bounding sphere.
 pub(crate) struct Streamed {
     /// The mesh's handle while it is on the GPU.
@@ -26,11 +24,22 @@ pub(crate) struct GeometryStreamer {
     distance: f32,
     /// The eyes it last judged from: it judges again once one has moved a twentieth of the distance (or one comes or goes).
     judged: Vec<glam::Vec3>,
+    /// Meshes within reach still to load (a buffer's worth a frame).
+    pending: bool,
 }
 
 impl GeometryStreamer {
-    pub fn new(meshes: Vec<Streamed>, distance: f32) -> GeometryStreamer {
-        GeometryStreamer { meshes, distance, judged: Vec::new() }
+    /// Every mesh starts away: the first update loads those near the cameras, an area at a time.
+    pub fn new(world: &mut World, mut meshes: Vec<Streamed>, distance: f32) -> GeometryStreamer {
+        for m in &mut meshes {
+            for &e in &m.entities {
+                if let Ok(mut entity) = world.get_entity_mut(e) {
+                    entity.remove::<Mesh3d>();
+                }
+            }
+            m.handle = None;
+        }
+        GeometryStreamer { meshes, distance, judged: Vec::new(), pending: false }
     }
 
     /// Meshes out of every camera's reach let go, those come within it put back: out past 1.25 times the distance (so
@@ -38,12 +47,14 @@ impl GeometryStreamer {
     /// Whether any mesh came or went.
     pub fn update(&mut self, world: &mut World, eyes: &[glam::Vec3]) -> bool {
         let moved = eyes.len() != self.judged.len() || eyes.iter().zip(&self.judged).any(|(a, b)| a.distance(*b) > self.distance / 20.0);
-        if !moved {
+        if !moved && !self.pending {
             return false;
         }
+        let first = self.judged.is_empty();
         self.judged = eyes.to_vec();
         let (mut dropped, mut loaded) = (0, 0);
-        for m in &mut self.meshes {
+        let mut wanted: Vec<((i32, i32, i32), f32, usize)> = Vec::new();
+        for (index, m) in self.meshes.iter_mut().enumerate() {
             let near = m.spheres.iter().map(|(c, r)| eyes.iter().map(|e| (c.distance(*e) - r).max(0.0)).fold(f32::INFINITY, f32::min)).fold(f32::INFINITY, f32::min);
             if m.handle.is_some() && near > 1.25 * self.distance {
                 for &e in &m.entities {
@@ -54,15 +65,29 @@ impl GeometryStreamer {
                 m.handle = None;
                 dropped += 1;
             } else if m.handle.is_none() && near <= self.distance {
-                let handle = world.resource_mut::<Assets<Mesh>>().add(m.mesh.clone());
-                for &e in &m.entities {
-                    if let Ok(mut entity) = world.get_entity_mut(e) {
-                        entity.insert(Mesh3d(handle.clone()));
-                    }
-                }
-                m.handle = Some(handle);
-                loaded += 1;
+                let area = (m.spheres[0].0 / (self.distance / 2.0)).floor().as_ivec3();
+                wanted.push(((area.x, area.y, area.z), near, index));
             }
+        }
+        // An area at a time, nearest first within it; all at once on the first frame, which must show everything near.
+        wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut bytes = 0;
+        self.pending = false;
+        for (_, _, index) in wanted {
+            if !first && bytes >= SLAB_BYTES {
+                self.pending = true;
+                break;
+            }
+            let m = &mut self.meshes[index];
+            bytes += m.mesh.get_vertex_size() * m.mesh.count_vertices() as u64 + m.mesh.indices().map_or(0, |i| i.len() as u64 * 4);
+            let handle = world.resource_mut::<Assets<Mesh>>().add(m.mesh.clone());
+            for &e in &m.entities {
+                if let Ok(mut entity) = world.get_entity_mut(e) {
+                    entity.insert(Mesh3d(handle.clone()));
+                }
+            }
+            m.handle = Some(handle);
+            loaded += 1;
         }
         if dropped + loaded > 0 {
             tracing::debug!(dropped, loaded, resident = self.resident(), of = self.meshes.len(), "geometry streamed");

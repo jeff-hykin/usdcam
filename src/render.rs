@@ -638,12 +638,11 @@ impl Engine {
         PLAIN_MATERIALS.store(plain_materials(&adapter), std::sync::atomic::Ordering::Relaxed);
         crate::world::BC_TEXTURES.store(device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC), std::sync::atomic::Ordering::Relaxed);
         if options.grade.stream_distance > 0.0 {
-            // Streamed geometry frees GPU memory only as whole buffers empty: meshes in buffers of a few MB (Bevy's
-            // grow to 512 MB, every mesh in one), so those a camera has left empty theirs.
+            // Streamed geometry frees GPU memory only as whole buffers empty (`geometry_stream::SLAB_BYTES`).
             if let Some(render) = apps.sub_apps.get_mut(&RenderApp.intern()) {
                 if let Some(mut settings) = render.world_mut().get_resource_mut::<bevy::render::mesh::allocator::MeshAllocatorSettings>() {
                     settings.max_slab_size = crate::geometry_stream::SLAB_BYTES;
-                    settings.large_threshold = crate::geometry_stream::OWN_BUFFER_BYTES;
+                    settings.large_threshold = crate::geometry_stream::SLAB_BYTES;
                 }
             }
         }

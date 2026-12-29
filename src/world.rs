@@ -1412,7 +1412,7 @@ pub(crate) fn build(
             .into_values()
             .filter_map(|(handle, entities, spheres)| Some(crate::geometry_stream::Streamed { mesh: assets.get(&handle)?.clone(), handle: Some(handle), entities, spheres }))
             .collect();
-        crate::geometry_stream::GeometryStreamer::new(meshes, options.grade.stream_distance)
+        crate::geometry_stream::GeometryStreamer::new(world, meshes, options.grade.stream_distance)
     });
     Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream, geometry }
 }
