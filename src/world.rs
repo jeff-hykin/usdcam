@@ -81,12 +81,9 @@ pub(crate) struct Upload {
     pub rows: u32,
 }
 
-/// Images whose texels are at least this many bytes go to the GPU in pieces (`Upload`).
-const UPLOAD_IN_PIECES: usize = 64 << 20;
-
-/// `image` as Bevy makes it: whole, or empty with its texels kept for `Upload` when large.
-fn deferred(mut image: Image, uploads: &mut Vec<(usize, Vec<u8>, u32, u32)>, at: usize) -> Image {
-    if image.data.as_ref().is_some_and(|d| d.len() >= UPLOAD_IN_PIECES) {
+/// `image` as Bevy makes it: whole, or empty with its texels kept for `Upload` when at least `piece` bytes.
+fn deferred(mut image: Image, uploads: &mut Vec<(usize, Vec<u8>, u32, u32)>, at: usize, piece: usize) -> Image {
+    if image.data.as_ref().is_some_and(|d| d.len() >= piece) {
         let texels = image.data.take().unwrap_or_default();
         let size = image.texture_descriptor.size;
         let rows = size.height / image.texture_descriptor.format.block_dimensions().1.max(1);
@@ -715,7 +712,7 @@ pub(crate) fn build(
     // Handed to Bevy a batch at a time before the first frame (`render::Engine::stage`), not all at once: each goes up
     // from a staging copy as large as itself.
     // Streamed (`stream`), a texture goes up at its coarsest level and the first frame reads the levels it sees.
-    let streaming = std::env::var("USDCAM_TEXTURE_STREAMING").map_or(true, |v| v != "0");
+    let streaming = options.grade.memory.texture_streaming && std::env::var("USDCAM_TEXTURE_STREAMING").map_or(true, |v| v != "0");
     let mut images: HashMap<Wanted, Handle<Image>> = HashMap::new();
     let mut staged: Vec<(Handle<Image>, Image)> = Vec::new();
     let mut streamed: Vec<(Wanted, Handle<Image>, crate::stream::File)> = Vec::new();
@@ -802,7 +799,7 @@ pub(crate) fn build(
                 crate::stream::Streamed { handle, file, materials }
             })
             .collect();
-        crate::stream::Streamer::new(textures, crate::stream::uses(scene, &|b: Option<usize>| b.is_none_or(|b| !hidden.contains(&b))))
+        crate::stream::Streamer::new(textures, crate::stream::uses(scene, &|b: Option<usize>| b.is_none_or(|b| !hidden.contains(&b)), &options.grade.memory), options.grade.memory.texture_budget_megabytes)
     });
     let mut materials = Materials { standards, contact: options.grade.occlusion.contact, made: HashMap::new(), lightmap: None };
     let drawn = |body: Option<usize>| body.is_none_or(|b| !hidden.contains(&b));
@@ -1015,8 +1012,9 @@ pub(crate) fn build(
             image
         });
         let mut pieces = Vec::new();
-        let (image, slots, more_slots) = (deferred(image, &mut pieces, 0), deferred(slots, &mut pieces, 1), deferred(more_slots, &mut pieces, 2));
-        let moon = moon.map(|m| deferred(m, &mut pieces, 3));
+        let piece = crate::scene::Memory::bytes(options.grade.memory.upload_piece_megabytes);
+        let (image, slots, more_slots) = (deferred(image, &mut pieces, 0, piece), deferred(slots, &mut pieces, 1, piece), deferred(more_slots, &mut pieces, 2, piece));
+        let moon = moon.map(|m| deferred(m, &mut pieces, 3, piece));
         let mut images = world.resource_mut::<Assets<Image>>();
         let handles = [images.add(image), images.add(slots), images.add(more_slots)];
         let moon = moon.map(|m| images.add(m));
@@ -1412,7 +1410,7 @@ pub(crate) fn build(
             .into_values()
             .filter_map(|(handle, entities, spheres)| Some(crate::geometry_stream::Streamed { mesh: assets.get(&handle)?.clone(), handle: Some(handle), entities, spheres }))
             .collect();
-        crate::geometry_stream::GeometryStreamer::new(world, meshes, options.grade.stream_distance)
+        crate::geometry_stream::GeometryStreamer::new(world, meshes, options.grade.stream_distance, &options.grade.memory)
     });
     Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream, geometry }
 }

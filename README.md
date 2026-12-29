@@ -62,6 +62,27 @@ For a video encoder, `Camera::with_format(.., Format::Nv12)` (or `Format::I420`)
 
 Geometry that repeats (a library model placed many times) is stored once and drawn instanced. A prim with a `lod` variant set has every variant read (each from its model, once), and each view draws the variant its size on screen calls for: the stage's selected variant up close, a coarser one each time it shrinks by half below `Look::lod_pixels` (60), with hysteresis so it does not flicker. A coarser variant is drawn with its model's own materials (a primvar reader in them still reads the placement's primvars, such as a car's `primvars:body_color`), unless the stage binds the selected variant to materials outside the prim; then it is drawn all in the one covering most of the selected variant. On the city-block scene that is 2.9M distinct triangles placed 142,825 times; one 1080p camera through a distorted lens draws at about 115 fps and two at about 59 fps each on an M5 Max.
 
+## GPU memory and streaming
+
+Every memory limit is a `dimos:look:*` attribute on the stage's RenderSettings (sizes in megabytes; `scene::Memory` in code):
+
+| Attribute | Default | What it sets |
+|---|---|---|
+| `streamDistance` | 0 (off) | Geometry streaming: a still mesh is on the GPU only while some camera is within this many meters of it. Each camera (robots far apart) keeps what is near it. |
+| `streamKeep` | 1.25 | A streamed mesh leaves once every camera is this many times `streamDistance` away. |
+| `streamRejudge` | 0.05 | The share of `streamDistance` a camera moves before what is near is judged again. |
+| `streamArea` | 0.5 | Meshes come back an area at a time (this share of `streamDistance` on a side), so a GPU buffer holds one area's and is freed once cameras leave it. |
+| `streamLoadMegabytes` | 8 | Meshes put back on the GPU a frame (all near ones on the first frame). |
+| `meshBufferMegabytes` | 8 | GPU buffers meshes share while geometry streams; 0 uses Bevy's own (up to 512, every mesh in one, never freed). |
+| `gpuBlockMinMegabytes`, `gpuBlockMaxMegabytes` | 8, 64 | Blocks GPU memory is taken from the driver in. A block goes back only once all in it is freed (wgpu's own default is 128-256). |
+| `textureStreaming` | true | Textures as fine as the nearest camera sees them (`USDCAM_TEXTURE_STREAMING=0` also turns it off). |
+| `textureBudgetMegabytes` | 0 (no limit) | GPU memory streamed textures may take, the nearest kept finest (`USDCAM_TEXTURE_BUDGET_MB` overrides it). |
+| `textureDensest`, `textureCell` | 0.05, 8 m | A mesh's texture level is judged by its densest 5% of area, in cells this many meters on a side. |
+| `uploadBatchMegabytes` | 256 | Textures handed to the GPU an update while loading and streaming. |
+| `uploadPieceMegabytes` | 64 | An image at least this large is written to the GPU this much at a time. |
+
+The log line `GPU memory of images and meshes` reports what images and meshes take after the first frame and again after geometry streams.
+
 ## What it renders
 
 - **Composition** (through openusd): sublayers, references, payloads, inherits, variant selections (such as `lod`), instanceable prims (drawn through their instance proxies), `.usda`, `.usdc` and `.usdz`.

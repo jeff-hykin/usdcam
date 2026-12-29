@@ -106,7 +106,7 @@ struct Plan {
     files: Vec<File>,
     materials: Vec<Vec<usize>>,
     uses: HashMap<usize, Vec<Use>>,
-    /// GPU bytes the textures may take (USDCAM_TEXTURE_BUDGET_MB), the nearest kept first; None: whatever is seen.
+    /// GPU bytes the textures may take (`Memory::texture_budget_megabytes`), the nearest kept first; None: whatever is seen.
     budget: Option<usize>,
 }
 
@@ -180,8 +180,9 @@ pub(crate) struct Streamer {
 }
 
 impl Streamer {
-    pub fn new(textures: Vec<Streamed>, uses: HashMap<usize, Vec<Use>>) -> Streamer {
-        let budget = std::env::var("USDCAM_TEXTURE_BUDGET_MB").ok().and_then(|v| v.parse::<usize>().ok()).map(|mb| mb << 20);
+    pub fn new(textures: Vec<Streamed>, uses: HashMap<usize, Vec<Use>>, budget_megabytes: f32) -> Streamer {
+        let budget = std::env::var("USDCAM_TEXTURE_BUDGET_MB").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(budget_megabytes);
+        let budget = (budget > 0.0).then(|| crate::scene::Memory::bytes(budget));
         let (mut handles, mut files, mut materials) = (Vec::new(), Vec::new(), Vec::new());
         for t in textures {
             handles.push(t.handle);
@@ -321,9 +322,9 @@ impl Streamer {
 }
 
 /// Texture coordinate units a meter over `triangles` (its texture's units by area, as the GPU's level of detail
-/// takes them), its positions placed by `transform`: the densest share of its area's (`DENSEST`), so a mesh mapped
+/// takes them), its positions placed by `transform`: the densest `densest` share of its area's, so a mesh mapped
 /// finely in one place (a tree's bark under a coarse canopy) is judged there; None without area.
-pub(crate) fn uv_per_meter(triangles: &mut dyn Iterator<Item = [([f32; 3], [f32; 2]); 3]>, transform: glam::Mat4, st_scale: f32) -> Option<f32> {
+pub(crate) fn uv_per_meter(triangles: &mut dyn Iterator<Item = [([f32; 3], [f32; 2]); 3]>, transform: glam::Mat4, st_scale: f32, densest: f32) -> Option<f32> {
     let mut each: Vec<(f32, f32)> = Vec::new();
     for [(p0, t0), (p1, t1), (p2, t2)] in triangles {
         let (a, b, c) = (transform.transform_point3(p0.into()), transform.transform_point3(p1.into()), transform.transform_point3(p2.into()));
@@ -339,33 +340,27 @@ pub(crate) fn uv_per_meter(triangles: &mut dyn Iterator<Item = [([f32; 3], [f32;
     let mut seen = 0.0;
     for (density, area) in each {
         seen += area;
-        if seen >= total * DENSEST {
+        if seen >= total * densest {
             return Some(density * st_scale);
         }
     }
     None
 }
 
-/// The share of a mesh's area whose texture density judges it (the densest so much of it).
-const DENSEST: f32 = 0.05;
-
-/// Sides of the cells a part's triangles are gathered in, meters: one use a cell, so a street-long part is judged by
-/// its nearest stretch.
-const CELL: f32 = 8.0;
-
-/// Each material's uses in `scene` (`drawn` bodies): a use a placement, and a use a cell of a part.
-pub(crate) fn uses(scene: &crate::scene::Scene, drawn: &dyn Fn(Option<usize>) -> bool) -> HashMap<usize, Vec<Use>> {
+/// Each material's uses in `scene` (`drawn` bodies): a use a placement, and a use a cell of a part
+/// (`Memory::texture_cell` on a side).
+pub(crate) fn uses(scene: &crate::scene::Scene, drawn: &dyn Fn(Option<usize>) -> bool, memory: &crate::scene::Memory) -> HashMap<usize, Vec<Use>> {
     let st_scale = |m: usize| scene.materials[m].st_transform.map_or(1.0, |[[a, b, _], [d, e, _]]| (a * e - b * d).abs().sqrt());
     let mut out: HashMap<usize, Vec<Use>> = HashMap::new();
     for part in scene.parts.iter().filter(|p| drawn(p.body)) {
         let mut cells: HashMap<[i32; 3], Vec<[([f32; 3], [f32; 2]); 3]>> = HashMap::new();
         for t in part.vertices.chunks_exact(3) {
             let centroid = (glam::Vec3::from(t[0].position) + glam::Vec3::from(t[1].position) + glam::Vec3::from(t[2].position)) / 3.0;
-            let cell = (centroid / CELL).floor().as_ivec3().to_array();
+            let cell = (centroid / memory.texture_cell).floor().as_ivec3().to_array();
             cells.entry(cell).or_default().push([(t[0].position, t[0].uv), (t[1].position, t[1].uv), (t[2].position, t[2].uv)]);
         }
         for triangles in cells.into_values() {
-            let Some(density) = uv_per_meter(&mut triangles.iter().copied(), glam::Mat4::IDENTITY, st_scale(part.material)) else { continue };
+            let Some(density) = uv_per_meter(&mut triangles.iter().copied(), glam::Mat4::IDENTITY, st_scale(part.material), memory.texture_densest) else { continue };
             let (center, radius) = crate::world::bounding_sphere(triangles.iter().flat_map(|t| t.iter().map(|v| v.0)), glam::Mat4::IDENTITY);
             out.entry(part.material).or_default().push(Use { center, radius, body: part.body, uv_per_meter: density });
         }
@@ -373,7 +368,7 @@ pub(crate) fn uses(scene: &crate::scene::Scene, drawn: &dyn Fn(Option<usize>) ->
     let mesh_density: Vec<Option<f32>> = scene
         .meshes
         .iter()
-        .map(|m| uv_per_meter(&mut m.vertices.chunks_exact(3).map(|t| [(t[0].position, t[0].uv), (t[1].position, t[1].uv), (t[2].position, t[2].uv)]), glam::Mat4::IDENTITY, 1.0))
+        .map(|m| uv_per_meter(&mut m.vertices.chunks_exact(3).map(|t| [(t[0].position, t[0].uv), (t[1].position, t[1].uv), (t[2].position, t[2].uv)]), glam::Mat4::IDENTITY, 1.0, memory.texture_densest))
         .collect();
     for p in scene.placements.iter().filter(|p| drawn(p.body)) {
         let Some(density) = mesh_density[p.mesh] else { continue };

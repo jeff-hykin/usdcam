@@ -6,10 +6,6 @@
 
 use bevy::prelude::*;
 
-/// Bytes of each GPU buffer meshes share while geometry streams (Bevy's own grow to 512 MB, every mesh in one), and
-/// of meshes loaded a frame. Meshes come back an area at a time, so each buffer holds one area's and empties (and is
-/// freed) once cameras have left it; loading a buffer's worth a frame keeps a camera's arrival from stalling a frame.
-pub(crate) const SLAB_BYTES: u64 = 8 << 20;
 /// A still mesh, the entities drawing it, and where: each one's bounding sphere.
 pub(crate) struct Streamed {
     /// The mesh's handle while it is on the GPU.
@@ -22,15 +18,16 @@ pub(crate) struct Streamed {
 pub(crate) struct GeometryStreamer {
     meshes: Vec<Streamed>,
     distance: f32,
-    /// The eyes it last judged from: it judges again once one has moved a twentieth of the distance (or one comes or goes).
+    memory: crate::scene::Memory,
+    /// The eyes it last judged from: it judges again once one has moved `Memory::stream_rejudge` of the distance (or one comes or goes).
     judged: Vec<glam::Vec3>,
-    /// Meshes within reach still to load (a buffer's worth a frame).
+    /// Meshes within reach still to load (`Memory::stream_load_megabytes` a frame).
     pending: bool,
 }
 
 impl GeometryStreamer {
     /// Every mesh starts away: the first update loads those near the cameras, an area at a time.
-    pub fn new(world: &mut World, mut meshes: Vec<Streamed>, distance: f32) -> GeometryStreamer {
+    pub fn new(world: &mut World, mut meshes: Vec<Streamed>, distance: f32, memory: &crate::scene::Memory) -> GeometryStreamer {
         for m in &mut meshes {
             for &e in &m.entities {
                 if let Ok(mut entity) = world.get_entity_mut(e) {
@@ -39,14 +36,15 @@ impl GeometryStreamer {
             }
             m.handle = None;
         }
-        GeometryStreamer { meshes, distance, judged: Vec::new(), pending: false }
+        GeometryStreamer { meshes, distance, memory: *memory, judged: Vec::new(), pending: false }
     }
 
-    /// Meshes out of every camera's reach let go, those come within it put back: out past 1.25 times the distance (so
-    /// a mesh at its edge does not come and go), back within it.
+    /// Meshes out of every camera's reach let go, those come within it put back: out past `Memory::stream_keep` times
+    /// the distance (so a mesh at its edge does not come and go), back within it, an area (`Memory::stream_area`) at
+    /// a time so the meshes sharing a GPU buffer are from one place and free it together once cameras leave.
     /// Whether any mesh came or went.
     pub fn update(&mut self, world: &mut World, eyes: &[glam::Vec3]) -> bool {
-        let moved = eyes.len() != self.judged.len() || eyes.iter().zip(&self.judged).any(|(a, b)| a.distance(*b) > self.distance / 20.0);
+        let moved = eyes.len() != self.judged.len() || eyes.iter().zip(&self.judged).any(|(a, b)| a.distance(*b) > self.distance * self.memory.stream_rejudge);
         if !moved && !self.pending {
             return false;
         }
@@ -56,7 +54,7 @@ impl GeometryStreamer {
         let mut wanted: Vec<((i32, i32, i32), f32, usize)> = Vec::new();
         for (index, m) in self.meshes.iter_mut().enumerate() {
             let near = m.spheres.iter().map(|(c, r)| eyes.iter().map(|e| (c.distance(*e) - r).max(0.0)).fold(f32::INFINITY, f32::min)).fold(f32::INFINITY, f32::min);
-            if m.handle.is_some() && near > 1.25 * self.distance {
+            if m.handle.is_some() && near > self.memory.stream_keep * self.distance {
                 for &e in &m.entities {
                     if let Ok(mut entity) = world.get_entity_mut(e) {
                         entity.remove::<Mesh3d>();
@@ -65,16 +63,16 @@ impl GeometryStreamer {
                 m.handle = None;
                 dropped += 1;
             } else if m.handle.is_none() && near <= self.distance {
-                let area = (m.spheres[0].0 / (self.distance / 2.0)).floor().as_ivec3();
+                let area = (m.spheres[0].0 / (self.distance * self.memory.stream_area)).floor().as_ivec3();
                 wanted.push(((area.x, area.y, area.z), near, index));
             }
         }
         // An area at a time, nearest first within it; all at once on the first frame, which must show everything near.
         wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        let mut bytes = 0;
+        let (mut bytes, budget) = (0, crate::scene::Memory::bytes(self.memory.stream_load_megabytes) as u64);
         self.pending = false;
         for (_, _, index) in wanted {
-            if !first && bytes >= SLAB_BYTES {
+            if !first && bytes >= budget {
                 self.pending = true;
                 break;
             }
