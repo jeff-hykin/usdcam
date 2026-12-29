@@ -155,9 +155,10 @@ impl Plan {
     }
 }
 
-/// What the reading thread hands back: a texture's level read, or that it has read all a view wanted.
+/// What the reading thread hands back: levels read (each texture's, at most a batch's bytes together), or that it has
+/// read all a view wanted.
 enum Read {
-    Level(usize, Image),
+    Levels(Vec<(usize, Image)>),
     Done,
 }
 
@@ -171,7 +172,7 @@ pub(crate) struct Streamer {
     plan: Arc<Plan>,
     /// Each texture's finest level read (on the GPU once handed to Bevy).
     resident: Arc<Mutex<Vec<u32>>>,
-    ask: mpsc::Sender<View>,
+    ask: mpsc::Sender<(View, usize)>,
     got: mpsc::Receiver<Read>,
     busy: bool,
 }
@@ -187,13 +188,13 @@ impl Streamer {
         }
         let resident = Arc::new(Mutex::new(files.iter().map(File::coarsest).collect::<Vec<u32>>()));
         let plan = Arc::new(Plan { files, materials, uses, budget });
-        let (ask, asked) = mpsc::channel::<View>();
+        let (ask, asked) = mpsc::channel::<(View, usize)>();
         let (give, got) = mpsc::channel();
         let (thread_plan, thread_resident) = (Arc::clone(&plan), Arc::clone(&resident));
         std::thread::Builder::new()
             .name("usdcam textures".into())
             .spawn(move || {
-                for view in asked {
+                for (view, batch) in asked {
                     let wanted = thread_plan.wanted(&view);
                     // Finer at once; coarser (freeing memory) only once two levels coarser are
                     // wanted, so a texture at the edge of a level does not swap back and forth. The most blurred first
@@ -208,18 +209,26 @@ impl Streamer {
                         })
                         .collect();
                     jobs.sort_by_key(|&(i, level)| std::cmp::Reverse(i64::from(now[i]) - i64::from(level)));
+                    // Handed over a batch at a time: each replaced texture makes Bevy bind its materials again, so
+                    // the fewer updates they are spread over the less drawing pays for it.
+                    let (mut levels, mut bytes) = (Vec::new(), 0);
                     for (i, level) in jobs {
-                        {
-                            tracing::debug!(file = %thread_plan.files[i].path.display(), from = now[i], to = level, "texture level");
-                            if let Some(image) = thread_plan.files[i].read(level) {
-                                if let Ok(mut r) = thread_resident.lock() {
-                                    r[i] = level;
-                                }
-                                if give.send(Read::Level(i, image)).is_err() {
-                                    return;
-                                }
-                            }
+                        tracing::debug!(file = %thread_plan.files[i].path.display(), from = now[i], to = level, "texture level");
+                        let Some(image) = thread_plan.files[i].read(level) else { continue };
+                        if let Ok(mut r) = thread_resident.lock() {
+                            r[i] = level;
                         }
+                        bytes += image.data.as_ref().map_or(0, Vec::len);
+                        levels.push((i, image));
+                        if bytes >= batch {
+                            if give.send(Read::Levels(std::mem::take(&mut levels))).is_err() {
+                                return;
+                            }
+                            bytes = 0;
+                        }
+                    }
+                    if !levels.is_empty() && give.send(Read::Levels(levels)).is_err() {
+                        return;
                     }
                     if give.send(Read::Done).is_err() {
                         return;
@@ -240,24 +249,26 @@ impl Streamer {
     /// Hand Bevy the levels read since (at most `batch` bytes of them), and the thread the view from `eye` once it has
     /// read all the last one wanted.
     pub fn update(&mut self, world: &mut World, eye: glam::Vec3, focal: f32, near: f32, poses: &HashMap<usize, glam::Mat4>, batch: usize) {
-        let mut bytes = 0;
-        while bytes < batch {
+        // One batch an update (at most `batch` bytes).
+        loop {
             match self.got.try_recv() {
-                Ok(Read::Level(i, image)) => {
-                    bytes += image.data.as_ref().map_or(0, Vec::len);
-                    // Under a new handle, its materials pointed at it (`MaterialHandle::retexture`); the old one let go.
-                    let new = world.resource_mut::<Assets<Image>>().add(image);
-                    let old = std::mem::replace(&mut self.handles[i], new.clone());
-                    for m in &self.users[i] {
-                        m.retexture(world, old.id(), &new);
+                Ok(Read::Levels(levels)) => {
+                    for (i, image) in levels {
+                        // Under a new handle, its materials pointed at it (`MaterialHandle::retexture`); the old one let go.
+                        let new = world.resource_mut::<Assets<Image>>().add(image);
+                        let old = std::mem::replace(&mut self.handles[i], new.clone());
+                        for m in &self.users[i] {
+                            m.retexture(world, old.id(), &new);
+                        }
                     }
+                    break;
                 }
                 Ok(Read::Done) => self.busy = false,
                 Err(_) => break,
             }
         }
         if !self.busy {
-            self.busy = self.ask.send(View { eye, focal, near, poses: poses.clone() }).is_ok();
+            self.busy = self.ask.send((View { eye, focal, near, poses: poses.clone() }, batch)).is_ok();
         }
     }
 
