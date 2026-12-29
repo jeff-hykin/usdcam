@@ -1,5 +1,5 @@
 //! Geometry streaming, as games stream a large map: a still mesh is on the GPU only while some camera is within
-//! `streamDistance` of something drawn with it (look `dimos:look:streamDistance`, 0: everything always), its copy kept
+//! `Look::memory.stream_distance` of something drawn with it (0: everything always), its copy kept
 //! in memory and added again when a camera comes near. Bevy frees a mesh's GPU memory only once its last handle is
 //! gone, so while away its entities have no `Mesh3d` and nothing holds a handle to it. Cameras far apart (robots in different
 //! places) each keep what is near them.
@@ -18,16 +18,16 @@ pub(crate) struct Streamed {
 pub(crate) struct GeometryStreamer {
     meshes: Vec<Streamed>,
     distance: f32,
-    memory: crate::scene::Memory,
-    /// The eyes it last judged from: it judges again once one has moved `Memory::stream_rejudge` of the distance (or one comes or goes).
+    memory: crate::look::Memory,
+    /// The eyes it last judged from: it judges again once one has moved `look::Memory::stream_rejudge` of the distance (or one comes or goes).
     judged: Vec<glam::Vec3>,
-    /// Meshes within reach still to load (`Memory::stream_load_megabytes` a frame).
+    /// Meshes within reach still to load (`look::Memory::stream_load_megabytes` a frame).
     pending: bool,
 }
 
 impl GeometryStreamer {
     /// Every mesh starts away: the first update loads those near the cameras, an area at a time.
-    pub fn new(world: &mut World, mut meshes: Vec<Streamed>, distance: f32, memory: &crate::scene::Memory) -> GeometryStreamer {
+    pub fn new(world: &mut World, mut meshes: Vec<Streamed>, distance: f32, memory: &crate::look::Memory) -> GeometryStreamer {
         for m in &mut meshes {
             for &e in &m.entities {
                 if let Ok(mut entity) = world.get_entity_mut(e) {
@@ -39,8 +39,8 @@ impl GeometryStreamer {
         GeometryStreamer { meshes, distance, memory: *memory, judged: Vec::new(), pending: false }
     }
 
-    /// Meshes out of every camera's reach let go, those come within it put back: out past `Memory::stream_keep` times
-    /// the distance (so a mesh at its edge does not come and go), back within it, an area (`Memory::stream_area`) at
+    /// Meshes out of every camera's reach let go, those come within it put back: out past `look::Memory::stream_keep` times
+    /// the distance (so a mesh at its edge does not come and go), back within it, an area (`look::Memory::stream_area`) at
     /// a time so the meshes sharing a GPU buffer are from one place and free it together once cameras leave.
     /// Whether any mesh came or went.
     pub fn update(&mut self, world: &mut World, eyes: &[glam::Vec3]) -> bool {
@@ -69,7 +69,7 @@ impl GeometryStreamer {
         }
         // An area at a time, nearest first within it; all at once on the first frame, which must show everything near.
         wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        let (mut bytes, budget) = (0, crate::scene::Memory::bytes(self.memory.stream_load_megabytes) as u64);
+        let (mut bytes, budget) = (0, crate::look::Memory::bytes(self.memory.stream_load_megabytes) as u64);
         self.pending = false;
         for (_, _, index) in wanted {
             if !first && bytes >= budget {

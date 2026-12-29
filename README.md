@@ -64,22 +64,22 @@ Geometry that repeats (a library model placed many times) is stored once and dra
 
 ## GPU memory and streaming
 
-Every memory limit is a `dimos:look:*` attribute on the stage's RenderSettings (sizes in megabytes; `scene::Memory` in code):
+Every memory limit is a field of `Look::memory` (`usdcam::Memory`; sizes in megabytes), set in code or as `--look '{"memory": {"stream_distance": 80}}'`. They belong to the machine and the run, not the stage. The first camera on a stage sets them; cameras made from it with `another` share its GPU.
 
-| Attribute | Default | What it sets |
+| Field | Default | What it sets |
 |---|---|---|
-| `streamDistance` | 0 (off) | Geometry streaming: a still mesh is on the GPU only while some camera is within this many meters of it. Each camera (robots far apart) keeps what is near it. |
-| `streamKeep` | 1.25 | A streamed mesh leaves once every camera is this many times `streamDistance` away. |
-| `streamRejudge` | 0.05 | The share of `streamDistance` a camera moves before what is near is judged again. |
-| `streamArea` | 0.5 | Meshes come back an area at a time (this share of `streamDistance` on a side), so a GPU buffer holds one area's and is freed once cameras leave it. |
-| `streamLoadMegabytes` | 8 | Meshes put back on the GPU a frame (all near ones on the first frame). |
-| `meshBufferMegabytes` | 8 | GPU buffers meshes share while geometry streams; 0 uses Bevy's own (up to 512, every mesh in one, never freed). |
-| `gpuBlockMinMegabytes`, `gpuBlockMaxMegabytes` | 8, 64 | Blocks GPU memory is taken from the driver in. A block goes back only once all in it is freed (wgpu's own default is 128-256). |
-| `textureStreaming` | true | Textures as fine as the nearest camera sees them (`USDCAM_TEXTURE_STREAMING=0` also turns it off). |
-| `textureBudgetMegabytes` | 0 (no limit) | GPU memory streamed textures may take, the nearest kept finest (`USDCAM_TEXTURE_BUDGET_MB` overrides it). |
-| `textureDensest`, `textureCell` | 0.05, 8 m | A mesh's texture level is judged by its densest 5% of area, in cells this many meters on a side. |
-| `uploadBatchMegabytes` | 256 | Textures handed to the GPU an update while loading and streaming. |
-| `uploadPieceMegabytes` | 64 | An image at least this large is written to the GPU this much at a time. |
+| `stream_distance` | 0 (off) | Geometry streaming: a still mesh is on the GPU only while some camera is within this many meters of it. Each camera (robots far apart) keeps what is near it. |
+| `stream_keep` | 1.25 | A streamed mesh leaves once every camera is this many times `stream_distance` away. |
+| `stream_rejudge` | 0.05 | The share of `stream_distance` a camera moves before what is near is judged again. |
+| `stream_area` | 0.5 | Meshes come back an area at a time (this share of `stream_distance` on a side), so a GPU buffer holds one area's and is freed once cameras leave it. |
+| `stream_load_megabytes` | 8 | Meshes put back on the GPU a frame (all near ones on the first frame). |
+| `mesh_buffer_megabytes` | 8 | GPU buffers meshes share while geometry streams; 0 uses Bevy's own (up to 512, every mesh in one, never freed). |
+| `gpu_block_min_megabytes`, `gpu_block_max_megabytes` | 8, 64 | Blocks GPU memory is taken from the driver in. A block goes back only once all in it is freed (wgpu's own default is 128-256). |
+| `texture_streaming` | true | Textures as fine as the nearest camera sees them (`USDCAM_TEXTURE_STREAMING=0` also turns it off). |
+| `texture_budget_megabytes` | 0 (no limit) | GPU memory streamed textures may take, the nearest kept finest (`USDCAM_TEXTURE_BUDGET_MB` overrides it). |
+| `texture_densest`, `texture_cell` | 0.05, 8 m | A mesh's texture level is judged by its densest 5% of area, in cells this many meters on a side. |
+| `upload_batch_megabytes` | 256 | Textures handed to the GPU an update while loading and streaming. |
+| `upload_piece_megabytes` | 64 | An image at least this large is written to the GPU this much at a time. |
 
 The log line `GPU memory of images and meshes` reports what images and meshes take after the first frame and again after geometry streams.
 

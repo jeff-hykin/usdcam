@@ -46,7 +46,7 @@ pub mod splat;
 mod world;
 
 pub use lens::{Lens, Pinhole};
-pub use look::{Headlight, Look, ToneMap};
+pub use look::{Headlight, Look, Memory, ToneMap};
 pub use lut::Agx;
 pub use render::Format;
 pub use scene::{Scene, Style};

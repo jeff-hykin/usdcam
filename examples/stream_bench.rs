@@ -24,7 +24,11 @@ fn main() -> Result<(), String> {
             Some(Pose::from_matrix(m))
         })
         .collect();
-    let mut look = Look::default();
+    // LOOK: any of the look's fields as JSON (`{"memory": {"stream_distance": 40}}`), the rest their defaults.
+    let mut look: Look = match std::env::var("LOOK") {
+        Ok(json) => serde_json::from_str(&json).map_err(|e| format!("LOOK: {e}"))?,
+        Err(_) => Look::default(),
+    };
     if let Ok(samples) = std::env::var("SAMPLES") {
         look.samples = samples.parse().map_err(|_| "SAMPLES")?;
     }

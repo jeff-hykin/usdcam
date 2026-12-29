@@ -376,9 +376,84 @@ fn compressed(chain: &[image::RgbaImage], kind: Texels, srgb: bool) -> Option<(V
         let (lw, lh) = (level.width() as usize, level.height() as usize);
         let mut out = vec![0u8; format.compressed_size(lw, lh)];
         format.compress(level.as_raw(), lw, lh, params, &mut out);
+        if matches!(format, texpresso::Format::Bc1 | texpresso::Format::Bc3) {
+            repair_collapsed_blocks(level, format, &mut out);
+        }
         data.extend_from_slice(&out);
     }
     Some((data, gpu))
+}
+
+/// texpresso finds a block's two end colours from the principal axis of its colours, by power iteration started at
+/// grey (1, 1, 1): when that axis is square to grey (red against green) the iteration gives zero and the block comes
+/// out one colour. Such a block (decoded one colour, its texels not) is written again here, ends its two colours
+/// farthest apart, each texel the nearest of the four colours between.
+fn repair_collapsed_blocks(level: &image::RgbaImage, format: texpresso::Format, out: &mut [u8]) {
+    let (w, h) = level.dimensions();
+    let (across, block_bytes) = (w.div_ceil(4) as usize, format.block_size());
+    let colour_at = if format == texpresso::Format::Bc3 { 8 } else { 0 };
+    for by in 0..h.div_ceil(4) {
+        for bx in 0..w.div_ceil(4) {
+            let texels: Vec<[u8; 3]> = (0..16)
+                .map(|i| (bx * 4 + i % 4, by * 4 + i / 4))
+                .filter(|&(x, y)| x < w && y < h)
+                .map(|(x, y)| {
+                    let p = level.get_pixel(x, y).0;
+                    [p[0], p[1], p[2]]
+                })
+                .collect();
+            if texels.iter().all(|t| *t == texels[0]) {
+                continue;
+            }
+            let at = (by as usize * across + bx as usize) * block_bytes;
+            let decoded = format.decompress_block(&out[at..at + block_bytes]);
+            if decoded.iter().any(|d| d[..3] != decoded[0][..3]) {
+                continue;
+            }
+            out[at + colour_at..at + colour_at + 8].copy_from_slice(&bc1_colour_block(&texels, bx, by, w, h));
+        }
+    }
+}
+
+/// A BC1 colour block for `texels` (a block's, row by row, those inside a `w` by `h` image): ends the two colours
+/// farthest apart, four-colour mode.
+fn bc1_colour_block(texels: &[[u8; 3]], bx: u32, by: u32, w: u32, h: u32) -> [u8; 8] {
+    let distance = |a: &[u8; 3], b: &[u8; 3]| -> i32 { (0..3).map(|c| (i32::from(a[c]) - i32::from(b[c])).pow(2)).sum() };
+    let (mut a, mut b) = (texels[0], texels[0]);
+    for (i, p) in texels.iter().enumerate() {
+        for q in &texels[i + 1..] {
+            if distance(p, q) > distance(&a, &b) {
+                (a, b) = (*p, *q);
+            }
+        }
+    }
+    let pack = |c: [u8; 3]| -> u16 { (u16::from(c[0]) >> 3) << 11 | (u16::from(c[1]) >> 2) << 5 | u16::from(c[2]) >> 3 };
+    let (mut c0, mut c1) = (pack(a), pack(b));
+    if c0 < c1 {
+        std::mem::swap(&mut c0, &mut c1);
+    }
+    let unpack = |c: u16| -> [i32; 3] {
+        let (r, g, b) = (i32::from(c >> 11), i32::from((c >> 5) & 63), i32::from(c & 31));
+        [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
+    };
+    let (e0, e1) = (unpack(c0), unpack(c1));
+    let palette = [e0, e1, [0, 1, 2].map(|c| (2 * e0[c] + e1[c]) / 3), [0, 1, 2].map(|c| (e0[c] + 2 * e1[c]) / 3)];
+    let mut indices = 0u32;
+    let mut next = texels.iter();
+    for i in 0..16 {
+        let (x, y) = (bx * 4 + i % 4, by * 4 + i / 4);
+        if x >= w || y >= h || c0 == c1 {
+            continue;
+        }
+        let Some(t) = next.next() else { break };
+        let nearest = (0..4).min_by_key(|&k| (0..3).map(|c| (i32::from(t[c]) - palette[k][c]).pow(2)).sum::<i32>()).unwrap_or(0);
+        indices |= (nearest as u32) << (2 * i);
+    }
+    let mut block = [0u8; 8];
+    block[..2].copy_from_slice(&c0.to_le_bytes());
+    block[2..4].copy_from_slice(&c1.to_le_bytes());
+    block[4..].copy_from_slice(&indices.to_le_bytes());
+    block
 }
 
 fn mipmapped(level: image::RgbaImage, srgb: bool, wrap: [Wrap; 2], kind: Texels) -> Image {
@@ -436,7 +511,7 @@ fn decode_cached(wanted: &Wanted) -> Option<(Image, Option<crate::stream::File>)
     use std::hash::{Hash, Hasher};
     let file = (BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed)).then(crate::cache::directory).flatten().map(|dir| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        2u32.hash(&mut h);
+        3u32.hash(&mut h);
         format!("{wanted:?}").hash(&mut h);
         let files: Vec<&String> = match wanted {
             Wanted::Color { file, .. } | Wanted::Normal { file, .. } => vec![file],
@@ -712,7 +787,7 @@ pub(crate) fn build(
     // Handed to Bevy a batch at a time before the first frame (`render::Engine::stage`), not all at once: each goes up
     // from a staging copy as large as itself.
     // Streamed (`stream`), a texture goes up at its coarsest level and the first frame reads the levels it sees.
-    let streaming = options.grade.memory.texture_streaming && std::env::var("USDCAM_TEXTURE_STREAMING").map_or(true, |v| v != "0");
+    let streaming = options.memory.texture_streaming && std::env::var("USDCAM_TEXTURE_STREAMING").map_or(true, |v| v != "0");
     let mut images: HashMap<Wanted, Handle<Image>> = HashMap::new();
     let mut staged: Vec<(Handle<Image>, Image)> = Vec::new();
     let mut streamed: Vec<(Wanted, Handle<Image>, crate::stream::File)> = Vec::new();
@@ -799,7 +874,7 @@ pub(crate) fn build(
                 crate::stream::Streamed { handle, file, materials }
             })
             .collect();
-        crate::stream::Streamer::new(textures, crate::stream::uses(scene, &|b: Option<usize>| b.is_none_or(|b| !hidden.contains(&b)), &options.grade.memory), options.grade.memory.texture_budget_megabytes)
+        crate::stream::Streamer::new(textures, crate::stream::uses(scene, &|b: Option<usize>| b.is_none_or(|b| !hidden.contains(&b)), &options.memory), options.memory.texture_budget_megabytes)
     });
     let mut materials = Materials { standards, contact: options.grade.occlusion.contact, made: HashMap::new(), lightmap: None };
     let drawn = |body: Option<usize>| body.is_none_or(|b| !hidden.contains(&b));
@@ -1012,7 +1087,7 @@ pub(crate) fn build(
             image
         });
         let mut pieces = Vec::new();
-        let piece = crate::scene::Memory::bytes(options.grade.memory.upload_piece_megabytes);
+        let piece = crate::look::Memory::bytes(options.memory.upload_piece_megabytes);
         let (image, slots, more_slots) = (deferred(image, &mut pieces, 0, piece), deferred(slots, &mut pieces, 1, piece), deferred(more_slots, &mut pieces, 2, piece));
         let moon = moon.map(|m| deferred(m, &mut pieces, 3, piece));
         let mut images = world.resource_mut::<Assets<Image>>();
@@ -1404,13 +1479,13 @@ pub(crate) fn build(
         let made: Vec<(usize, crate::render::MaterialHandle)> = materials.made.iter().map(|(&(index, _, _), h)| (index, h.clone())).collect();
         stream.set_materials(&made);
     }
-    let geometry = (options.grade.stream_distance > 0.0).then(|| {
+    let geometry = (options.memory.stream_distance > 0.0).then(|| {
         let assets = world.resource::<Assets<Mesh>>();
         let meshes = still_meshes
             .into_values()
             .filter_map(|(handle, entities, spheres)| Some(crate::geometry_stream::Streamed { mesh: assets.get(&handle)?.clone(), handle: Some(handle), entities, spheres }))
             .collect();
-        crate::geometry_stream::GeometryStreamer::new(world, meshes, options.grade.stream_distance, &options.grade.memory)
+        crate::geometry_stream::GeometryStreamer::new(world, meshes, options.memory.stream_distance, &options.memory)
     });
     Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream, geometry }
 }
@@ -1421,6 +1496,20 @@ mod tests {
 
     fn downlight(cone: f32) -> crate::scene::Lamp {
         crate::scene::Lamp { position: glam::Vec3::new(0.0, 0.0, 10.0), axis: glam::Vec3::NEG_Z, intensity: glam::Vec3::splat(100.0), omni: false, cone, softness: 0.0 }
+    }
+
+    #[test]
+    fn a_red_to_green_block_keeps_both_colours() {
+        // Red against green is the axis texpresso's power iteration loses (square to grey).
+        let mut level = image::RgbaImage::new(4, 4);
+        for (x, _, p) in level.enumerate_pixels_mut() {
+            *p = image::Rgba(if x < 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] });
+        }
+        BC_TEXTURES.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (data, _) = compressed(&[level], Texels::Colour, false).expect("BC1");
+        let decoded = texpresso::Format::Bc1.decompress_block(&data[..8]);
+        assert!(decoded[0][0] > 200 && decoded[0][1] < 50, "left red {:?}", decoded[0]);
+        assert!(decoded[3][1] > 200 && decoded[3][0] < 50, "right green {:?}", decoded[3]);
     }
 
     #[test]
@@ -1482,3 +1571,4 @@ mod tests {
         assert_eq!(light_at(&scene, glam::Vec3::splat(0.05), false, glam::Vec3::ZERO), glam::Vec3::splat(0.05));
     }
 }
+

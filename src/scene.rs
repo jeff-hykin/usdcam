@@ -254,10 +254,6 @@ pub struct Grade {
     /// `dimos:look:bakeTexelsPerMeter`: the bake's lightmap texels per meter of surface.
     #[serde(default = "default_bake_texels")]
     pub bake_texels_per_meter: f32,
-    /// `dimos:look:streamDistance`: a still mesh is on the GPU only while a camera is within this many meters of it
-    /// (geometry streaming, for maps too large to hold whole); 0: everything always.
-    #[serde(default)]
-    pub stream_distance: f32,
     /// `dimos:look:bakeLampsPerTexel`: how many of the lamps lighting a texel the bake keeps apart for the renderer to
     /// light per pixel (1 to 4, `bake::Settings::slot_lamps`).
     #[serde(default = "default_bake_lamps")]
@@ -265,9 +261,6 @@ pub struct Grade {
     /// The lamps at night, bloom and fog (`dimos:look:*`, see `Night`).
     #[serde(default)]
     pub night: Night,
-    /// How GPU memory is taken, filled and given back (`dimos:look:*`, see `Memory`).
-    #[serde(default)]
-    pub memory: Memory,
 }
 
 fn default_normal_maps() -> bool {
@@ -280,71 +273,6 @@ fn default_bake_texels() -> f32 {
 
 fn default_bake_lamps() -> u32 {
     crate::bake::Settings::default().slot_lamps
-}
-
-/// How GPU memory is taken, filled and given back (`dimos:look:*` on the RenderSettings). Sizes in megabytes.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct Memory {
-    /// `dimos:look:gpuBlockMinMegabytes` / `gpuBlockMaxMegabytes`: the sizes of the blocks GPU memory is taken from
-    /// the driver in. A block goes back only once all in it is freed, so smaller blocks give streamed memory back
-    /// (wgpu's own default is 128-256).
-    pub gpu_block_min_megabytes: f32,
-    pub gpu_block_max_megabytes: f32,
-    /// `dimos:look:uploadBatchMegabytes`: textures handed to the GPU an update while loading (and while streaming).
-    pub upload_batch_megabytes: f32,
-    /// `dimos:look:uploadPieceMegabytes`: an image at least this large is written to the GPU this much at a time.
-    pub upload_piece_megabytes: f32,
-    /// `dimos:look:textureStreaming`: textures as fine as the nearest camera sees them, not always at full size
-    /// (`USDCAM_TEXTURE_STREAMING=0` turns it off too).
-    pub texture_streaming: bool,
-    /// `dimos:look:textureBudgetMegabytes`: GPU memory streamed textures may take, the nearest kept finest; 0: no
-    /// limit (`USDCAM_TEXTURE_BUDGET_MB` overrides it).
-    pub texture_budget_megabytes: f32,
-    /// `dimos:look:textureDensest`: the share of a mesh's area whose texture density judges its level (the densest).
-    pub texture_densest: f32,
-    /// `dimos:look:textureCell`: meters on a side of the cells a mesh is judged in, so a street-long part is judged by
-    /// its nearest stretch.
-    pub texture_cell: f32,
-    /// `dimos:look:streamKeep`: a streamed mesh leaves once every camera is this many times `streamDistance` from it
-    /// (above 1, so a mesh at the edge does not come and go).
-    pub stream_keep: f32,
-    /// `dimos:look:streamRejudge`: the share of `streamDistance` a camera moves before what is near is judged again.
-    pub stream_rejudge: f32,
-    /// `dimos:look:streamArea`: the side of the areas meshes come back an area at a time in, as a share of
-    /// `streamDistance`.
-    pub stream_area: f32,
-    /// `dimos:look:streamLoadMegabytes`: meshes put back on the GPU a frame (all near ones on the first).
-    pub stream_load_megabytes: f32,
-    /// `dimos:look:meshBufferMegabytes`: the size of the GPU buffers meshes share while geometry streams; a buffer is
-    /// freed once all its meshes are; 0: Bevy's own (up to 512, every mesh in one).
-    pub mesh_buffer_megabytes: f32,
-}
-
-impl Default for Memory {
-    fn default() -> Self {
-        Memory {
-            gpu_block_min_megabytes: 8.0,
-            gpu_block_max_megabytes: 64.0,
-            upload_batch_megabytes: 256.0,
-            upload_piece_megabytes: 64.0,
-            texture_streaming: true,
-            texture_budget_megabytes: 0.0,
-            texture_densest: 0.05,
-            texture_cell: 8.0,
-            stream_keep: 1.25,
-            stream_rejudge: 0.05,
-            stream_area: 0.5,
-            stream_load_megabytes: 8.0,
-            mesh_buffer_megabytes: 8.0,
-        }
-    }
-}
-
-impl Memory {
-    pub(crate) fn bytes(megabytes: f32) -> usize {
-        (megabytes.max(0.0) as f64 * (1u64 << 20) as f64) as usize
-    }
 }
 
 /// How a night is lit beyond the lamps themselves: the few lamps that cast shadows, bright light blooming, and fog thickening toward the ground (`dimos:look:*` on the RenderSettings).
@@ -443,10 +371,8 @@ impl Default for Grade {
             bake: false,
             normal_maps: true,
             bake_texels_per_meter: default_bake_texels(),
-            stream_distance: 0.0,
             bake_lamps_per_texel: default_bake_lamps(),
             night: Night::default(),
-            memory: Memory::default(),
         }
     }
 }
@@ -2271,7 +2197,6 @@ pub fn load_with_layers(
         bake: settings.as_ref().and_then(|s| flag(s, "dimos:look:bake")).unwrap_or(false),
         normal_maps: settings.as_ref().and_then(|s| flag(s, "dimos:look:normalMaps")).unwrap_or(true),
         bake_texels_per_meter: graded("dimos:look:bakeTexelsPerMeter", default_bake_texels()).max(0.01),
-        stream_distance: graded("dimos:look:streamDistance", 0.0).max(0.0),
         bake_lamps_per_texel: graded("dimos:look:bakeLampsPerTexel", default_bake_lamps() as f32).clamp(1.0, crate::bake::MAX_SLOTS as f32) as u32,
         ground_albedo: settings.as_ref().and_then(|s| color(s, "dimos:look:groundAlbedo")),
         night: {
@@ -2296,25 +2221,6 @@ pub fn load_with_layers(
                 auto_exposure: settings.as_ref().and_then(|s| flag(s, "dimos:look:autoExposure")).unwrap_or(d.auto_exposure),
                 temperature: graded("dimos:look:temperature", d.temperature),
                 tint: graded("dimos:look:tint", d.tint),
-            }
-        },
-        memory: {
-            let d = Memory::default();
-            let min = graded("dimos:look:gpuBlockMinMegabytes", d.gpu_block_min_megabytes).max(1.0);
-            Memory {
-                gpu_block_min_megabytes: min,
-                gpu_block_max_megabytes: graded("dimos:look:gpuBlockMaxMegabytes", d.gpu_block_max_megabytes).max(min),
-                upload_batch_megabytes: graded("dimos:look:uploadBatchMegabytes", d.upload_batch_megabytes).max(1.0),
-                upload_piece_megabytes: graded("dimos:look:uploadPieceMegabytes", d.upload_piece_megabytes).max(1.0),
-                texture_streaming: settings.as_ref().and_then(|s| flag(s, "dimos:look:textureStreaming")).unwrap_or(d.texture_streaming),
-                texture_budget_megabytes: graded("dimos:look:textureBudgetMegabytes", d.texture_budget_megabytes).max(0.0),
-                texture_densest: graded("dimos:look:textureDensest", d.texture_densest).clamp(0.001, 1.0),
-                texture_cell: graded("dimos:look:textureCell", d.texture_cell).max(0.1),
-                stream_keep: graded("dimos:look:streamKeep", d.stream_keep).max(1.0),
-                stream_rejudge: graded("dimos:look:streamRejudge", d.stream_rejudge).max(0.001),
-                stream_area: graded("dimos:look:streamArea", d.stream_area).max(0.01),
-                stream_load_megabytes: graded("dimos:look:streamLoadMegabytes", d.stream_load_megabytes).max(0.0),
-                mesh_buffer_megabytes: graded("dimos:look:meshBufferMegabytes", d.mesh_buffer_megabytes).max(0.0),
             }
         },
     };

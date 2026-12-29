@@ -106,7 +106,7 @@ struct Plan {
     files: Vec<File>,
     materials: Vec<Vec<usize>>,
     uses: HashMap<usize, Vec<Use>>,
-    /// GPU bytes the textures may take (`Memory::texture_budget_megabytes`), the nearest kept first; None: whatever is seen.
+    /// GPU bytes the textures may take (`look::Memory::texture_budget_megabytes`), the nearest kept first; None: whatever is seen.
     budget: Option<usize>,
 }
 
@@ -182,7 +182,7 @@ pub(crate) struct Streamer {
 impl Streamer {
     pub fn new(textures: Vec<Streamed>, uses: HashMap<usize, Vec<Use>>, budget_megabytes: f32) -> Streamer {
         let budget = std::env::var("USDCAM_TEXTURE_BUDGET_MB").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(budget_megabytes);
-        let budget = (budget > 0.0).then(|| crate::scene::Memory::bytes(budget));
+        let budget = (budget > 0.0).then(|| crate::look::Memory::bytes(budget));
         let (mut handles, mut files, mut materials) = (Vec::new(), Vec::new(), Vec::new());
         for t in textures {
             handles.push(t.handle);
@@ -348,8 +348,8 @@ pub(crate) fn uv_per_meter(triangles: &mut dyn Iterator<Item = [([f32; 3], [f32;
 }
 
 /// Each material's uses in `scene` (`drawn` bodies): a use a placement, and a use a cell of a part
-/// (`Memory::texture_cell` on a side).
-pub(crate) fn uses(scene: &crate::scene::Scene, drawn: &dyn Fn(Option<usize>) -> bool, memory: &crate::scene::Memory) -> HashMap<usize, Vec<Use>> {
+/// (`look::Memory::texture_cell` on a side).
+pub(crate) fn uses(scene: &crate::scene::Scene, drawn: &dyn Fn(Option<usize>) -> bool, memory: &crate::look::Memory) -> HashMap<usize, Vec<Use>> {
     let st_scale = |m: usize| scene.materials[m].st_transform.map_or(1.0, |[[a, b, _], [d, e, _]]| (a * e - b * d).abs().sqrt());
     let mut out: HashMap<usize, Vec<Use>> = HashMap::new();
     for part in scene.parts.iter().filter(|p| drawn(p.body)) {

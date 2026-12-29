@@ -76,6 +76,8 @@ pub struct Options {
     pub lamps: bool,
     /// The stage's grade: AgX look contrast and saturation, and a vignette.
     pub grade: crate::scene::Grade,
+    /// How GPU memory is taken, filled and given back, and geometry streaming (`Look::memory`).
+    pub memory: crate::look::Memory,
     pub style: Style,
     /// Leave out what is outside the view (Bevy always does: kept for the API).
     pub cull: bool,
@@ -534,7 +536,7 @@ pub(crate) struct Engine {
     /// Each camera's eye where it was last drawn (by camera index), for what streams and levels of detail follow.
     eyes: Vec<Option<glam::Vec3>>,
     /// How GPU memory is taken, filled and given back (the look's).
-    memory: crate::scene::Memory,
+    memory: crate::look::Memory,
     /// Updates drawn, and the one after which GPU memory is logged next.
     frames: u64,
     memory_log_at: u64,
@@ -580,7 +582,7 @@ pub(crate) fn interactive_thread() {
     }
 }
 
-fn headless(memory: &crate::scene::Memory) -> Result<SubApps, String> {
+fn headless(memory: &crate::look::Memory) -> Result<SubApps, String> {
     let mut app = App::new();
     let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
     app.add_plugins(
@@ -590,11 +592,11 @@ fn headless(memory: &crate::scene::Memory) -> Result<SubApps, String> {
                 render_creation: WgpuSettings {
                     backends: Some(backends),
                     power_preference: wgpu::PowerPreference::HighPerformance,
-                    // Small blocks (`Memory::gpu_block_min_megabytes`, 8-64 MB by default, wgpu's own 128-256): a block
+                    // Small blocks (`look::Memory::gpu_block_min_megabytes`, 8-64 MB by default, wgpu's own 128-256): a block
                     // goes back only once all in it is freed, so streamed meshes and textures free memory (CudaLaptop:
                     // 1.88 vs 2.02 GB, fps the same).
                     memory_hints: wgpu::MemoryHints::Manual {
-                        suballocated_device_memory_block_size: crate::scene::Memory::bytes(memory.gpu_block_min_megabytes) as u64..crate::scene::Memory::bytes(memory.gpu_block_max_megabytes) as u64,
+                        suballocated_device_memory_block_size: crate::look::Memory::bytes(memory.gpu_block_min_megabytes) as u64..crate::look::Memory::bytes(memory.gpu_block_max_megabytes) as u64,
                     },
                     ..default()
                 }
@@ -638,18 +640,18 @@ impl Engine {
     fn new(scene: &Scene, moving: &BTreeSet<usize>, hidden: &BTreeSet<usize>, options: &Options) -> Result<Engine, String> {
         // The thread that makes the engine is the one that draws with it.
         interactive_thread();
-        let mut apps = headless(&options.grade.memory)?;
+        let mut apps = headless(&options.memory)?;
         let render = apps.sub_apps.get(&RenderApp.intern()).ok_or("no render app")?.world();
         let device = render.resource::<RenderDevice>().wgpu_device().clone();
         let queue: wgpu::Queue = (**render.resource::<RenderQueue>()).clone();
         let adapter: wgpu::AdapterInfo = (**render.resource::<RenderAdapterInfo>()).clone();
         PLAIN_MATERIALS.store(plain_materials(&adapter), std::sync::atomic::Ordering::Relaxed);
         crate::world::BC_TEXTURES.store(device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC), std::sync::atomic::Ordering::Relaxed);
-        if options.grade.stream_distance > 0.0 && options.grade.memory.mesh_buffer_megabytes > 0.0 {
-            // Streamed geometry frees GPU memory only as whole buffers empty (`Memory::mesh_buffer_megabytes`).
+        if options.memory.stream_distance > 0.0 && options.memory.mesh_buffer_megabytes > 0.0 {
+            // Streamed geometry frees GPU memory only as whole buffers empty (`look::Memory::mesh_buffer_megabytes`).
             if let Some(render) = apps.sub_apps.get_mut(&RenderApp.intern()) {
                 if let Some(mut settings) = render.world_mut().get_resource_mut::<bevy::render::mesh::allocator::MeshAllocatorSettings>() {
-                    let bytes = crate::scene::Memory::bytes(options.grade.memory.mesh_buffer_megabytes) as u64;
+                    let bytes = crate::look::Memory::bytes(options.memory.mesh_buffer_megabytes) as u64;
                     settings.max_slab_size = bytes;
                     settings.large_threshold = bytes;
                 }
@@ -667,7 +669,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.grade.memory, frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -847,7 +849,7 @@ impl Engine {
         // The streamed textures as fine as the nearest camera sees them: all read before the first frame, then as they move.
         if let (false, Some(mut stream)) = (eyes.is_empty(), self.built.stream.take()) {
             if self.textures_settled {
-                stream.update(self.apps.main.world_mut(), &eyes, self.lod.0, self.near, poses, crate::scene::Memory::bytes(self.memory.upload_batch_megabytes));
+                stream.update(self.apps.main.world_mut(), &eyes, self.lod.0, self.near, poses, crate::look::Memory::bytes(self.memory.upload_batch_megabytes));
             } else {
                 let images = stream.settle(self.apps.main.world(), &eyes, self.lod.0, self.near, poses);
                 let adopted: Vec<(usize, Handle<Image>)> = images.iter().map(|(i, h, _)| (*i, h.clone())).collect();
@@ -1117,13 +1119,13 @@ impl Engine {
             .map_or(0, |cache| cache.pipelines().filter(|p| matches!(p.state, CachedPipelineState::Queued | CachedPipelineState::Creating(_))).count())
     }
 
-    /// Hand Bevy `images` (their handles reserved) about `Memory::upload_batch_megabytes` an update, waiting for each batch to be on
+    /// Hand Bevy `images` (their handles reserved) about `look::Memory::upload_batch_megabytes` an update, waiting for each batch to be on
     /// the GPU, so their staging copies are never all there at once (a street's ~2.7 GB of textures, with the bake's,
     /// overran an 8 GB laptop GPU, and Bevy then drew nothing).
     fn stage(&mut self, images: Vec<(Handle<Image>, Image)>) {
         let mut pending = images.into_iter().peekable();
         while pending.peek().is_some() {
-            let (mut bytes, most) = (0, crate::scene::Memory::bytes(self.memory.upload_batch_megabytes));
+            let (mut bytes, most) = (0, crate::look::Memory::bytes(self.memory.upload_batch_megabytes));
             let mut batch = Vec::new();
             while let Some((_, image)) = pending.peek() {
                 let size = image.data.as_ref().map_or(0, Vec::len);
@@ -1150,7 +1152,7 @@ impl Engine {
         }
     }
 
-    /// Write the large images' texels (`world::Upload`) in pieces of `Memory::upload_piece_megabytes`, each submitted and waited
+    /// Write the large images' texels (`world::Upload`) in pieces of `look::Memory::upload_piece_megabytes`, each submitted and waited
     /// for, so one piece's staging copy is on the GPU at a time. Their (empty) textures are made on Bevy's next updates.
     fn upload(&mut self, uploads: Vec<crate::world::Upload>) {
         if uploads.is_empty() {
@@ -1169,7 +1171,7 @@ impl Engine {
                 tracing::warn!("an image to upload in pieces never reached the GPU");
                 continue;
             };
-            let rows_per_piece = (crate::scene::Memory::bytes(self.memory.upload_piece_megabytes) as u32 / u.row_bytes.max(1)).max(1);
+            let rows_per_piece = (crate::look::Memory::bytes(self.memory.upload_piece_megabytes) as u32 / u.row_bytes.max(1)).max(1);
             let mut row = 0;
             while row < u.rows {
                 let rows = rows_per_piece.min(u.rows - row);
