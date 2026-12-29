@@ -588,6 +588,9 @@ fn headless() -> Result<SubApps, String> {
                 render_creation: WgpuSettings {
                     backends: Some(backends),
                     power_preference: wgpu::PowerPreference::HighPerformance,
+                    // GPU memory taken from the driver in blocks of 8-64 MB, not 128-256 MB: a block goes back only once
+                    // all in it is freed, so streamed meshes and textures free memory (CudaLaptop: 1.88 vs 2.02 GB, fps same).
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
                     ..default()
                 }
                 .into(),
