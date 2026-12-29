@@ -166,6 +166,8 @@ enum Read {
 /// next view once it has read all the last one wanted.
 pub(crate) struct Streamer {
     handles: Vec<Handle<Image>>,
+    /// Each texture's Bevy materials, pointed at its image when it is replaced (`set_materials`).
+    users: Vec<Vec<crate::render::MaterialHandle>>,
     plan: Arc<Plan>,
     /// Each texture's finest level read (on the GPU once handed to Bevy).
     resident: Arc<Mutex<Vec<u32>>>,
@@ -193,11 +195,22 @@ impl Streamer {
             .spawn(move || {
                 for view in asked {
                     let wanted = thread_plan.wanted(&view);
-                    for (i, level) in wanted.into_iter().enumerate() {
-                        // Finer at once; coarser (freeing memory) only once two levels coarser are wanted, so a
-                        // texture at the edge of a level does not swap back and forth.
-                        let now = thread_resident.lock().map_or(level, |r| r[i]);
-                        if level < now || level >= now + 2 {
+                    // Finer at once; coarser (freeing memory) only once two levels coarser are
+                    // wanted, so a texture at the edge of a level does not swap back and forth. The most blurred first
+                    // (most levels short), so the camera nearing one surface does not wait on the rest.
+                    let now = thread_resident.lock().map(|r| r.clone()).unwrap_or_default();
+                    let mut jobs: Vec<(usize, u32)> = wanted
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, level)| {
+                            let n = *now.get(i)?;
+                            (level < n || level >= n + 2).then_some((i, level))
+                        })
+                        .collect();
+                    jobs.sort_by_key(|&(i, level)| std::cmp::Reverse(i64::from(now[i]) - i64::from(level)));
+                    for (i, level) in jobs {
+                        {
+                            tracing::debug!(file = %thread_plan.files[i].path.display(), from = now[i], to = level, "texture level");
                             if let Some(image) = thread_plan.files[i].read(level) {
                                 if let Ok(mut r) = thread_resident.lock() {
                                     r[i] = level;
@@ -214,7 +227,14 @@ impl Streamer {
                 }
             })
             .expect("a thread to read textures");
-        Streamer { handles, plan, resident, ask, got, busy: false }
+        Streamer { users: vec![Vec::new(); handles.len()], handles, plan, resident, ask, got, busy: false }
+    }
+
+    /// The Bevy materials made of each scene material (index), once all are made.
+    pub fn set_materials(&mut self, made: &[(usize, crate::render::MaterialHandle)]) {
+        for (users, materials) in self.users.iter_mut().zip(&self.plan.materials) {
+            *users = made.iter().filter(|(m, _)| materials.contains(m)).map(|(_, h)| h.clone()).collect();
+        }
     }
 
     /// Hand Bevy the levels read since (at most `batch` bytes of them), and the thread the view from `eye` once it has
@@ -225,7 +245,12 @@ impl Streamer {
             match self.got.try_recv() {
                 Ok(Read::Level(i, image)) => {
                     bytes += image.data.as_ref().map_or(0, Vec::len);
-                    let _ = world.resource_mut::<Assets<Image>>().insert(self.handles[i].id(), image);
+                    // Under a new handle, its materials pointed at it (`MaterialHandle::retexture`); the old one let go.
+                    let new = world.resource_mut::<Assets<Image>>().add(image);
+                    let old = std::mem::replace(&mut self.handles[i], new.clone());
+                    for m in &self.users[i] {
+                        m.retexture(world, old.id(), &new);
+                    }
                 }
                 Ok(Read::Done) => self.busy = false,
                 Err(_) => break,
@@ -272,17 +297,33 @@ impl Streamer {
 }
 
 /// Texture coordinate units a meter over `triangles` (its texture's units by area, as the GPU's level of detail
-/// takes them), its positions placed by `transform`; None without area.
+/// takes them), its positions placed by `transform`: the densest share of its area's (`DENSEST`), so a mesh mapped
+/// finely in one place (a tree's bark under a coarse canopy) is judged there; None without area.
 pub(crate) fn uv_per_meter(triangles: &mut dyn Iterator<Item = [([f32; 3], [f32; 2]); 3]>, transform: glam::Mat4, st_scale: f32) -> Option<f32> {
-    let (mut area, mut uv_area) = (0.0f64, 0.0f64);
+    let mut each: Vec<(f32, f32)> = Vec::new();
     for [(p0, t0), (p1, t1), (p2, t2)] in triangles {
         let (a, b, c) = (transform.transform_point3(p0.into()), transform.transform_point3(p1.into()), transform.transform_point3(p2.into()));
-        area += f64::from((b - a).cross(c - a).length()) / 2.0;
+        let area = (b - a).cross(c - a).length() / 2.0;
         let (u, v) = (glam::Vec2::from(t1) - glam::Vec2::from(t0), glam::Vec2::from(t2) - glam::Vec2::from(t0));
-        uv_area += f64::from((u.x * v.y - u.y * v.x).abs()) / 2.0;
+        let uv_area = (u.x * v.y - u.y * v.x).abs() / 2.0;
+        if area > 1e-9 && uv_area > 0.0 {
+            each.push(((uv_area / area).sqrt(), area));
+        }
     }
-    (area > 1e-9 && uv_area > 0.0).then(|| (uv_area / area).sqrt() as f32 * st_scale)
+    let total: f32 = each.iter().map(|e| e.1).sum();
+    each.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut seen = 0.0;
+    for (density, area) in each {
+        seen += area;
+        if seen >= total * DENSEST {
+            return Some(density * st_scale);
+        }
+    }
+    None
 }
+
+/// The share of a mesh's area whose texture density judges it (the densest so much of it).
+const DENSEST: f32 = 0.05;
 
 /// Sides of the cells a part's triangles are gathered in, meters: one use a cell, so a street-long part is judged by
 /// its nearest stretch.

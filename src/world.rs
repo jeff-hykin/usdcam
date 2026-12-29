@@ -1197,6 +1197,11 @@ pub(crate) fn build(
         };
         (casters, image)
     });
+    let mut stream = stream;
+    if let Some(stream) = stream.as_mut() {
+        let made: Vec<(usize, crate::render::MaterialHandle)> = materials.made.iter().map(|(&(index, _, _), h)| (index, h.clone())).collect();
+        stream.set_materials(&made);
+    }
     Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream }
 }
 

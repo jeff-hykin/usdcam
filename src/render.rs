@@ -157,6 +157,25 @@ impl MaterialHandle {
         }
     }
 
+    /// Point its textures that are `old` at `new` instead. A texture's image replaced in place under its handle is not
+    /// seen by a material Bevy has already bound (its bindless table keeps the old one): a new handle is.
+    pub(crate) fn retexture(&self, world: &mut World, old: AssetId<Image>, new: &Handle<Image>) {
+        fn swap(m: &mut StandardMaterial, old: AssetId<Image>, new: &Handle<Image>) {
+            for t in [&mut m.base_color_texture, &mut m.normal_map_texture, &mut m.metallic_roughness_texture] {
+                if t.as_ref().is_some_and(|h| h.id() == old) {
+                    *t = Some(new.clone());
+                }
+            }
+        }
+        match self {
+            MaterialHandle::Standard(h) => world.resource_mut::<Assets<StandardMaterial>>().get_mut(h).map(|mut m| swap(&mut m, old, new)),
+            MaterialHandle::Baked(h) => world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().get_mut(h).map(|mut m| swap(&mut m.base, old, new)),
+            MaterialHandle::Still(h) => world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().get_mut(h).map(|mut m| swap(&mut m.base, old, new)),
+            MaterialHandle::BakedPlain(h) => world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>>().get_mut(h).map(|mut m| swap(&mut m.base, old, new)),
+            MaterialHandle::StillPlain(h) => world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>>().get_mut(h).map(|mut m| swap(&mut m.base, old, new)),
+        };
+    }
+
     pub(crate) fn insert(&self, entity: &mut EntityWorldMut) {
         match self {
             MaterialHandle::Standard(h) => entity.insert(MeshMaterial3d(h.clone())),
