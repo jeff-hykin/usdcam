@@ -291,7 +291,8 @@ pub struct Night {
     pub spot_shadow_weight: f32,
     /// `moonShadows`: in a baked stage, what casts the sun's (a moon's) shadow: 0 nothing, 1 what moves (within
     /// `lampShadowRange` of the camera), 2 everything (still geometry too, its shadow drawn live every frame), 3 what
-    /// moves live and still geometry's shadow baked (a slot of the bake's, where the moon outshines the lamps).
+    /// moves live and still geometry's shadow baked (a slot of the bake's, where the moon outshines the lamps). 2 by
+    /// default: a baked stage's sun shadows everything, as before moons.
     pub moon_shadows: u32,
     /// `moonStrength`: the sun's (a night stage's moon's) light, times this.
     pub moon_strength: f32,
@@ -328,7 +329,7 @@ impl Default for Night {
             lamp_shadow_size: 1024,
             spot_shadow_size: 1024,
             spot_shadow_weight: 1.0,
-            moon_shadows: 1,
+            moon_shadows: 2,
             moon_strength: 1.0,
             lamp_shadow_range: 30.0,
             bloom: 0.0,
