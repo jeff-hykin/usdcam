@@ -81,6 +81,8 @@ Every memory limit is a field of `Look::memory` (`usdcam::Memory`; sizes in mega
 | `upload_batch_megabytes` | 256 | Textures handed to the GPU an update while loading and streaming. |
 | `upload_piece_megabytes` | 64 | An image at least this large is written to the GPU this much at a time. |
 
+`Look::bloom_size` (512) sets the largest picture bloom spreads light in: smaller is cheaper, its glow coarser.
+
 The log line `GPU memory of images and meshes` reports what images and meshes take after the first frame and again after geometry streams.
 
 ## What it renders

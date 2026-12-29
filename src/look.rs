@@ -67,6 +67,9 @@ pub struct Look {
     pub lod_hysteresis: f32,
     /// How GPU memory is taken, filled and given back, and geometry streaming.
     pub memory: Memory,
+    /// Texels on the longest side of the largest picture bloom spreads light in (Bevy's 512): smaller is cheaper and
+    /// its glow coarser.
+    pub bloom_size: u32,
 }
 
 impl Default for Look {
@@ -84,6 +87,7 @@ impl Default for Look {
             lod_pixels: 60.0,
             lod_hysteresis: 0.15,
             memory: Memory::default(),
+            bloom_size: 512,
         }
     }
 }
@@ -190,6 +194,7 @@ impl Look {
             lod_pixels: self.lod_pixels,
             lod_hysteresis: self.lod_hysteresis,
             memory: self.memory,
+            bloom_size: self.bloom_size.max(1),
             remap: None,
         }
     }

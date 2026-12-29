@@ -78,6 +78,8 @@ pub struct Options {
     pub grade: crate::scene::Grade,
     /// How GPU memory is taken, filled and given back, and geometry streaming (`Look::memory`).
     pub memory: crate::look::Memory,
+    /// Texels on the longest side of bloom's largest picture (`Look::bloom_size`).
+    pub bloom_size: u32,
     pub style: Style,
     /// Leave out what is outside the view (Bevy always does: kept for the API).
     pub cull: bool,
@@ -757,6 +759,7 @@ impl Engine {
                 intensity: night.bloom,
                 prefilter: BloomPrefilter { threshold: night.bloom_threshold, threshold_softness: 0.0 },
                 composite_mode: BloomCompositeMode::Additive,
+                max_mip_dimension: options.bloom_size,
                 ..Bloom::NATURAL
             });
         }
