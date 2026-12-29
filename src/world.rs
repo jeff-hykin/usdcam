@@ -65,6 +65,8 @@ pub(crate) struct Built {
     pub uploads: Vec<Upload>,
     /// The materials' textures, their handles reserved, handed to Bevy a batch at a time (`render::Engine::stage`).
     pub staged: Vec<(Handle<Image>, Image)>,
+    /// The textures streamed by how near they are seen (`stream`), None when none are.
+    pub stream: Option<crate::stream::Streamer>,
 }
 
 /// An image made empty whose texels are written in pieces (`render::Engine::upload`): Bevy uploads each image from one
@@ -422,7 +424,7 @@ const CACHED_FORMATS: [TextureFormat; 5] =
 
 /// `decode`, its block-compressed result kept in usdcam's cache (compressing a street's textures took ~30 s a start):
 /// keyed by what is wanted and its files' sizes and modification times.
-fn decode_cached(wanted: &Wanted) -> Option<Image> {
+fn decode_cached(wanted: &Wanted) -> Option<(Image, Option<crate::stream::File>)> {
     use std::hash::{Hash, Hasher};
     let file = (BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed)).then(crate::cache::directory).flatten().map(|dir| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -452,11 +454,13 @@ fn decode_cached(wanted: &Wanted) -> Option<Image> {
                 out.texture_descriptor.mip_level_count = word(9);
                 out.data = Some(bytes[13..].to_vec());
                 out.sampler = sampler(wrap);
-                return Some(out);
+                let streamed = file.clone().map(|path| crate::stream::File { path, format, width: word(1), height: word(5), levels: word(9), sampler: sampler(wrap) });
+                return Some((out, streamed));
             }
         }
     }
     let image = decode(wanted)?;
+    let mut streamed = None;
     if let (Some(file), Some(index)) = (&file, CACHED_FORMATS.iter().position(|f| *f == image.texture_descriptor.format)) {
         let size = image.texture_descriptor.size;
         let mut bytes = vec![index as u8];
@@ -469,9 +473,11 @@ fn decode_cached(wanted: &Wanted) -> Option<Image> {
             if let Some(dir) = file.parent() {
                 crate::cache::evict(dir, file);
             }
+            let format = image.texture_descriptor.format;
+            streamed = Some(crate::stream::File { path: file.clone(), format, width: size.width, height: size.height, levels: image.texture_descriptor.mip_level_count, sampler: sampler(wrap) });
         }
     }
-    Some(image)
+    Some((image, streamed))
 }
 
 fn decode(wanted: &Wanted) -> Option<Image> {
@@ -636,7 +642,7 @@ pub(crate) fn build(
     wanted.sort();
     wanted.dedup();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let decoded: Vec<Option<Image>> = std::thread::scope(|s| {
+    let decoded: Vec<Option<(Image, Option<crate::stream::File>)>> = std::thread::scope(|s| {
         let handles: Vec<_> = wanted
             .chunks(wanted.len().div_ceil(threads).max(1))
             .map(|chunk| s.spawn(move || chunk.iter().map(decode_cached).collect::<Vec<_>>()))
@@ -645,16 +651,26 @@ pub(crate) fn build(
     });
     // Handed to Bevy a batch at a time before the first frame (`render::Engine::stage`), not all at once: each goes up
     // from a staging copy as large as itself.
+    // Streamed (`stream`), a texture goes up at its coarsest level and the first frame reads the levels it sees.
+    let streaming = std::env::var("USDCAM_TEXTURE_STREAMING").map_or(true, |v| v != "0");
     let mut images: HashMap<Wanted, Handle<Image>> = HashMap::new();
     let mut staged: Vec<(Handle<Image>, Image)> = Vec::new();
+    let mut streamed: Vec<(Wanted, Handle<Image>, crate::stream::File)> = Vec::new();
     {
         let assets = world.resource::<Assets<Image>>();
         for (w, img) in wanted.iter().zip(decoded) {
             match img {
-                Some(img) => {
+                Some((img, file)) => {
                     let handle = assets.reserve_handle();
                     images.insert(w.clone(), handle.clone());
-                    staged.push((handle, img));
+                    match file.filter(|_| streaming) {
+                        Some(file) => {
+                            let coarsest = file.coarsest();
+                            staged.push((handle.clone(), file.from_chain(coarsest, img.data.as_deref().unwrap_or_default())));
+                            streamed.push((w.clone(), handle, file));
+                        }
+                        None => staged.push((handle, img)),
+                    }
                 }
                 None => tracing::warn!(?w, "a texture that does not decode is left out"),
             }
@@ -706,6 +722,25 @@ pub(crate) fn build(
             standard
         })
         .collect();
+    // Each streamed texture's materials, and where those are drawn.
+    let stream = (!streamed.is_empty()).then(|| {
+        let wants = |m: &crate::scene::Material| -> Vec<Wanted> {
+            let mut out: Vec<Wanted> = Vec::new();
+            out.extend(m.texture.as_ref().map(|(f, raw)| Wanted::Color { file: f.clone(), raw: *raw, wrap: m.texture_wrap }));
+            out.extend(m.normal_map.as_ref().map(|n| Wanted::Normal { file: n.file.clone(), wrap: n.wrap }));
+            out.extend(metal_rough(m));
+            out
+        };
+        let by_material: Vec<Vec<Wanted>> = scene.materials.iter().map(wants).collect();
+        let textures = streamed
+            .into_iter()
+            .map(|(w, handle, file)| {
+                let materials = (0..by_material.len()).filter(|&m| by_material[m].contains(&w)).collect();
+                crate::stream::Streamed { handle, file, materials }
+            })
+            .collect();
+        crate::stream::Streamer::new(textures, crate::stream::uses(scene, &|b: Option<usize>| b.is_none_or(|b| !hidden.contains(&b))))
+    });
     let mut materials = Materials { standards, contact: options.grade.occlusion.contact, made: HashMap::new(), lightmap: None };
     let drawn = |body: Option<usize>| body.is_none_or(|b| !hidden.contains(&b));
     let carried_by = |body: Option<usize>| body.filter(|b| moving.contains(b));
@@ -1162,7 +1197,7 @@ pub(crate) fn build(
         };
         (casters, image)
     });
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged }
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream }
 }
 
 #[cfg(test)]

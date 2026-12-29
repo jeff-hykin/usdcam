@@ -5658,6 +5658,7 @@ dependencies = [
  "serde_json",
  "texpresso",
  "tracing",
+ "tracing-subscriber",
  "wgpu",
  "zip",
 ]

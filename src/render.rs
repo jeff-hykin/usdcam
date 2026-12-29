@@ -465,6 +465,10 @@ pub(crate) struct Engine {
     depth: Option<DepthPass>,
     /// The lod rule's focal length (the first camera's), threshold and hysteresis.
     lod: (f32, f32, f32),
+    /// Nothing nearer the lens than this (the textures' streaming judges distance from it on).
+    near: f32,
+    /// Whether the streamed textures have been read for a first view (`stream::Streamer::settle`).
+    textures_settled: bool,
     environment: Environment,
     directional_sky: bool,
     /// How many lamps cast shadows.
@@ -578,7 +582,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -699,6 +703,19 @@ impl Engine {
     /// Draw cameras `views` (index, eye, optical axes) with the moving bodies at `poses`, one Bevy update; the
     /// others stay idle.
     fn update(&mut self, views: &[(usize, Vec3, Mat3)], poses: &HashMap<usize, Mat4>) {
+        // The streamed textures as fine as the (first) camera sees them: all read before the first frame, then as it moves.
+        if let (Some(&(_, eye, _)), Some(mut stream)) = (views.first(), self.built.stream.take()) {
+            
+            if self.textures_settled {
+                stream.update(self.apps.main.world_mut(), eye, self.lod.0, self.near, poses, STAGE_BATCH);
+            } else {
+                let images = stream.settle(eye, self.lod.0, self.near, poses);
+                self.stage(images);
+                self.textures_settled = true;
+                tracing::info!(megabytes = stream.resident_bytes() >> 20, full_megabytes = stream.full_bytes() >> 20, "streamed textures read for the first view");
+            }
+            self.built.stream = Some(stream);
+        }
         let world = self.apps.main.world_mut();
         for (index, &entity) in self.cameras.iter().enumerate() {
             let view = views.iter().find(|v| v.0 == index);
