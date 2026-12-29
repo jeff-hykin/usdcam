@@ -254,6 +254,10 @@ pub struct Grade {
     /// `dimos:look:bakeTexelsPerMeter`: the bake's lightmap texels per meter of surface.
     #[serde(default = "default_bake_texels")]
     pub bake_texels_per_meter: f32,
+    /// `dimos:look:streamDistance`: a still mesh is on the GPU only while a camera is within this many meters of it
+    /// (geometry streaming, for maps too large to hold whole); 0: everything always.
+    #[serde(default)]
+    pub stream_distance: f32,
     /// `dimos:look:bakeLampsPerTexel`: how many of the lamps lighting a texel the bake keeps apart for the renderer to
     /// light per pixel (1 to 4, `bake::Settings::slot_lamps`).
     #[serde(default = "default_bake_lamps")]
@@ -371,6 +375,7 @@ impl Default for Grade {
             bake: false,
             normal_maps: true,
             bake_texels_per_meter: default_bake_texels(),
+            stream_distance: 0.0,
             bake_lamps_per_texel: default_bake_lamps(),
             night: Night::default(),
         }
@@ -2197,6 +2202,7 @@ pub fn load_with_layers(
         bake: settings.as_ref().and_then(|s| flag(s, "dimos:look:bake")).unwrap_or(false),
         normal_maps: settings.as_ref().and_then(|s| flag(s, "dimos:look:normalMaps")).unwrap_or(true),
         bake_texels_per_meter: graded("dimos:look:bakeTexelsPerMeter", default_bake_texels()).max(0.01),
+        stream_distance: graded("dimos:look:streamDistance", 0.0).max(0.0),
         bake_lamps_per_texel: graded("dimos:look:bakeLampsPerTexel", default_bake_lamps() as f32).clamp(1.0, crate::bake::MAX_SLOTS as f32) as u32,
         ground_albedo: settings.as_ref().and_then(|s| color(s, "dimos:look:groundAlbedo")),
         night: {

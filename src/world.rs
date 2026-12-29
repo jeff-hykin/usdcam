@@ -67,6 +67,8 @@ pub(crate) struct Built {
     pub staged: Vec<(Handle<Image>, Image)>,
     /// The textures streamed by how near they are seen (`stream`), None when none are.
     pub stream: Option<crate::stream::Streamer>,
+    /// The still meshes streamed by how near a camera is (`geometry_stream`), None unless the look's streamDistance is set.
+    pub geometry: Option<crate::geometry_stream::GeometryStreamer>,
 }
 
 /// An image made empty whose texels are written in pieces (`render::Engine::upload`): Bevy uploads each image from one
@@ -1132,9 +1134,18 @@ pub(crate) fn build(
     // Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
     let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows)) || (lamps_on && options.grade.night.lamp_shadows > 0);
     let mut part_lods: Vec<((u32, u8), Entity)> = Vec::new();
+    // Where each still mesh is drawn, for geometry streaming (`geometry_stream`): a sphere a placement.
+    let mut still_meshes: HashMap<AssetId<Mesh>, (Handle<Mesh>, Vec<Entity>, Vec<(glam::Vec3, f32)>)> = HashMap::new();
     for (mesh, material, body, ao, corners, slot, casts, lod) in part_meshes {
         let handle = materials.get(world, material, ao, carried_by(body).is_none());
+        let still_sphere = carried_by(body).is_none().then(|| bounding_sphere(corners.iter().copied(), glam::Mat4::IDENTITY));
+        let mesh_handle = mesh.clone();
         let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
+        if let Some(sphere) = still_sphere {
+            let entry = still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
+            entry.1.push(e.id());
+            entry.2.push(sphere);
+        }
         handle.insert(&mut e);
         if let Some(lod) = lod {
             // Shown once its level is chosen (on the first frame).
@@ -1180,7 +1191,14 @@ pub(crate) fn build(
             _ => shared[p.mesh].clone(),
         };
         let handle = materials.get(world, p.material, ao, carried_by(p.body).is_none());
+        let still_sphere = carried_by(p.body).is_none().then(|| bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform));
+        let mesh_handle = mesh.clone();
         let mut e = world.spawn((Mesh3d(mesh), Transform::from_matrix(local)));
+        if let Some(sphere) = still_sphere {
+            let entry = still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
+            entry.1.push(e.id());
+            entry.2.push(sphere);
+        }
         handle.insert(&mut e);
         if let Some(b) = carried_by(p.body) {
             carried.push(Carried { body: b, entity: e.id(), local });
@@ -1388,7 +1406,15 @@ pub(crate) fn build(
         let made: Vec<(usize, crate::render::MaterialHandle)> = materials.made.iter().map(|(&(index, _, _), h)| (index, h.clone())).collect();
         stream.set_materials(&made);
     }
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream }
+    let geometry = (options.grade.stream_distance > 0.0).then(|| {
+        let assets = world.resource::<Assets<Mesh>>();
+        let meshes = still_meshes
+            .into_values()
+            .filter_map(|(handle, entities, spheres)| Some(crate::geometry_stream::Streamed { mesh: assets.get(&handle)?.clone(), handle: Some(handle), entities, spheres }))
+            .collect();
+        crate::geometry_stream::GeometryStreamer::new(meshes, options.grade.stream_distance)
+    });
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream, geometry }
 }
 
 #[cfg(test)]

@@ -40,6 +40,7 @@ pub mod render;
 pub mod scene;
 mod sky;
 mod stream;
+mod geometry_stream;
 mod still_shadow;
 pub mod splat;
 mod world;

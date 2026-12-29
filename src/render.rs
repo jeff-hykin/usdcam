@@ -533,6 +533,9 @@ pub(crate) struct Engine {
     memory_logged: bool,
     /// Each camera's eye where it was last drawn (by camera index), for what streams and levels of detail follow.
     eyes: Vec<Option<glam::Vec3>>,
+    /// Updates drawn, and the one after which GPU memory is logged next.
+    frames: u64,
+    memory_log_at: u64,
     environment: Environment,
     directional_sky: bool,
     /// How many lamps cast shadows.
@@ -634,6 +637,16 @@ impl Engine {
         let adapter: wgpu::AdapterInfo = (**render.resource::<RenderAdapterInfo>()).clone();
         PLAIN_MATERIALS.store(plain_materials(&adapter), std::sync::atomic::Ordering::Relaxed);
         crate::world::BC_TEXTURES.store(device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC), std::sync::atomic::Ordering::Relaxed);
+        if options.grade.stream_distance > 0.0 {
+            // Streamed geometry frees GPU memory only as whole buffers empty: meshes in buffers of a few MB (Bevy's
+            // grow to 512 MB, every mesh in one), so those a camera has left empty theirs.
+            if let Some(render) = apps.sub_apps.get_mut(&RenderApp.intern()) {
+                if let Some(mut settings) = render.world_mut().get_resource_mut::<bevy::render::mesh::allocator::MeshAllocatorSettings>() {
+                    settings.max_slab_size = crate::geometry_stream::SLAB_BYTES;
+                    settings.large_threshold = crate::geometry_stream::OWN_BUFFER_BYTES;
+                }
+            }
+        }
         let world = apps.main.world_mut();
         let mut built = crate::world::build(world, scene, moving, hidden, options);
         let still = built.still.take().map(|(casters, image)| crate::still_shadow::StillShadows::new(&device, &queue, casters, image));
@@ -646,7 +659,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -811,7 +824,15 @@ impl Engine {
             self.eyes[index] = Some(glam::Vec3::from_array(eye.to_array()));
         }
         let eyes: Vec<glam::Vec3> = self.eyes.iter().flatten().copied().collect();
-        if self.textures_settled && !self.memory_logged {
+        if let (false, Some(geometry)) = (eyes.is_empty(), self.built.geometry.as_mut()) {
+            // GPU memory logged again a few frames after meshes come or go (Bevy frees a buffer once it empties).
+            if geometry.update(self.apps.main.world_mut(), &eyes) {
+                self.memory_logged = false;
+                self.memory_log_at = self.frames + 3;
+            }
+        }
+        self.frames += 1;
+        if self.textures_settled && !self.memory_logged && self.frames >= self.memory_log_at {
             self.memory_logged = true;
             self.log_image_memory();
         }
