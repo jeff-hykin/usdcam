@@ -272,8 +272,10 @@ impl Streamer {
         }
     }
 
-    /// Every texture at its level wanted from `eye`, read now (on every core): the first frame's.
-    pub fn settle(&mut self, eye: glam::Vec3, focal: f32, near: f32, poses: &HashMap<usize, glam::Mat4>) -> Vec<(Handle<Image>, Image)> {
+    /// Every texture at its level wanted from `eye`, read now (on every core): the first frame's, each under a new
+    /// handle `world` reserves (`adopt` points its materials at it once it is staged: a material already bound to the
+    /// coarsest level, as non-bindless ones are by then, never sees an image replaced under the same handle).
+    pub fn settle(&mut self, world: &World, eye: glam::Vec3, focal: f32, near: f32, poses: &HashMap<usize, glam::Mat4>) -> Vec<(usize, Handle<Image>, Image)> {
         let wanted = self.plan.wanted(&View { eye, focal, near, poses: poses.clone() });
         let Ok(mut resident) = self.resident.lock() else { return Vec::new() };
         let jobs: Vec<(usize, u32)> = wanted.into_iter().enumerate().filter(|&(i, l)| l != resident[i]).collect();
@@ -286,14 +288,23 @@ impl Streamer {
                 .collect();
             handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
+        let assets = world.resource::<Assets<Image>>();
         let mut out = Vec::new();
         for (i, level, image) in read {
             if let Some(image) = image {
                 resident[i] = level;
-                out.push((self.handles[i].clone(), image));
+                out.push((i, assets.reserve_handle(), image));
             }
         }
         out
+    }
+
+    /// Texture `i` is now `new` (staged): its materials pointed at it, the old one let go.
+    pub fn adopt(&mut self, world: &mut World, i: usize, new: Handle<Image>) {
+        let old = std::mem::replace(&mut self.handles[i], new.clone());
+        for m in &self.users[i] {
+            m.retexture(world, old.id(), &new);
+        }
     }
 
     /// GPU bytes of the textures at full size.

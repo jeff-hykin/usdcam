@@ -769,8 +769,12 @@ impl Engine {
             if self.textures_settled {
                 stream.update(self.apps.main.world_mut(), eye, self.lod.0, self.near, poses, STAGE_BATCH);
             } else {
-                let images = stream.settle(eye, self.lod.0, self.near, poses);
-                self.stage(images);
+                let images = stream.settle(self.apps.main.world(), eye, self.lod.0, self.near, poses);
+                let adopted: Vec<(usize, Handle<Image>)> = images.iter().map(|(i, h, _)| (*i, h.clone())).collect();
+                self.stage(images.into_iter().map(|(_, h, image)| (h, image)).collect());
+                for (i, h) in adopted {
+                    stream.adopt(self.apps.main.world_mut(), i, h);
+                }
                 self.textures_settled = true;
                 tracing::info!(megabytes = stream.resident_bytes() >> 20, full_megabytes = stream.full_bytes() >> 20, "streamed textures read for the first view");
             }
