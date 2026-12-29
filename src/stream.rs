@@ -112,7 +112,8 @@ struct Plan {
 
 /// Where the (first) camera is: its eye, focal length in pixels, nearest distance drawn, and the moving bodies' poses.
 struct View {
-    eye: glam::Vec3,
+    /// Every camera's eye (cameras far apart, as robots in different places, each keep what they see sharp).
+    eyes: Vec<glam::Vec3>,
     focal: f32,
     near: f32,
     poses: HashMap<usize, glam::Mat4>,
@@ -135,7 +136,8 @@ impl Plan {
                         Some(pose) => pose.transform_point3(u.center),
                         None => u.center,
                     };
-                    let distance = (center.distance(view.eye) - u.radius).max(view.near);
+                    let nearest = view.eyes.iter().map(|e| center.distance(*e)).fold(f32::INFINITY, f32::min);
+                    let distance = (nearest - u.radius).max(view.near);
                     let ratio = u.uv_per_meter * side * distance / view.focal;
                     finest = finest.min(if ratio <= 1.0 { 0 } else { ratio.log2().floor() as u32 });
                 }
@@ -248,7 +250,7 @@ impl Streamer {
 
     /// Hand Bevy the levels read since (at most `batch` bytes of them), and the thread the view from `eye` once it has
     /// read all the last one wanted.
-    pub fn update(&mut self, world: &mut World, eye: glam::Vec3, focal: f32, near: f32, poses: &HashMap<usize, glam::Mat4>, batch: usize) {
+    pub fn update(&mut self, world: &mut World, eyes: &[glam::Vec3], focal: f32, near: f32, poses: &HashMap<usize, glam::Mat4>, batch: usize) {
         // One batch an update (at most `batch` bytes).
         loop {
             match self.got.try_recv() {
@@ -268,15 +270,15 @@ impl Streamer {
             }
         }
         if !self.busy {
-            self.busy = self.ask.send((View { eye, focal, near, poses: poses.clone() }, batch)).is_ok();
+            self.busy = self.ask.send((View { eyes: eyes.to_vec(), focal, near, poses: poses.clone() }, batch)).is_ok();
         }
     }
 
     /// Every texture at its level wanted from `eye`, read now (on every core): the first frame's, each under a new
     /// handle `world` reserves (`adopt` points its materials at it once it is staged: a material already bound to the
     /// coarsest level, as non-bindless ones are by then, never sees an image replaced under the same handle).
-    pub fn settle(&mut self, world: &World, eye: glam::Vec3, focal: f32, near: f32, poses: &HashMap<usize, glam::Mat4>) -> Vec<(usize, Handle<Image>, Image)> {
-        let wanted = self.plan.wanted(&View { eye, focal, near, poses: poses.clone() });
+    pub fn settle(&mut self, world: &World, eyes: &[glam::Vec3], focal: f32, near: f32, poses: &HashMap<usize, glam::Mat4>) -> Vec<(usize, Handle<Image>, Image)> {
+        let wanted = self.plan.wanted(&View { eyes: eyes.to_vec(), focal, near, poses: poses.clone() });
         let Ok(mut resident) = self.resident.lock() else { return Vec::new() };
         let jobs: Vec<(usize, u32)> = wanted.into_iter().enumerate().filter(|&(i, l)| l != resident[i]).collect();
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());

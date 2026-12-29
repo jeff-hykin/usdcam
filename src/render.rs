@@ -531,6 +531,8 @@ pub(crate) struct Engine {
     textures_settled: bool,
     /// Whether the GPU memory the images take has been logged (once, after the first frame: `log_image_memory`).
     memory_logged: bool,
+    /// Each camera's eye where it was last drawn (by camera index), for what streams and levels of detail follow.
+    eyes: Vec<Option<glam::Vec3>>,
     environment: Environment,
     directional_sky: bool,
     /// How many lamps cast shadows.
@@ -644,7 +646,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -800,17 +802,25 @@ impl Engine {
     }
 
     fn update(&mut self, views: &[(usize, Vec3, Mat3)], poses: &HashMap<usize, Mat4>) {
+        // Every camera's eye where it was last drawn: cameras drawn in separate calls (robots in different places)
+        // each keep their textures and levels of detail, not only those drawn in this call.
+        for &(index, eye, _) in views {
+            if self.eyes.len() <= index {
+                self.eyes.resize(index + 1, None);
+            }
+            self.eyes[index] = Some(glam::Vec3::from_array(eye.to_array()));
+        }
+        let eyes: Vec<glam::Vec3> = self.eyes.iter().flatten().copied().collect();
         if self.textures_settled && !self.memory_logged {
             self.memory_logged = true;
             self.log_image_memory();
         }
-        // The streamed textures as fine as the (first) camera sees them: all read before the first frame, then as it moves.
-        if let (Some(&(_, eye, _)), Some(mut stream)) = (views.first(), self.built.stream.take()) {
-            
+        // The streamed textures as fine as the nearest camera sees them: all read before the first frame, then as they move.
+        if let (false, Some(mut stream)) = (eyes.is_empty(), self.built.stream.take()) {
             if self.textures_settled {
-                stream.update(self.apps.main.world_mut(), eye, self.lod.0, self.near, poses, STAGE_BATCH);
+                stream.update(self.apps.main.world_mut(), &eyes, self.lod.0, self.near, poses, STAGE_BATCH);
             } else {
-                let images = stream.settle(self.apps.main.world(), eye, self.lod.0, self.near, poses);
+                let images = stream.settle(self.apps.main.world(), &eyes, self.lod.0, self.near, poses);
                 let adopted: Vec<(usize, Handle<Image>)> = images.iter().map(|(i, h, _)| (*i, h.clone())).collect();
                 self.stage(images.into_iter().map(|(_, h, image)| (h, image)).collect());
                 for (i, h) in adopted {
@@ -842,14 +852,15 @@ impl Engine {
                 }
             }
         }
-        // Each lod group's level, from the first camera (usdcam 0.1 chose per view; cameras drawn together share an eye in a rig).
-        if let Some(&(_, eye, _)) = views.first() {
+        // Each lod group's level, from the camera nearest it (cameras far apart each see what is near them in detail).
+        if !eyes.is_empty() {
             let (focal, threshold, slack) = self.lod;
             for g in &mut self.built.lods {
                 let center = match g.body.and_then(|b| poses.get(&b)) {
                     Some(pose) => pose.transform_point3(g.center),
                     None => g.center,
                 };
+                let eye = eyes.iter().copied().min_by(|a, b| a.distance_squared(center).total_cmp(&b.distance_squared(center))).unwrap_or(center);
                 let level = g.choose(center, eye, focal, threshold, slack);
                 if g.level != Some(level) {
                     for (k, entities) in g.entities.iter().enumerate() {

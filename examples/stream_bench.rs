@@ -45,10 +45,23 @@ fn main() -> Result<(), String> {
         all.push(first.another(lens.clone(), look.clone(), &agx)?);
     }
     all.insert(0, first);
+    // USDCAM_BENCH_DETACHED=dx,dy,dz: a second robot that far from the first, its one camera drawn in a call of its
+    // own (as two robots' rigs are), its frames captured as B_<n>.jpg: what each sees is streamed for it too.
+    let detached: Option<usdcam::glam::Vec3> = std::env::var("USDCAM_BENCH_DETACHED").ok().and_then(|v| {
+        let p: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+        (p.len() == 3).then(|| usdcam::glam::Vec3::new(p[0], p[1], p[2]))
+    });
+    let mut other = match detached {
+        Some(_) => Some(Rig::new(vec![all[0].another(lens.clone(), look.clone(), &agx)?])),
+        None => None,
+    };
     let mut rig = Rig::new(all);
     // The first frame (everything uploaded, every pipeline made) counts toward loading, not the frame times.
     let warm: Vec<Pose> = (0..cameras).map(|_| poses[0]).collect();
     rig.render(&warm)?;
+    if let (Some(o), Some(d)) = (other.as_mut(), detached) {
+        o.render(&[Pose { eye: poses[0].eye + d, optical: poses[0].optical }])?;
+    }
     let ready_seconds = opened.elapsed().as_secs_f64();
     let mut images = vec![Vec::new(); cameras];
     let capture = std::env::var_os("USDCAM_BENCH_CAPTURE").map(std::path::PathBuf::from);
@@ -80,6 +93,12 @@ fn main() -> Result<(), String> {
         if let Some(dir) = capture.as_ref().filter(|_| !images[0].is_empty()) {
             image::save_buffer(dir.join(format!("{i:05}.jpg")), &images[0], 1920, 1080, image::ColorType::Rgb8)
                 .map_err(|e| e.to_string())?;
+        }
+        if let (Some(o), Some(d)) = (other.as_mut(), detached) {
+            let far = o.render(&[Pose { eye: ahead.eye + d, optical: ahead.optical }])?;
+            if let Some(dir) = capture.as_ref() {
+                image::save_buffer(dir.join(format!("B_{i:05}.jpg")), &far[0].data, 1920, 1080, image::ColorType::Rgb8).map_err(|e| e.to_string())?;
+            }
         }
         std::hint::black_box(&images);
         times.push(begun.elapsed().as_secs_f64() * 1000.0);
