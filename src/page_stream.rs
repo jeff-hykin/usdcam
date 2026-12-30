@@ -1,27 +1,77 @@
 //! A bake larger than the GPU holds (`bake::Settings::stream_pages`, more than `bake::MAX_PAGES` pages), streamed as
-//! games stream their light maps: every page is kept in memory, ready to upload (its light block-compressed, its lamp
-//! slots packed), and the GPU's atlas holds the `MAX_PAGES` pages nearest the cameras, a slot each. A page going into
+//! games stream their light maps: every page is kept on disk ready to upload (`write_pages`: its light
+//! block-compressed, its lamp slots packed) and read as it is needed, and the GPU's atlas holds the `MAX_PAGES` pages
+//! nearest the cameras, a slot each. A page going into
 //! a slot is written there (its light, its slots' grid and pool cells) and the instances on it are tagged with that
 //! slot; an instance whose page is out is drawn lit live (its tag without `render::BAKED_TAG`).
 
 use bevy::prelude::*;
 
-/// One page ready to upload.
+/// One page, ready to upload from the pages file: its light as the atlas holds it (BC6H blocks, or Rgb9e5 texels,
+/// row by row), its tiles' grid entries (two a tile: its lamps, its moon, cell numbers from 0 within the page) and its
+/// pool cells (`SLOT_POOL_ACROSS` a row), each that many bytes from `at`.
 pub(crate) struct Page {
-    /// Its light as the atlas holds it (BC6H blocks, or Rgb9e5 texels), row by row.
-    pub light: Vec<u8>,
-    /// Its tiles' grid entries (two a tile: its lamps, its moon), cell numbers from 0 within the page.
-    pub grid: Vec<u8>,
-    /// Its pool cells, `SLOT_POOL_ACROSS` a row.
-    pub pool: Vec<u8>,
+    pub at: u64,
+    pub lengths: [u64; 3],
     /// The ground it covers (x and y, min then max).
     pub bounds: [f32; 4],
     /// The instances on it, each with its tag but for the page bits.
     pub instances: Vec<(Entity, u32)>,
 }
 
+const MAGIC: &[u8; 8] = b"USDPAGE1";
+
+/// Writes pages ready to upload (light, grid, pool, bounds each) to `file`, a record a page (its lengths, its bounds,
+/// its bytes), through a partial file renamed into place.
+pub(crate) fn write_pages(file: &std::path::Path, pages: impl Iterator<Item = (Vec<u8>, Vec<u8>, Vec<u8>, [f32; 4])>) -> std::io::Result<()> {
+    use std::io::Write;
+    let partial = file.with_extension(format!("pages.{}.partial", std::process::id()));
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&partial)?);
+    out.write_all(MAGIC)?;
+    for (light, grid, pool, bounds) in pages {
+        for length in [light.len(), grid.len(), pool.len()] {
+            out.write_all(&(length as u64).to_le_bytes())?;
+        }
+        out.write_all(bytemuck::cast_slice(&bounds))?;
+        out.write_all(&light)?;
+        out.write_all(&grid)?;
+        out.write_all(&pool)?;
+    }
+    out.flush()?;
+    drop(out);
+    std::fs::rename(&partial, file)
+}
+
+/// The pages of a pages file (`write_pages`), their bytes left on disk.
+pub(crate) fn read_pages(file: &std::path::Path) -> Option<Vec<Page>> {
+    use std::io::{Read, Seek};
+    let mut input = std::io::BufReader::new(std::fs::File::open(file).ok()?);
+    let mut magic = [0u8; 8];
+    input.read_exact(&mut magic).ok()?;
+    if &magic != MAGIC {
+        return None;
+    }
+    let size = std::fs::metadata(file).ok()?.len();
+    let mut pages = Vec::new();
+    let mut at = 8u64;
+    while at < size {
+        let mut head = [0u8; 40];
+        input.read_exact(&mut head).ok()?;
+        let lengths = [0, 1, 2].map(|k| u64::from_le_bytes(head[8 * k..8 * k + 8].try_into().unwrap_or_default()));
+        let bounds = [0, 1, 2, 3].map(|k| f32::from_le_bytes(head[24 + 4 * k..28 + 4 * k].try_into().unwrap_or_default()));
+        at += 40;
+        pages.push(Page { at, lengths, bounds, instances: Vec::new() });
+        let total: u64 = lengths.iter().sum();
+        input.seek(std::io::SeekFrom::Current(total as i64)).ok()?;
+        at += total;
+    }
+    Some(pages)
+}
+
 pub(crate) struct PageStreamer {
     pub pages: Vec<Page>,
+    /// The pages file their bytes are read from, held open (the cache may evict it meanwhile).
+    file: Option<std::fs::File>,
     /// The page in each GPU slot, and each page's slot.
     slot_page: Vec<Option<usize>>,
     page_slot: Vec<Option<usize>>,
@@ -42,12 +92,12 @@ pub(crate) const ACROSS: u32 = 4;
 impl PageStreamer {
     /// Every page's data, its first `MAX_PAGES` in the slots to start (`atlas`, `pool`, `grid` the images, made
     /// here, sized for all the slots).
-    pub fn new(pages: Vec<Page>, size: u32, bc6h: bool) -> (PageStreamer, Image, Image, Image) {
+    pub fn new(file: std::path::PathBuf, pages: Vec<Page>, size: u32, bc6h: bool) -> (PageStreamer, Image, Image, Image) {
         let slots = (ACROSS * ACROSS) as usize;
         let pool_across = crate::world::SLOT_POOL_ACROSS;
         let tile = crate::world::SLOT_TILE;
         // A slot's cells: the most any page needs, in whole rows of the pool.
-        let most = pages.iter().map(|p| (p.pool.len() / (tile * tile * 4) as usize) as u32).max().unwrap_or(1).max(1);
+        let most = pages.iter().map(|p| (p.lengths[2] / u64::from(tile * tile * 4)) as u32).max().unwrap_or(1).max(1);
         let cells_per_slot = most.div_ceil(pool_across) * pool_across;
         let width = ACROSS * size;
         let light_bytes = |w: u32, h: u32| if bc6h { (w / 4 * h / 4 * 16) as usize } else { (w * h * 4) as usize };
@@ -75,6 +125,7 @@ impl PageStreamer {
         };
         let (mut pool, mut grid) = (rgba8(pool_width, pool_rows.max(1)), rgba8(2 * tiles, tiles));
         let mut streamer = PageStreamer {
+            file: std::fs::File::open(&file).ok(),
             slot_page: vec![None; slots],
             page_slot: vec![None; pages.len()],
             pages,
@@ -108,12 +159,12 @@ impl PageStreamer {
     /// Where `page` goes into `slot` in the atlas, the pool and the grid: (x, y, width, height, bytes) each.
     fn regions(&self, page: usize, slot: usize) -> [(u32, u32, u32, u32, Vec<u8>); 3] {
         let p = &self.pages[page];
+        let [light, mut grid, mut pool] = self.read(p);
         let (sx, sy) = (slot as u32 % ACROSS, slot as u32 / ACROSS);
         let tile = crate::world::SLOT_TILE;
         let pool_across = crate::world::SLOT_POOL_ACROSS;
         // The page's cell numbers, offset to its slot's cells (stored plus one, 0 none).
         let first = slot as u32 * self.cells_per_slot;
-        let mut grid = p.grid.clone();
         for entry in grid.chunks_exact_mut(4) {
             let cell = u16::from_le_bytes([entry[0], entry[1]]);
             if cell != 0 {
@@ -122,10 +173,9 @@ impl PageStreamer {
         }
         let tiles = self.size / tile;
         let pool_rows = self.cells_per_slot / pool_across * tile;
-        let mut pool = p.pool.clone();
         pool.resize((pool_across * tile * pool_rows * 4) as usize, 0);
         [
-            (sx * self.size, sy * self.size, self.size, self.size, p.light.clone()),
+            (sx * self.size, sy * self.size, self.size, self.size, light),
             (0, slot as u32 * pool_rows, pool_across * tile, pool_rows, pool),
             (2 * sx * tiles, sy * tiles, 2 * tiles, tiles, grid),
         ]
@@ -180,6 +230,28 @@ impl PageStreamer {
             }
         }
         true
+    }
+}
+
+impl PageStreamer {
+    /// A page's light, grid and pool, read from the pages file (empty when it cannot be read: the page goes dark, it
+    /// does not stop the camera).
+    fn read(&self, p: &Page) -> [Vec<u8>; 3] {
+        use std::io::{Read, Seek};
+        let read = || -> std::io::Result<[Vec<u8>; 3]> {
+            let mut input = self.file.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
+            input.seek(std::io::SeekFrom::Start(p.at))?;
+            let mut out = [Vec::new(), Vec::new(), Vec::new()];
+            for (bytes, &length) in out.iter_mut().zip(&p.lengths) {
+                bytes.resize(length as usize, 0);
+                input.read_exact(bytes)?;
+            }
+            Ok(out)
+        };
+        read().unwrap_or_else(|error| {
+            tracing::warn!(%error, "a streamed bake page could not be read");
+            [Vec::new(), Vec::new(), Vec::new()]
+        })
     }
 }
 

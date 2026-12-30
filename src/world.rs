@@ -976,6 +976,8 @@ pub(crate) fn build(
     let headlight_on = options.headlight.unwrap_or(!lit_by_stage);
     let still = |body: Option<usize>| drawn(body) && carried_by(body).is_none();
     // The look's bake: still geometry's light from the lamps and the sky, as the live lights below would give it.
+    // A streamed bake's pages ready to upload, on disk (`page_stream::write_pages`).
+    let mut pages_file: Option<std::path::PathBuf> = None;
     let mut baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
         let started = std::time::Instant::now();
         let texture = crate::sky::SkyTexture::open(scene);
@@ -1005,14 +1007,19 @@ pub(crate) fn build(
         let moon = scene.sun.as_ref().filter(|s| s.shadows && options.grade.night.moon_shadows == 3).map(|s| (s.direction.normalize_or(glam::Vec3::NEG_Z), s.irradiance));
         let light = crate::bake::Light { lamps, sky: &sky, moon };
         let key = crate::bake::key(scene, &still, &light, &settings);
-        let baked = crate::cache::baked(key, || crate::bake::bake(scene, &still, &light, &settings));
+        // Streamed, a bake whose pages are on disk already is read without them (a large map's are gigabytes).
+        let layout = settings.stream_pages.then(|| crate::cache::baked_layout(key)).flatten();
+        if settings.stream_pages {
+            pages_file = Some(crate::cache::streamed_pages(key).unwrap_or_else(|| std::env::temp_dir().join(format!("usdcam-{key:016x}-{}.pages", std::process::id()))));
+        }
+        let baked = layout.unwrap_or_else(|| crate::cache::baked(key, || crate::bake::bake(scene, &still, &light, &settings)));
         // USDCAM_BAKE_USDA=<file>: the bake's marks as a layer to sublayer over the stage (`bake::marks_usda`).
         if let Some(file) = std::env::var_os("USDCAM_BAKE_USDA") {
             if let Err(error) = std::fs::write(&file, crate::bake::marks_usda(scene, &baked, key, &settings, lamps)) {
                 tracing::warn!(%error, "the bake's marks could not be written");
             }
         }
-        tracing::info!(seconds = started.elapsed().as_secs_f64(), pages = baked.pages.len(), "baked the still geometry's light");
+        tracing::info!(seconds = started.elapsed().as_secs_f64(), pages = baked.pages.len().max(baked.page_bounds.len()), "baked the still geometry's light");
         baked
     });
     // The bake's pages as one texture, a grid of them (four across at most), Rgb9e5.
@@ -1025,8 +1032,10 @@ pub(crate) fn build(
     // A bake past the atlas (`bake::Settings::stream_pages`): its pages streamed into the atlas's slots (`page_stream`).
     let mut page_streamer: Option<crate::page_stream::PageStreamer> = None;
     let page_bounds = baked.as_ref().map(|b| b.page_bounds.clone()).unwrap_or_default();
-    materials.lightmap = (!pages.is_empty()).then(|| {
-        let (size, count) = (page_size, pages.len() as u32);
+    // Read without its pages (`cache::baked_layout`), a streamed bake's count is its bounds'.
+    let page_count = if pages.is_empty() { page_bounds.len() } else { pages.len() };
+    materials.lightmap = (page_count > 0).then(|| {
+        let (size, count) = (page_size, page_count as u32);
         let across = count.min(4);
         let down = count.div_ceil(across);
         let width = across * size;
@@ -1035,21 +1044,30 @@ pub(crate) fn build(
         let bc6h = BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed) && size % 4 == 0;
         if count > crate::bake::MAX_PAGES {
             let keep = 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize;
-            let mut slot_pages = std::mem::take(&mut slot_pages);
-            slot_pages.resize(pages.len(), vec![[0u8; 2 * crate::bake::MAX_SLOTS]; (size * size) as usize]);
-            let list: Vec<crate::page_stream::Page> = std::mem::take(&mut pages)
-                .into_iter()
-                .zip(slot_pages)
-                .enumerate()
-                .map(|(k, (texels, slots))| {
+            let file = pages_file.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("usdcam-{}.pages", std::process::id())));
+            // Pages still in memory (just baked, or read whole) go to disk ready to upload, each let go once written.
+            if !pages.is_empty() {
+                let mut slot_pages = std::mem::take(&mut slot_pages);
+                slot_pages.resize(pages.len(), vec![[0u8; 2 * crate::bake::MAX_SLOTS]; (size * size) as usize]);
+                let ready = std::mem::take(&mut pages).into_iter().zip(slot_pages).enumerate().map(|(k, (texels, slots))| {
                     let light = if bc6h { bc6h_atlas(vec![texels], size, 1, 1) } else { texels.iter().flat_map(|t| rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]).to_le_bytes()).collect() };
                     let (grid, pool) = pack_page_slots(&slots, size, keep);
-                    let bounds = page_bounds.get(k).copied().unwrap_or([f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
-                    crate::page_stream::Page { light, grid, pool, bounds, instances: Vec::new() }
-                })
-                .collect();
-            tracing::info!(pages = list.len(), slots = crate::bake::MAX_PAGES, "the bake's pages streamed into the atlas, those nearest the cameras");
-            let (mut streamer, atlas, pool, grid) = crate::page_stream::PageStreamer::new(list, size, bc6h);
+                    (light, grid, pool, page_bounds.get(k).copied().unwrap_or([f32::MIN, f32::MIN, f32::MAX, f32::MAX]))
+                });
+                if let Err(error) = crate::page_stream::write_pages(&file, ready) {
+                    tracing::error!(%error, file = %file.display(), "the bake's pages could not be written to stream from");
+                }
+                if let Some(dir) = file.parent().filter(|_| crate::cache::directory().is_some()) {
+                    crate::cache::evict(dir, &file);
+                }
+            }
+            let list = crate::page_stream::read_pages(&file).unwrap_or_default();
+            tracing::info!(pages = list.len(), slots = crate::bake::MAX_PAGES, file = %file.display(), "the bake's pages streamed into the atlas from disk, those nearest the cameras");
+            let (mut streamer, atlas, pool, grid) = crate::page_stream::PageStreamer::new(file.clone(), list, size, bc6h);
+            // Not cached, the file goes once open (the streamer reads it through its handle).
+            if crate::cache::directory().is_none() {
+                std::fs::remove_file(&file).ok();
+            }
             let moon_map = baked.as_ref().and_then(|b| b.moon.as_ref());
             let mut lamps: Vec<bevy::math::Vec4> = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
             lamps.resize(3 * crate::bake::SLOT_LAMPS, bevy::math::Vec4::ZERO);

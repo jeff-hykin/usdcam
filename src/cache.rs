@@ -305,7 +305,7 @@ pub(crate) fn evict(dir: &Path, keep: &Path) {
     };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages"))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))
@@ -405,8 +405,26 @@ pub fn baked(key: u64, make: impl FnOnce() -> crate::bake::Baked) -> crate::bake
     baked
 }
 
+/// The bake under `key` without its pages and slots (its layout and moon), when its pages are kept ready to stream
+/// (`streamed_pages`): a large map's are gigabytes, read a page at a time as cameras come near.
+pub fn baked_layout(key: u64) -> Option<crate::bake::Baked> {
+    let file = directory()?.join(format!("{key:016x}.bake"));
+    streamed_pages(key).filter(|p| p.exists())?;
+    read_bake_as(&file, false)
+}
+
+/// Where the pages of the bake under `key` are kept ready to stream (`page_stream`).
+pub fn streamed_pages(key: u64) -> Option<PathBuf> {
+    Some(directory()?.join(format!("{key:016x}.pages")))
+}
+
 fn read_bake(file: &Path) -> Option<crate::bake::Baked> {
-    use std::io::Read;
+    read_bake_as(file, true)
+}
+
+/// `read_bake`, its pages and slots read when `pages` (else skipped).
+fn read_bake_as(file: &Path, pages: bool) -> Option<crate::bake::Baked> {
+    use std::io::{Read, Seek};
     // Read straight into the pages and slots (a street's bake is gigabytes: never the whole file and a copy at once).
     let mut input = std::io::BufReader::new(std::fs::File::open(file).ok()?);
     let size = std::fs::metadata(file).ok()?.len() as usize;
@@ -429,12 +447,15 @@ fn read_bake(file: &Path) -> Option<crate::bake::Baked> {
     if count * texels * (8 + slot_bytes) != rest {
         return None;
     }
-    for _ in 0..count {
+    if !pages {
+        input.seek(std::io::SeekFrom::Current((count * texels * (8 + slot_bytes)) as i64)).ok()?;
+    }
+    for _ in 0..if pages { count } else { 0 } {
         let mut page = vec![[half::f16::ZERO; 4]; texels];
         input.read_exact(bytemuck::cast_slice_mut(&mut page)).ok()?;
         baked.pages.push(page);
     }
-    for _ in 0..count {
+    for _ in 0..if pages { count } else { 0 } {
         let mut page = vec![[0u8; 2 * crate::bake::MAX_SLOTS]; texels];
         input.read_exact(bytemuck::cast_slice_mut(&mut page)).ok()?;
         baked.slots.push(page);
@@ -495,6 +516,7 @@ mod tests {
                 mesh_texels: vec![Some([8.0, 4.0])],
                 placements: vec![None; extra],
                 parts: Vec::new(),
+                page_bounds: Vec::new(),
                 moon: (extra == 1).then(|| crate::bake::MoonMap { size: 2, cell: 1.0, depth: vec![1.0, 2.0, 3.0, 4.0], ..Default::default() }),
             };
             let file = dir.join(format!("{extra}.bake"));
