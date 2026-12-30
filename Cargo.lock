@@ -5703,6 +5703,7 @@ dependencies = [
  "openusd-schemas",
  "pollster",
  "rayon",
+ "regex",
  "serde",
  "serde_json",
  "texpresso",

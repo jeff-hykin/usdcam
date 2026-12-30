@@ -437,6 +437,19 @@ impl Semantics {
         object.checked_sub(1).and_then(|i| self.objects.get(i as usize)).and_then(|o| o.1).map_or(0, |c| c + 1)
     }
 
+    /// The objects whose prim is `prim` or below it (`/street/things` names every thing under it).
+    pub fn objects_under(&self, prim: &str) -> Vec<u32> {
+        let below = format!("{}/", prim.trim_end_matches('/'));
+        self.objects.iter().enumerate().filter(|(_, o)| o.0 == prim || o.0.starts_with(&below)).map(|(i, _)| i as u32 + 1).collect()
+    }
+
+    /// The objects whose prim path matches `pattern` (a regular expression, anywhere in the path unless anchored:
+    /// `car_obj\d+$`, `^/street/things/(car|truck)_`).
+    pub fn objects_matching(&self, pattern: &str) -> Result<Vec<u32>, String> {
+        let re = regex::Regex::new(pattern).map_err(|e| e.to_string())?;
+        Ok(self.objects.iter().enumerate().filter(|(_, o)| re.is_match(&o.0)).map(|(i, _)| i as u32 + 1).collect())
+    }
+
     /// An object's prim path.
     pub fn prim(&self, object: u32) -> Option<&str> {
         object.checked_sub(1).and_then(|i| self.objects.get(i as usize)).map(|o| o.0.as_str())

@@ -172,9 +172,125 @@ pub struct Camera<'s> {
     /// The ideal pinhole drawn and how it maps to a distorted lens's pixels (the GPU resamples color; depth is resampled here).
     remap: Option<std::sync::Arc<lens::Remap>>,
     poses: HashMap<usize, Mat4>,
+    /// Segmentation relabeled at run time (`relabel`): objects' classes over the stage's own, the classes named
+    /// here beyond the stage's, and colors chosen for classes.
+    labels: Labels,
+}
+
+/// What `Camera::relabel` and `Camera::set_class_color` change, over the stage's `Semantics` (which stays as read,
+/// cached on disk with the stage).
+#[derive(Default, Clone)]
+struct Labels {
+    /// Each relabeled object's class id.
+    class_of: HashMap<u32, u32>,
+    /// Class names beyond the stage's (their ids follow its last).
+    extra: Vec<String>,
+    /// Colors chosen for classes (`class_colors`), by class id.
+    colors: HashMap<u32, [u8; 3]>,
+}
+
+/// A class to give objects (`Camera::relabel`): a name (an existing class or a new one), or a color, which is a
+/// class of its own named by it (`#rrggbb`) and drawn in it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Label {
+    Name(String),
+    Color([u8; 3]),
+}
+
+impl From<&str> for Label {
+    fn from(name: &str) -> Label {
+        Label::Name(name.to_string())
+    }
+}
+
+impl From<[u8; 3]> for Label {
+    fn from(rgb: [u8; 3]) -> Label {
+        Label::Color(rgb)
+    }
 }
 
 impl<'s> Camera<'s> {
+    /// Give `objects` (ids as `Depth::objects` has them) a class from the next `render_depth` on, over what the stage
+    /// says, without changing the stage or its cache. A label naming a class the stage has reuses its id; a new one
+    /// gets the next id. Returns the label's class id.
+    pub fn relabel(&mut self, objects: impl IntoIterator<Item = u32>, label: impl Into<Label>) -> u32 {
+        let label = label.into();
+        let name = match &label {
+            Label::Name(n) => n.clone(),
+            Label::Color([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+        };
+        let class = self.class_id(&name);
+        if let Label::Color(rgb) = label {
+            self.labels.colors.insert(class, rgb);
+        }
+        for o in objects {
+            self.labels.class_of.insert(o, class);
+        }
+        class
+    }
+
+    /// `relabel` every object whose prim path matches `pattern` (a regular expression: `Semantics::objects_matching`).
+    /// The label's class id, and how many objects took it.
+    pub fn relabel_matching(&mut self, pattern: &str, label: impl Into<Label>) -> Result<(u32, usize), String> {
+        let objects = self.stage.scene.semantics.objects_matching(pattern)?;
+        let count = objects.len();
+        Ok((self.relabel(objects, label), count))
+    }
+
+    /// Undo `relabel` for `objects`: they take the stage's class again.
+    pub fn clear_relabel(&mut self, objects: impl IntoIterator<Item = u32>) {
+        for o in objects {
+            self.labels.class_of.remove(&o);
+        }
+    }
+
+    /// The color `class_colors` draws a class in (a class named here or in the stage).
+    pub fn set_class_color(&mut self, class: &str, rgb: [u8; 3]) {
+        let id = self.class_id(class);
+        self.labels.colors.insert(id, rgb);
+    }
+
+    /// A class's id by name (the stage's, else one named here, else a new one).
+    pub fn class_id(&mut self, name: &str) -> u32 {
+        let stage = &self.stage.scene.semantics.classes;
+        if let Some(i) = stage.iter().position(|c| c == name) {
+            return i as u32 + 1;
+        }
+        let at = match self.labels.extra.iter().position(|c| c == name) {
+            Some(i) => i,
+            None => {
+                self.labels.extra.push(name.to_string());
+                self.labels.extra.len() - 1
+            }
+        };
+        (stage.len() + at) as u32 + 1
+    }
+
+    /// A class id's name (the stage's classes, then those named here).
+    pub fn class_name(&self, class: u32) -> Option<&str> {
+        let stage = &self.stage.scene.semantics.classes;
+        let i = class.checked_sub(1)? as usize;
+        stage.get(i).or_else(|| self.labels.extra.get(i - stage.len().min(i))).map(String::as_str)
+    }
+
+    /// An object's class id: relabeled (`relabel`), else the stage's.
+    pub fn class_of(&self, object: u32) -> u32 {
+        self.labels.class_of.get(&object).copied().unwrap_or_else(|| self.stage.scene.semantics.class_of(object))
+    }
+
+    /// A segmentation image of `depth`'s classes, packed RGB: each class in its color (`set_class_color`, or a
+    /// color of the label it was given), else one picked from its id; black where there is nothing or no class.
+    pub fn class_colors(&self, depth: &Depth) -> Vec<u8> {
+        depth
+            .classes
+            .iter()
+            .flat_map(|&c| match c {
+                0 => [0, 0, 0],
+                c => self.labels.colors.get(&c).copied().unwrap_or_else(|| id_color(c)),
+            })
+            .collect()
+    }
+
     /// A camera with the built-in AgX tables.
     pub fn new(stage: &'s Stage, lens: Lens, look: Look) -> Result<Camera<'s>, String> {
         Camera::with_agx(stage, lens, look, &Agx::builtin())
@@ -214,6 +330,7 @@ impl<'s> Camera<'s> {
             renderer,
             probe: None,
             face_probes: Vec::new(),
+            labels: Labels::default(),
             remap,
             poses: HashMap::new(),
         })
@@ -242,6 +359,7 @@ impl<'s> Camera<'s> {
             renderer,
             probe: None,
             face_probes: Vec::new(),
+            labels: Labels::default(),
             remap,
             poses: HashMap::new(),
         })
@@ -315,7 +433,7 @@ impl<'s> Camera<'s> {
             Some(remap) => (remap.nearest(&meters), remap.nearest(&bodies), remap.nearest(&objects)),
             None => (meters, bodies, objects),
         };
-        let classes = objects.iter().map(|&o| self.stage.scene.semantics.class_of(o)).collect();
+        let classes = objects.iter().map(|&o| self.class_of(o)).collect();
         Ok(Depth { width: p.width, height: p.height, meters, bodies, objects, classes })
     }
 }
@@ -359,7 +477,7 @@ impl Camera<'_> {
         }
         let p = self.lens.pinhole;
         let objects = remap.nearest(&objects);
-        let classes = objects.iter().map(|&o| self.stage.scene.semantics.class_of(o)).collect();
+        let classes = objects.iter().map(|&o| self.class_of(o)).collect();
         Ok(Depth { width: p.width, height: p.height, meters: remap.nearest(&meters), bodies: remap.nearest(&bodies), objects, classes })
     }
 }
@@ -423,4 +541,25 @@ fn ray_distance(meters: &mut [f32], p: Pinhole) {
         let (x, y) = (((i % p.width as usize) as f32 - p.cx) / p.fx, ((i / p.width as usize) as f32 - p.cy) / p.fy);
         *m *= (x * x + y * y + 1.0).sqrt();
     }
+}
+
+/// A bright color for an id, the same every time (segmentation images).
+fn id_color(id: u32) -> [u8; 3] {
+    let mut x = id.wrapping_mul(2_654_435_761) ^ 0x9e37_79b9;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2c1b_3c6d);
+    x ^= x >> 12;
+    let h = (x % 360) as f32 / 60.0;
+    let c = 0.95 * 0.75;
+    let k = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, k, 0.0),
+        1 => (k, c, 0.0),
+        2 => (0.0, c, k),
+        3 => (0.0, k, c),
+        4 => (k, 0.0, c),
+        _ => (c, 0.0, k),
+    };
+    let m = 0.95 - c;
+    [r, g, b].map(|t| ((t + m) * 255.0) as u8)
 }

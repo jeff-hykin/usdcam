@@ -25,6 +25,7 @@ default = ["cli"]
 cli = ["dep:clap"]
 
 [dependencies]
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"], optional = true }
 glam = { version = "0.30", features = ["serde"] }

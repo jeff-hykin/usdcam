@@ -234,11 +234,15 @@ pub struct Reflections {
     /// How many cells out from a camera's own its cubes are drawn ahead of it, a face a frame alongside its frames
     /// (as games time-slice live reflection probes), so a cell's cube is there before the camera is: no frame waits.
     pub ahead: u32,
+    /// Each surface blends the cubes of the cells it is in (Bevy's light probes: smooth across cells, ~10% of the
+    /// frame rate). Off: each camera reflects the cube nearest it, as cheap as reflecting the sky, and its reflections
+    /// change as it enters a new cell.
+    pub blend: bool,
 }
 
 impl Default for Reflections {
     fn default() -> Self {
-        Reflections { spacing: 12.0, size: 256, most: 60, ahead: 2 }
+        Reflections { spacing: 12.0, size: 256, most: 60, ahead: 2, blend: false }
     }
 }
 

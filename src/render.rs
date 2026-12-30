@@ -1084,6 +1084,7 @@ impl Engine {
         // The reflections the cameras' surroundings want: the first frame's drawn now, the rest a cube face with each frame.
         self.plan_probes(views);
         self.step_capture();
+        self.aim_probes(views);
         // Drawn before the frame when it can be (it needs its picture and textures on the GPU, a frame after they are made).
         let _ = self.draw_still();
         // Bevy's `SubApps::update`, timed by part (USDCAM_FRAME_TIMING): the main world, extracting, the render world.
@@ -1869,17 +1870,55 @@ impl Engine {
             }
         };
         let s = r.spacing.max(1.0);
+        let light = EnvironmentMapLight { diffuse_map: diffuse, specular_map: specular, intensity: 1.0, rotation: Quat::IDENTITY, affects_lightmapped_mesh_diffuse: false };
+        // The cell, overlapping its neighbors as much as it fades out toward them.
+        let cell = Transform::from_translation(bevy::math::Vec3::from_array(center.to_array())).with_scale(bevy::math::Vec3::splat(s * 1.25));
+        if !r.blend {
+            // Kept for `aim_probes` (each camera takes the cube nearest it): not a light probe of Bevy's.
+            return world.spawn((light, cell)).id();
+        }
         world
             .spawn((
                 LightProbe { falloff: bevy::math::Vec3::splat(0.2) },
                 // What a street reflects is mostly beyond the cell (buildings, the far road): seen as if far away, not
                 // as if on the cell's box (Bevy's default, for a probe filling a room).
                 bevy::light::ParallaxCorrection::None,
-                EnvironmentMapLight { diffuse_map: diffuse, specular_map: specular, intensity: 1.0, rotation: Quat::IDENTITY, affects_lightmapped_mesh_diffuse: false },
-                // The cell, overlapping its neighbors as much as it fades out toward them.
-                Transform::from_translation(bevy::math::Vec3::from_array(center.to_array())).with_scale(bevy::math::Vec3::splat(s * 1.25)),
+                light,
+                cell,
             ))
             .id()
+    }
+
+    /// Each camera in `views` reflecting the cube nearest its eye (`look::Reflections::blend` off): what games call
+    /// a camera's nearest probe. A surface then costs what reflecting the sky does, and a camera's reflections change
+    /// as it enters a new cell rather than blending across them.
+    fn aim_probes(&mut self, views: &[(usize, Vec3, Mat3)]) {
+        let Some(r) = self.reflections else { return };
+        if r.blend || self.probes.is_empty() {
+            return;
+        }
+        let world = self.apps.main.world_mut();
+        for &(index, eye, _) in views {
+            let Some(&camera) = self.cameras.get(index) else { continue };
+            let Some(nearest) = self.probes.values().min_by(|a, b| a.center.distance_squared(eye).total_cmp(&b.center.distance_squared(eye))) else { continue };
+            let Some(cube) = world.get::<EnvironmentMapLight>(nearest.entity).map(|l| l.specular_map.clone()) else { continue };
+            // The sky's own environment still being filtered (`settle_environment`) keeps its map until it is done.
+            if world.get::<GeneratedEnvironmentMapLight>(camera).is_some() {
+                continue;
+            }
+            match world.get::<EnvironmentMapLight>(camera).map(|l| l.specular_map.id() == cube.id()) {
+                Some(true) => {}
+                Some(false) => {
+                    if let Some(mut light) = world.get_mut::<EnvironmentMapLight>(camera) {
+                        light.specular_map = cube;
+                    }
+                }
+                None => {
+                    let diffuse = world.get::<EnvironmentMapLight>(nearest.entity).map(|l| l.diffuse_map.clone()).unwrap_or_default();
+                    world.entity_mut(camera).insert(EnvironmentMapLight { diffuse_map: diffuse, specular_map: cube, intensity: 1.0, rotation: Quat::IDENTITY, affects_lightmapped_mesh_diffuse: false });
+                }
+            }
+        }
     }
 
     /// A cube drawn at once, every face in the same update (the other cameras idle meanwhile), read back and placed:

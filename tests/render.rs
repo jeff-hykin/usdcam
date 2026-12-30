@@ -297,3 +297,45 @@ fn segmentation_names_each_object_and_its_class() {
     assert!(ground.0 != 0 && ground.0 != body.0 && ground.0 != tree.0, "{ground:?}");
     assert_eq!(ground.1, 0);
 }
+
+#[test]
+fn objects_relabeled_at_run_time_take_the_new_class() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/semantics.usda");
+    let stage = Stage::open(path, &Look::default(), &Default::default()).unwrap();
+    let lens = Lens::from_fovy(640, 480, 60.0);
+    let pose = Pose::look_at([0.0, 0.0, 10.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let mut camera = Camera::new(&stage, lens.clone(), Look::default()).unwrap();
+    let pixel = |x: f32, y: f32| {
+        let local = pose.optical.transpose() * (usdcam::glam::Vec3::new(x, y, 0.0) - pose.eye);
+        let u = (lens.pinhole.cx + lens.pinhole.fx * local.x / local.z).round() as u32;
+        let v = (lens.pinhole.cy + lens.pinhole.fy * local.y / local.z).round() as u32;
+        (v * 640 + u) as usize
+    };
+    let car = stage.scene.semantics.objects_under("/street/things/car_obj0001");
+    assert_eq!(car.len(), 1);
+    // The car as a "vehicle" (a class the stage has not), the tree as the car's old class, and the ground in red.
+    let vehicle = camera.relabel(car.clone(), "vehicle");
+    let tree = stage.scene.semantics.objects_under("/street/things/plant");
+    let car_class = camera.relabel(tree, "car");
+    let depth = camera.render_depth(&pose).unwrap();
+    let ground = depth.objects[pixel(0.0, 5.0)];
+    let red = camera.relabel([ground], [255, 0, 0]);
+    let depth = camera.render_depth(&pose).unwrap();
+    assert_eq!(depth.classes[pixel(-3.0, 0.0)], vehicle);
+    assert_eq!(camera.class_name(vehicle), Some("vehicle"));
+    assert_eq!(depth.classes[pixel(3.0, 0.0)], car_class);
+    assert_eq!(camera.class_name(car_class), Some("car"));
+    let colors = camera.class_colors(&depth);
+    let at = pixel(0.0, 5.0) * 3;
+    assert_eq!(depth.classes[pixel(0.0, 5.0)], red);
+    assert_eq!(&colors[at..at + 3], &[255, 0, 0]);
+    // By a pattern of prim paths: every thing named like a car.
+    let (truck, count) = camera.relabel_matching(r"/things/car_obj\d+$", "truck").unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(camera.render_depth(&pose).unwrap().classes[pixel(-2.0, 0.0)], truck);
+    assert!(camera.relabel_matching("(", "bad").is_err());
+    // Undone, the car is a car again (the stage is as it was read).
+    camera.clear_relabel(car);
+    let depth = camera.render_depth(&pose).unwrap();
+    assert_eq!(camera.class_name(depth.classes[pixel(-3.0, 0.0)]), Some("car"));
+}
