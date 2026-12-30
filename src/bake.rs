@@ -54,6 +54,11 @@ pub struct Settings {
     /// light carried by the colors it met. Left out of a bake's key at 2 (the bakes made before it count 2).
     #[serde(default = "two_bounces", skip_serializing_if = "is_two_bounces")]
     pub bounces: u32,
+    /// A map needing more than `MAX_PAGES` pages keeps its texel density (the pages streamed by the renderer, those
+    /// near the cameras on the GPU), its instances packed an area at a time so a page holds one place; off: the
+    /// density lowered until all fit. Left out of a bake's key when off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream_pages: bool,
     /// How many of the lamps lighting a texel its shadowmask keeps apart (1 to `MAX_SLOTS`, Unity's 4): the renderer
     /// lights those per pixel (normal maps, live shadows near the camera), the rest are in its baked light.
     #[serde(default = "default_slot_lamps")]
@@ -69,7 +74,7 @@ pub const MAX_SLOTS: usize = 4;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, slot_lamps: MAX_SLOTS as u32 }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, stream_pages: false, slot_lamps: MAX_SLOTS as u32 }
     }
 }
 
@@ -119,6 +124,9 @@ pub struct Baked {
     /// With a baked moon (`Light::moon`), still geometry's shadow of it for what is lit live (`MoonMap`).
     #[serde(default)]
     pub moon: Option<MoonMap>,
+    /// Per page, the ground its instances cover (x and y, min then max), for streaming the pages near the cameras.
+    #[serde(default)]
+    pub page_bounds: Vec<[f32; 4]>,
 }
 
 /// Still geometry's shadow of the moon, as a picture looking along its light (an orthographic shadow map, drawn once
@@ -168,6 +176,7 @@ impl Baked {
             placements: self.placements.clone(),
             parts: self.parts.clone(),
             moon: self.moon.clone(),
+            page_bounds: self.page_bounds.clone(),
         }
     }
 }
@@ -219,6 +228,10 @@ fn two_bounces() -> u32 {
 
 fn is_two_bounces(bounces: &u32) -> bool {
     *bounces == 2
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Changes whenever this module's bake would differ for the same inputs.
@@ -482,26 +495,34 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
             );
         }
     }
-    // Pages, filled in rows, tallest first.
+    // Pages, filled in rows, tallest first; streamed (`Settings::stream_pages`), an area at a time first, so a page
+    // holds one place: areas a page's worth of surface across at this density.
     let page = settings.page_size;
     let mut order: Vec<usize> = (0..instances.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(instances[i].2.texels.1));
+    let area = page as f32 / (density_scale * settings.texels_per_meter).max(1e-6);
+    let centers: Vec<Vec3> = instances.iter().map(|(_, _, inst)| crate::world::bounding_sphere(inst.vertices.iter().map(|v| v.position), inst.transform).0).collect();
+    let area_of = |i: usize| if settings.stream_pages { ((centers[i].x / area).floor() as i32, (centers[i].y / area).floor() as i32) } else { (0, 0) };
+    order.sort_by_key(|&i| (area_of(i), std::cmp::Reverse(instances[i].2.texels.1)));
     let g = GUTTER_TEXELS as u32;
     let (mut pages, mut x, mut y, mut row) = (0u32, g, g, 0u32);
     let mut placed = vec![(0u32, 0u32, 0u32); instances.len()];
+    let mut last_area = None;
     for i in order {
         let (w, h) = instances[i].2.texels;
         if x + w + g > page {
             (x, y, row) = (g, y + row + g, 0);
         }
-        if pages == 0 || y + h + g > page {
+        // A new area starts a new page only when the last one's is well filled (else small areas waste pages).
+        let new_area = settings.stream_pages && last_area.is_some_and(|a| a != area_of(i)) && y > page / 2;
+        last_area = Some(area_of(i));
+        if pages == 0 || y + h + g > page || new_area {
             (pages, x, y, row) = (pages + 1, g, g, 0);
         }
         placed[i] = (pages - 1, x, y);
         x += w + g;
         row = row.max(h);
     }
-    if pages > MAX_PAGES {
+    if pages > MAX_PAGES && !settings.stream_pages {
         density_scale *= (MAX_PAGES as f32 / pages as f32).sqrt() * 0.95;
         log(&format!("{pages} pages: texels per meter down to {:.2}", density_scale * settings.texels_per_meter));
         continue;
@@ -787,7 +808,13 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
         placements: vec![None; scene.placements.len()],
         parts: vec![Vec::new(); scene.parts.len()],
         moon,
+        page_bounds: vec![[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; pages as usize],
     };
+    for (i, (_, _, inst)) in instances.iter().enumerate() {
+        let (center, radius) = crate::world::bounding_sphere(inst.vertices.iter().map(|v| v.position), inst.transform);
+        let b = &mut baked.page_bounds[placed[i].0 as usize];
+        *b = [b[0].min(center.x - radius), b[1].min(center.y - radius), b[2].max(center.x + radius), b[3].max(center.y + radius)];
+    }
     let unit = |l: &Layout| l.uv.iter().map(|q| (*q / l.size).to_array()).collect::<Vec<_>>();
     let mut used = vec![false; layouts.len()];
     for (_, _, inst) in &instances {
