@@ -127,7 +127,7 @@ pub struct Memory {
     pub gpu_block_max_megabytes: f32,
     /// textures handed to the GPU an update while loading (and while streaming).
     pub upload_batch_megabytes: f32,
-    /// an image at least this large is written to the GPU this much at a time.
+    /// an image at least this large is written to the GPU this much at a time (and streamed bake pages this much a frame).
     pub upload_piece_megabytes: f32,
     /// textures as fine as the nearest camera sees them, not always at full size
     /// (`USDCAM_TEXTURE_STREAMING=0` turns it off too).

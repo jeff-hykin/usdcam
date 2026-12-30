@@ -1074,6 +1074,7 @@ pub(crate) fn build(
             let list = crate::page_stream::read_pages(&file).unwrap_or_default();
             tracing::info!(pages = list.len(), slots = crate::bake::MAX_PAGES, file = %file.display(), "the bake's pages streamed into the atlas from disk, those nearest the cameras");
             let (mut streamer, atlas, pool, grid) = crate::page_stream::PageStreamer::new(file.clone(), list, size, bc6h);
+            streamer.upload_piece = crate::look::Memory::bytes(options.memory.upload_piece_megabytes);
             // Not cached, the file goes once open (the streamer reads it through its handle).
             if crate::cache::directory().is_none() {
                 std::fs::remove_file(&file).ok();

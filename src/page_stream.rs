@@ -88,10 +88,16 @@ pub(crate) fn read_pages(file: &std::path::Path) -> Option<Vec<Page>> {
 pub(crate) struct PageStreamer {
     pub pages: Vec<Page>,
     /// The pages file their bytes are read from, held open (the cache may evict it meanwhile).
-    file: Option<std::fs::File>,
-    /// The page in each GPU slot, and each page's slot.
+    file: Option<std::sync::Arc<std::fs::File>>,
+    /// The page each GPU slot holds or is reading in, and each page's slot once it is in.
     slot_page: Vec<Option<usize>>,
     page_slot: Vec<Option<usize>>,
+    /// Pages being read off disk (`reads`), each sent as (page, slot, regions) when ready; None when idle.
+    reading: Option<std::sync::mpsc::Receiver<(usize, usize, [Staged; 3])>>,
+    /// Pages read but not yet put in, and the bytes a frame puts in (`look::Memory::upload_piece_megabytes`; one
+    /// page at least): a slot's worth of pages arriving at once would stall a frame.
+    arrived: std::collections::VecDeque<(usize, usize, [Staged; 3])>,
+    pub upload_piece: usize,
     /// A page's texels on a side, whether its light is BC6H, and pool cells a slot owns.
     size: u32,
     bc6h: bool,
@@ -101,6 +107,21 @@ pub(crate) struct PageStreamer {
     pub grid: Handle<Image>,
     /// Where the eyes were when the slots were last chosen.
     judged: Vec<glam::Vec3>,
+}
+
+/// Where a page's part goes in one of the atlas, pool and grid images: (x, y, width, height, bytes).
+type Region = (u32, u32, u32, u32, Vec<u8>);
+
+/// A region's bytes in a GPU buffer, filled on the reading thread, rows `row_bytes` apart (padded to wgpu's copy
+/// alignment): the frame only records its copy into the image.
+struct Staged {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    buffer: wgpu::Buffer,
+    row_bytes: u32,
+    rows: u32,
 }
 
 /// Slots across the atlas (and down): `bake::MAX_PAGES` of them.
@@ -142,7 +163,10 @@ impl PageStreamer {
         };
         let (mut pool, mut grid) = (rgba8(pool_width, pool_rows.max(1)), rgba8(2 * tiles, tiles));
         let mut streamer = PageStreamer {
-            file: std::fs::File::open(&file).ok(),
+            file: std::fs::File::open(&file).ok().map(std::sync::Arc::new),
+            reading: None,
+            arrived: std::collections::VecDeque::new(),
+            upload_piece: usize::MAX,
             slot_page: vec![None; slots],
             page_slot: vec![None; pages.len()],
             pages,
@@ -173,52 +197,32 @@ impl PageStreamer {
         }
     }
 
-    /// Where `page` goes into `slot` in the atlas, the pool and the grid: (x, y, width, height, bytes) each.
-    fn regions(&self, page: usize, slot: usize) -> [(u32, u32, u32, u32, Vec<u8>); 3] {
+    fn regions(&self, page: usize, slot: usize) -> [Region; 3] {
         let p = &self.pages[page];
-        let [light, mut grid, mut pool] = self.read(p);
-        let (sx, sy) = (slot as u32 % ACROSS, slot as u32 / ACROSS);
-        let tile = crate::world::SLOT_TILE;
-        let pool_across = crate::world::SLOT_POOL_ACROSS;
-        // The page's cell numbers, offset to its slot's cells (stored plus one, 0 none).
-        let first = slot as u32 * self.cells_per_slot;
-        for entry in grid.chunks_exact_mut(4) {
-            let cell = u16::from_le_bytes([entry[0], entry[1]]);
-            if cell != 0 {
-                entry[..2].copy_from_slice(&((u32::from(cell) + first) as u16).to_le_bytes());
-            }
-        }
-        let tiles = self.size / tile;
-        let pool_rows = self.cells_per_slot / pool_across * tile;
-        pool.resize((pool_across * tile * pool_rows * 4) as usize, 0);
-        [
-            (sx * self.size, sy * self.size, self.size, self.size, light),
-            (0, slot as u32 * pool_rows, pool_across * tile, pool_rows, pool),
-            (2 * sx * tiles, sy * tiles, 2 * tiles, tiles, grid),
-        ]
+        regions(self.file.as_deref(), p.at, p.lengths, slot, self.size, self.cells_per_slot)
     }
 
     /// The `MAX_PAGES` pages nearest the eyes into the slots (those already in kept), once an eye has moved an
-    /// eighth of the smallest page's ground; instances on a page that came in or went out retagged. Whether any page
-    /// moved.
-    pub fn update(&mut self, world: &mut World, render: &World, queue: &wgpu::Queue, eyes: &[glam::Vec3]) -> bool {
+    /// eighth of the smallest page's ground: the pages going out retagged lit live at once, those coming in read off
+    /// disk on a thread and put in as they arrive (a frame never waits on the disk); while any are still on their
+    /// way, the slots are not chosen again. Whether any page moved.
+    pub fn update(&mut self, world: &mut World, render: &World, device: &wgpu::Device, queue: &wgpu::Queue, eyes: &[glam::Vec3]) -> bool {
+        let mut moved_any = self.put_in_arrived(world, render, device, queue);
+        if self.reading.is_some() || !self.arrived.is_empty() || eyes.is_empty() {
+            return moved_any;
+        }
         let rejudge = self.pages.iter().map(|p| (p.bounds[2] - p.bounds[0]).min(p.bounds[3] - p.bounds[1])).fold(f32::INFINITY, f32::min).max(1.0) / 8.0;
         let moved = eyes.len() != self.judged.len() || eyes.iter().zip(&self.judged).any(|(a, b)| a.distance(*b) > rejudge);
-        if !moved || eyes.is_empty() {
-            return false;
+        if !moved {
+            return moved_any;
         }
         self.judged = eyes.to_vec();
         let near = |b: &[f32; 4]| eyes.iter().map(|e| glam::Vec2::new(e.x.clamp(b[0], b[2]), e.y.clamp(b[1], b[3])).distance(e.truncate())).fold(f32::INFINITY, f32::min);
         let mut order: Vec<usize> = (0..self.pages.len()).collect();
         order.sort_by(|&a, &b| near(&self.pages[a].bounds).total_cmp(&near(&self.pages[b].bounds)));
         let wanted: Vec<usize> = order.into_iter().take(self.slot_page.len()).collect();
-        let incoming: Vec<usize> = wanted.iter().copied().filter(|&p| self.page_slot[p].is_none()).collect();
-        if incoming.is_empty() {
-            return false;
-        }
-        let Some(images) = render.get_resource::<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>() else { return false };
-        let (Some(atlas), Some(pool), Some(grid)) = (images.get(&self.atlas), images.get(&self.pool), images.get(&self.grid)) else { return false };
-        let textures = [atlas.texture.clone(), pool.texture.clone(), grid.texture.clone()];
+        let incoming: Vec<usize> = wanted.iter().copied().filter(|&p| !self.slot_page.contains(&Some(p))).collect();
+        let mut reads = Vec::new();
         for page in incoming {
             let slot = (0..self.slot_page.len()).find(|&s| self.slot_page[s].is_none_or(|p| !wanted.contains(&p))).expect("a slot not wanted");
             if let Some(out) = self.slot_page[slot].take() {
@@ -229,16 +233,67 @@ impl PageStreamer {
                     }
                 }
             }
-            for (k, (texture, (x, y, w, h, bytes))) in textures.iter().zip(self.regions(page, slot)).enumerate() {
-                let block = k == 0 && self.bc6h;
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-                    &bytes,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(if block { w / 4 * 16 } else { w * 4 }), rows_per_image: Some(if block { h / 4 } else { h }) },
-                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            self.slot_page[slot] = Some(page);
+            reads.push((page, slot, self.pages[page].at, self.pages[page].lengths));
+            moved_any = true;
+        }
+        if !reads.is_empty() {
+            let (send, receive) = std::sync::mpsc::channel();
+            let (file, size, cells, bc6h, device) = (self.file.clone(), self.size, self.cells_per_slot, self.bc6h, device.clone());
+            std::thread::spawn(move || {
+                for (page, slot, at, lengths) in reads {
+                    let mut k = 0;
+                    let staged = regions(file.as_deref(), at, lengths, slot, size, cells).map(|part| {
+                        k += 1;
+                        stage(&device, part, k == 1 && bc6h)
+                    });
+                    if send.send((page, slot, staged)).is_err() {
+                        return;
+                    }
+                }
+            });
+            self.reading = Some(receive);
+        }
+        moved_any
+    }
+
+    /// The pages read off disk, into their slots (unless the slot has been given another page) up to `upload_piece`
+    /// bytes a frame, their instances retagged; done reading once the thread has sent its last.
+    fn put_in_arrived(&mut self, world: &mut World, render: &World, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if let Some(receive) = &self.reading {
+            loop {
+                match receive.try_recv() {
+                    Ok(one) => self.arrived.push_back(one),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.reading = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if self.arrived.is_empty() {
+            return false;
+        }
+        let Some(images) = render.get_resource::<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>() else { return false };
+        let (Some(atlas), Some(pool), Some(grid)) = (images.get(&self.atlas), images.get(&self.pool), images.get(&self.grid)) else { return false };
+        let textures = [atlas.texture.clone(), pool.texture.clone(), grid.texture.clone()];
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("usdcam page stream") });
+        let mut put = 0;
+
+        while put < self.upload_piece {
+            let Some((page, slot, parts)) = self.arrived.pop_front() else { break };
+            if self.slot_page[slot] != Some(page) {
+                continue;
+            }
+            put += parts.iter().map(|part| part.buffer.size() as usize).sum::<usize>();
+            for (texture, part) in textures.iter().zip(&parts) {
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo { buffer: &part.buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(part.row_bytes), rows_per_image: Some(part.rows) } },
+                    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: part.x, y: part.y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: part.w, height: part.h, depth_or_array_layers: 1 },
                 );
             }
-            self.slot_page[slot] = Some(page);
             self.page_slot[page] = Some(slot);
             for &(e, rest) in &self.pages[page].instances {
                 if let Ok(mut entity) = world.get_entity_mut(e) {
@@ -246,30 +301,77 @@ impl PageStreamer {
                 }
             }
         }
+        queue.submit([encoder.finish()]);
         true
     }
 }
 
-impl PageStreamer {
-    /// A page's light, grid and pool, read from the pages file (empty when it cannot be read: the page goes dark, it
-    /// does not stop the camera).
-    fn read(&self, p: &Page) -> [Vec<u8>; 3] {
-        use std::io::{Read, Seek};
-        let read = || -> std::io::Result<[Vec<u8>; 3]> {
-            let mut input = self.file.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
-            input.seek(std::io::SeekFrom::Start(p.at))?;
-            let mut out = [Vec::new(), Vec::new(), Vec::new()];
-            for (bytes, &length) in out.iter_mut().zip(&p.lengths) {
-                bytes.resize(length as usize, 0);
-                input.read_exact(bytes)?;
-            }
-            Ok(out)
-        };
-        read().unwrap_or_else(|error| {
-            tracing::warn!(%error, "a streamed bake page could not be read");
-            [Vec::new(), Vec::new(), Vec::new()]
-        })
+/// A region's bytes into a new mapped buffer, each row padded to wgpu's copy alignment (BC6H rows are rows of blocks).
+fn stage(device: &wgpu::Device, (x, y, w, h, bytes): Region, block: bool) -> Staged {
+    let (row, rows) = if block { (w / 4 * 16, h / 4) } else { (w * 4, h) };
+    let row_bytes = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("usdcam page"), size: u64::from(row_bytes * rows.max(1)), usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
+    if let Ok(mut mapped) = buffer.slice(..).get_mapped_range_mut() {
+        for r in 0..rows as usize {
+            let from = &bytes[(r * row as usize).min(bytes.len())..((r + 1) * row as usize).min(bytes.len())];
+            mapped.slice(r * row_bytes as usize..r * row_bytes as usize + from.len()).copy_from_slice(from);
+        }
     }
+    buffer.unmap();
+    Staged { x, y, w, h, buffer, row_bytes, rows }
+}
+
+/// Where a page (its bytes `lengths` long from `at` in the pages file) goes into `slot` in the atlas, the pool and
+/// the grid; read off disk (empty when it cannot be read: the page goes dark, it does not stop the camera).
+fn regions(file: Option<&std::fs::File>, at: u64, lengths: [u64; 3], slot: usize, size: u32, cells_per_slot: u32) -> [Region; 3] {
+    let [light, mut grid, mut pool] = read_page(file, at, lengths).unwrap_or_else(|error| {
+        tracing::warn!(%error, "a streamed bake page could not be read");
+        [Vec::new(), Vec::new(), Vec::new()]
+    });
+    let (sx, sy) = (slot as u32 % ACROSS, slot as u32 / ACROSS);
+    let tile = crate::world::SLOT_TILE;
+    let pool_across = crate::world::SLOT_POOL_ACROSS;
+    // The page's cell numbers, offset to its slot's cells (stored plus one, 0 none).
+    let first = slot as u32 * cells_per_slot;
+    for entry in grid.chunks_exact_mut(4) {
+        let cell = u16::from_le_bytes([entry[0], entry[1]]);
+        if cell != 0 {
+            entry[..2].copy_from_slice(&((u32::from(cell) + first) as u16).to_le_bytes());
+        }
+    }
+    let tiles = size / tile;
+    let pool_rows = cells_per_slot / pool_across * tile;
+    pool.resize((pool_across * tile * pool_rows * 4) as usize, 0);
+    [
+        (sx * size, sy * size, size, size, light),
+        (0, slot as u32 * pool_rows, pool_across * tile, pool_rows, pool),
+        (2 * sx * tiles, sy * tiles, 2 * tiles, tiles, grid),
+    ]
+}
+
+/// A page's light, grid and pool from the pages file, read at their offsets (threads share the one handle).
+fn read_page(file: Option<&std::fs::File>, at: u64, lengths: [u64; 3]) -> std::io::Result<[Vec<u8>; 3]> {
+    let file = file.ok_or(std::io::ErrorKind::NotFound)?;
+    let mut out = [Vec::new(), Vec::new(), Vec::new()];
+    let mut offset = at;
+    for (bytes, &length) in out.iter_mut().zip(&lengths) {
+        bytes.resize(length as usize, 0);
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset)?;
+        #[cfg(windows)]
+        {
+            let mut done = 0;
+            while done < bytes.len() {
+                let n = std::os::windows::fs::FileExt::seek_read(file, &mut bytes[done..], offset + done as u64)?;
+                if n == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                done += n;
+            }
+        }
+        offset += length;
+    }
+    Ok(out)
 }
 
 /// Writes `bytes` (rows `w` texels wide; BC6H rows of blocks for a block-compressed image) into `image` at `x`, `y`.
