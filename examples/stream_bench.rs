@@ -44,6 +44,7 @@ fn main() -> Result<(), String> {
     let mut lens = Lens {
         pinhole: Pinhole { width: 1920, height: 1080, fx: 919.2276, fy: 919.1364, cx: 969.6527, cy: 549.2398 },
         distortion: vec![-0.032877057790756226, 0.035838861018419266, 0.00036155316047370434, 0.0004377869772724807, -0.012687630951404572],
+        model: Default::default(),
     };
     if std::env::var("PINHOLE").is_ok_and(|v| !v.is_empty()) {
         lens.distortion.clear();

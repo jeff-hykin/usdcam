@@ -86,6 +86,7 @@ fn a_distorted_lens_bends_straight_lines() {
     let barrel = Lens {
         pinhole,
         distortion: vec![-0.3, 0.08, 0.0, 0.0, 0.0],
+        model: Default::default(),
     };
     let pose = front();
     let plain = Camera::new(&stage, straight.clone(), Look::default()).unwrap().render_depth(&pose).unwrap();
@@ -121,6 +122,7 @@ fn two_views_in_one_submit_match_their_own_renders() {
     let side_lens = Lens {
         pinhole: Pinhole { width: 200, height: 100, fx: 150.0, fy: 150.0, cx: 97.0, cy: 52.0 },
         distortion: vec![-0.2, 0.05, 0.001, 0.0, 0.0],
+        model: Default::default(),
     };
     let front_pose = front();
     let side_pose = Pose::look_at([6.0, -1.0, 1.0], [0.0, 0.0, 0.4], [0.0, 0.0, 1.0]);

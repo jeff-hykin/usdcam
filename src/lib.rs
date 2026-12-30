@@ -49,7 +49,7 @@ mod still_shadow;
 pub mod splat;
 mod world;
 
-pub use lens::{Lens, Pinhole};
+pub use lens::{DistortionModel, Lens, Pinhole};
 pub use look::{Bake, Headlight, Look, Memory, ToneMap};
 pub use lut::Agx;
 pub use render::Format;

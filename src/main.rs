@@ -120,6 +120,8 @@ struct CameraInfo {
     k: serde_json::Value,
     #[serde(alias = "d", rename = "D", default)]
     d: Vec<f64>,
+    #[serde(default)]
+    distortion_model: String,
 }
 
 impl Setup {
@@ -147,6 +149,7 @@ impl Setup {
                     cy,
                 },
                 distortion: info.d,
+                model: usdcam::lens::DistortionModel::from_ros(&info.distortion_model),
             });
         }
         let pinhole = match self.intrinsics {
@@ -167,6 +170,7 @@ impl Setup {
         Ok(Lens {
             pinhole,
             distortion,
+            model: Default::default(),
         })
     }
 

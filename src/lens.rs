@@ -75,13 +75,41 @@ impl Pinhole {
     }
 }
 
-/// A real lens: a pinhole and OpenCV's distortion coefficients (k1, k2, p1, p2, k3, k4, k5, k6), as ROS's `plumb_bob` (5) and `rational_polynomial` (8) give them. Missing ones are 0; none at all is an ideal pinhole.
+/// A real lens: a pinhole and its distortion coefficients in `model`'s order. Missing ones are 0; none at all (with
+/// the standard model) is an ideal pinhole.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Lens {
     #[serde(flatten)]
     pub pinhole: Pinhole,
     #[serde(default)]
     pub distortion: Vec<f64>,
+    #[serde(default)]
+    pub model: DistortionModel,
+}
+
+/// The model a lens's distortion coefficients are for, as ROS's CameraInfo names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistortionModel {
+    /// OpenCV's standard model (k1, k2, p1, p2, k3, k4, k5, k6): ROS's `plumb_bob` (5) and `rational_polynomial` (8).
+    #[default]
+    #[serde(alias = "plumb_bob", alias = "rational_polynomial")]
+    Standard,
+    /// OpenCV's fisheye model (k1, k2, k3, k4: the angle off the axis, θ(1 + k1θ² + k2θ⁴ + k3θ⁶ + k4θ⁸), is the
+    /// distance from the center): ROS's `equidistant`, Kannala-Brandt. Drawn through a pinhole, so up to ~150° across
+    /// (`MAX_GROWTH`); wider, its edge is left black.
+    #[serde(alias = "equidistant", alias = "kannala_brandt")]
+    Fisheye,
+}
+
+impl DistortionModel {
+    /// The model ROS's CameraInfo `distortion_model` names (the standard one for any other).
+    pub fn from_ros(name: &str) -> DistortionModel {
+        match name {
+            "equidistant" | "fisheye" | "kannala_brandt" => DistortionModel::Fisheye,
+            _ => DistortionModel::Standard,
+        }
+    }
 }
 
 impl Lens {
@@ -89,6 +117,7 @@ impl Lens {
         Lens {
             pinhole,
             distortion: Vec::new(),
+            model: DistortionModel::Standard,
         }
     }
 
@@ -97,7 +126,7 @@ impl Lens {
     }
 
     pub fn distorted(&self) -> bool {
-        self.distortion.iter().any(|&k| k != 0.0)
+        self.model == DistortionModel::Fisheye || self.distortion.iter().any(|&k| k != 0.0)
     }
 
     fn coefficient(&self, i: usize) -> f64 {
@@ -111,6 +140,9 @@ impl Lens {
             (u - f64::from(p.cx)) / f64::from(p.fx),
             (v - f64::from(p.cy)) / f64::from(p.fy),
         );
+        if self.model == DistortionModel::Fisheye {
+            return self.undistort_fisheye(xd, yd);
+        }
         let [k1, k2, p1, p2, k3, k4, k5, k6] = std::array::from_fn(|i| self.coefficient(i));
         let (mut x, mut y) = (xd, yd);
         for _ in 0..20 {
@@ -122,6 +154,27 @@ impl Lens {
             y = (yd - dy) * inverse;
         }
         (x, y)
+    }
+
+    /// `undistort` for the fisheye model: the angle off the axis whose distorted radius is (xd, yd)'s (Newton, as
+    /// OpenCV's fisheye::undistortPoints), then its pinhole point (tan θ along the same direction). Past 90° there is
+    /// none: such a pixel's point goes to the pinhole's edge.
+    fn undistort_fisheye(&self, xd: f64, yd: f64) -> (f64, f64) {
+        let [k1, k2, k3, k4] = std::array::from_fn(|i| self.coefficient(i));
+        let distorted = (xd * xd + yd * yd).sqrt();
+        if distorted < 1e-12 {
+            return (xd, yd);
+        }
+        let mut theta = distorted;
+        for _ in 0..20 {
+            let t2 = theta * theta;
+            let f = theta * (1.0 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4)))) - distorted;
+            let slope = 1.0 + t2 * (3.0 * k1 + t2 * (5.0 * k2 + t2 * (7.0 * k3 + t2 * 9.0 * k4)));
+            theta -= f / slope.max(1e-9);
+        }
+        let theta = theta.clamp(0.0, std::f64::consts::FRAC_PI_2 - 1e-6);
+        let scale = theta.tan() / distorted;
+        (xd * scale, yd * scale)
     }
 }
 
@@ -227,5 +280,30 @@ impl Remap {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+}
+
+#[cfg(test)]
+mod fisheye_tests {
+    use super::*;
+
+    #[test]
+    fn a_fisheye_pixel_sees_the_ray_its_angle_says() {
+        let (k1, k2, k3, k4) = (0.05, -0.01, 0.002, 0.0005);
+        let lens = Lens { pinhole: Pinhole { width: 800, height: 600, fx: 300.0, fy: 280.0, cx: 401.0, cy: 299.0 }, distortion: vec![k1, k2, k3, k4], model: DistortionModel::Fisheye };
+        for theta in [0.05f64, 0.4, 0.9, 1.3] {
+            for phi in [0.0f64, 1.0, 2.5, -2.0] {
+                let t2 = theta * theta;
+                let radius = theta * (1.0 + k1 * t2 + k2 * t2 * t2 + k3 * t2 * t2 * t2 + k4 * t2 * t2 * t2 * t2);
+                let (u, v) = (401.0 + 300.0 * radius * phi.cos(), 299.0 + 280.0 * radius * phi.sin());
+                let (x, y) = lens.undistort(u, v);
+                let (ex, ey) = (theta.tan() * phi.cos(), theta.tan() * phi.sin());
+                assert!((x - ex).abs() < 1e-6 * ex.abs().max(1.0) && (y - ey).abs() < 1e-6 * ey.abs().max(1.0), "θ {theta} φ {phi}: ({x}, {y}) vs ({ex}, {ey})");
+            }
+        }
+        // ROS's name for it.
+        assert_eq!(DistortionModel::from_ros("equidistant"), DistortionModel::Fisheye);
+        let parsed: Lens = serde_json::from_str(r#"{"width":8,"height":6,"fx":3,"fy":3,"cx":4,"cy":3,"distortion":[0.1],"model":"equidistant"}"#).unwrap();
+        assert_eq!(parsed.model, DistortionModel::Fisheye);
     }
 }
