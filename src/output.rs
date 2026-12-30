@@ -119,10 +119,13 @@ fn focused(at: vec2<f32>) -> vec3<f32> {
     if (own < 0.5) { return light_at(at); }
     var sum = vec3<f32>(0.0);
     var weight = 0.0;
-    let taps = 32;
+    // Taps enough to cover the circle (about one per two pixels of its area, 16 to 96), the spiral turned per pixel so
+    // a large blur shows no fixed pattern of dots.
+    let taps = clamp(i32(0.4 * own * own), 16, 96);
+    let turn = fract(sin(dot(at, vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
     for (var k = 0; k < taps; k++) {
         let r = sqrt((f32(k) + 0.5) / f32(taps)) * 0.5 * own;
-        let a = f32(k) * 2.39996323;
+        let a = f32(k) * 2.39996323 + turn;
         let q = at + r * vec2<f32>(cos(a), sin(a));
         let reach = 0.5 * blur_at(q);
         let w = select(0.0, 1.0, reach >= r || k == 0);
