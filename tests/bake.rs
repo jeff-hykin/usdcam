@@ -43,6 +43,7 @@ fn stage() -> (Scene, Lamp) {
         grade: Default::default(),
         bounds: (Vec3::splat(-10.), Vec3::splat(10.)),
         splats: Vec::new(),
+        semantics: Default::default(),
     };
     (scene, lamp)
 }

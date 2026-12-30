@@ -406,6 +406,188 @@ pub struct Scene {
     pub shadowless: std::collections::HashSet<String>,
     /// Gaussian splat clouds: `ParticleField3DGaussianSplat` prims, and prims whose `usdcam:splats` names a 3DGS .ply.
     pub splats: Vec<crate::splat::SplatCloud>,
+    /// The objects and classes a camera's segmentation names (`Depth::objects`, `Depth::classes`).
+    pub semantics: Semantics,
+}
+
+/// What segmentation names. An object is a prim and every gprim below it: the nearest prim above a gprim (or itself)
+/// with a class label (UsdSemantics' `semantics:labels:class`, or Isaac Sim's older `semantic:Semantics`), else
+/// the nearest of `kind` component (below the topmost prim, which a stage may mark one too), else the outermost
+/// below the stage's root named as a thing and its number (`car_obj0272`, `trash_can_12`: `name_class`), else the
+/// gprim itself. Its class is its label, else the name without the number (`car`): a guess from the name, which a
+/// label always overrides.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Semantics {
+    /// Each object (its id less one): its prim's path and its class (the class id less one), None for none.
+    pub objects: Vec<(String, Option<u32>)>,
+    /// Each class's name (its id less one).
+    pub classes: Vec<String>,
+    /// Each gprim's object id, by the gprim's path.
+    pub object_of: HashMap<String, u32>,
+}
+
+impl Semantics {
+    /// The object a gprim belongs to (0 for none).
+    pub fn object(&self, gprim: &str) -> u32 {
+        self.object_of.get(gprim).copied().unwrap_or(0)
+    }
+
+    /// An object's class id (0 for none or no object).
+    pub fn class_of(&self, object: u32) -> u32 {
+        object.checked_sub(1).and_then(|i| self.objects.get(i as usize)).and_then(|o| o.1).map_or(0, |c| c + 1)
+    }
+
+    /// An object's prim path.
+    pub fn prim(&self, object: u32) -> Option<&str> {
+        object.checked_sub(1).and_then(|i| self.objects.get(i as usize)).map(|o| o.0.as_str())
+    }
+
+    /// A class's name.
+    pub fn class_name(&self, class: u32) -> Option<&str> {
+        class.checked_sub(1).and_then(|i| self.classes.get(i as usize)).map(String::as_str)
+    }
+    /// `other`'s objects and classes taken in (a large map's next region): an object or class already here keeps its id.
+    pub(crate) fn merge(&mut self, other: Semantics) {
+        let class: Vec<u32> = other
+            .classes
+            .into_iter()
+            .map(|c| match self.classes.iter().position(|k| *k == c) {
+                Some(i) => i as u32,
+                None => {
+                    self.classes.push(c);
+                    self.classes.len() as u32 - 1
+                }
+            })
+            .collect();
+        let mut known: HashMap<String, u32> = self.objects.iter().enumerate().map(|(i, o)| (o.0.clone(), i as u32 + 1)).collect();
+        let object: Vec<u32> = other
+            .objects
+            .into_iter()
+            .map(|(prim, c)| {
+                *known.entry(prim.clone()).or_insert_with(|| {
+                    self.objects.push((prim, c.map(|c| class[c as usize])));
+                    self.objects.len() as u32
+                })
+            })
+            .collect();
+        for (gprim, id) in other.object_of {
+            self.object_of.insert(gprim, object[id as usize - 1]);
+        }
+    }
+}
+
+/// A prim's class label (UsdSemantics `semantics:labels:class`, or Isaac Sim's `semantic:Semantics` of type class).
+fn class_label(prim: &usd::Prim) -> Option<String> {
+    let labels = prim.attribute("semantics:labels:class");
+    if let Ok(Some(v)) = labels.get::<Vec<tf::Token>>() {
+        if let Some(first) = v.first() {
+            return Some(first.as_str().to_string());
+        }
+    }
+    if let Ok(Some(v)) = labels.get::<Vec<String>>() {
+        if let Some(first) = v.first() {
+            return Some(first.clone());
+        }
+    }
+    if token(prim, "semantic:Semantics:params:semanticType").is_some_and(|t| t == "class") {
+        return token(prim, "semantic:Semantics:params:semanticData").filter(|d| !d.is_empty());
+    }
+    None
+}
+
+/// A thing's name without its number (`car_obj0272` -> `car`, `trash_can_12` -> `trash_can`): letters (and
+/// underscores) then `_obj` or `_` and a number; None for any other name (`k4892758145`, `ceiling8_003`, `pillar0`).
+pub(crate) fn name_class(name: &str) -> Option<String> {
+    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if stem.len() == name.len() {
+        return None;
+    }
+    let stem = stem.strip_suffix("_obj").or_else(|| stem.strip_suffix('_'))?;
+    let letters = stem.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    (letters >= 2 && stem.chars().all(|c| c.is_ascii_alphabetic() || c == '_')).then(|| stem.to_string())
+}
+
+#[cfg(test)]
+mod name_class_tests {
+    use super::name_class;
+
+    #[test]
+    fn only_a_word_and_its_number_names_a_class() {
+        assert_eq!(name_class("car_obj0272").as_deref(), Some("car"));
+        assert_eq!(name_class("street_lamp_obj0021").as_deref(), Some("street_lamp"));
+        assert_eq!(name_class("trash_can_12").as_deref(), Some("trash_can"));
+        for name in ["k4892758145", "kcd12398454", "l00001", "ceiling8_003_014", "pillar0", "dimpi5_loop", "Body"] {
+            assert_eq!(name_class(name), None, "{name}");
+        }
+    }
+}
+
+/// What an ancestor says of the objects below it (read once per prim).
+#[derive(Clone)]
+struct Ancestor {
+    label: Option<String>,
+    component: bool,
+}
+
+/// The objects found so far, and what each prim above a gprim says (`Semantics`).
+#[derive(Default)]
+struct Objects {
+    semantics: Semantics,
+    roots: HashMap<String, u32>,
+    ancestors: HashMap<String, Ancestor>,
+}
+
+impl Objects {
+    /// The object `prim` (a gprim) belongs to, found and named the first time.
+    fn of(&mut self, prim: &usd::Prim) -> u32 {
+        let path = prim.path().to_string();
+        if let Some(&id) = self.semantics.object_of.get(&path) {
+            return id;
+        }
+        let mut chain = vec![prim.clone()];
+        let mut at = prim.parent();
+        while let Some(here) = at {
+            if here.path().to_string() == "/" {
+                break;
+            }
+            at = here.parent();
+            chain.push(here);
+        }
+        let mut said = Vec::with_capacity(chain.len());
+        for p in &chain {
+            let key = p.path().to_string();
+            let a = self.ancestors.entry(key.clone()).or_insert_with(|| Ancestor { label: class_label(p), component: p.is_component().unwrap_or(false) }).clone();
+            said.push((key, a));
+        }
+        let name = |key: &str| key.rsplit('/').next().unwrap_or(key).to_string();
+        let (root, class) = if let Some((key, a)) = said.iter().find(|(_, a)| a.label.is_some()) {
+            (key.clone(), a.label.clone())
+        } else if let Some((key, _)) = said.iter().take(said.len().saturating_sub(1)).find(|(_, a)| a.component) {
+            (key.clone(), name_class(&name(key)))
+        } else if let Some((key, class)) = said.iter().rev().skip(1).find_map(|(key, _)| name_class(&name(key)).map(|c| (key, c))) {
+            (key.clone(), Some(class))
+        } else {
+            (path.clone(), None)
+        };
+        let id = match self.roots.get(&root) {
+            Some(&id) => id,
+            None => {
+                let class = class.map(|c| match self.semantics.classes.iter().position(|k| *k == c) {
+                    Some(i) => i as u32,
+                    None => {
+                        self.semantics.classes.push(c);
+                        self.semantics.classes.len() as u32 - 1
+                    }
+                });
+                self.semantics.objects.push((root.clone(), class));
+                let id = self.semantics.objects.len() as u32;
+                self.roots.insert(root, id);
+                id
+            }
+        };
+        self.semantics.object_of.insert(path, id);
+        id
+    }
 }
 
 /// A float3 attribute, or its half twin when the float one is empty (the ParticleField schemas author one of each pair).
@@ -537,6 +719,7 @@ impl Scene {
                 transform: glam::Mat4::IDENTITY,
                 file: Some(path.to_string()),
             }],
+            semantics: Default::default(),
         })
     }
 }
@@ -1528,6 +1711,8 @@ struct Context<'a, 'w> {
     materials: &'a mut Materials<'w>,
     bodies: &'a mut HashMap<String, Option<(usize, bool, DMat4)>>,
     hidden: &'a mut HashMap<sdf::Path, bool>,
+    /// For a gprim of another lod level's model, read from its own file: the stage's lod prim, whose object it is of.
+    outer: Option<&'a usd::Prim>,
 }
 
 /// The gprims read so far: each distinct geometry once, and where each gprim places it.
@@ -1537,6 +1722,7 @@ struct Gather {
     meshes: Vec<Mesh>,
     placements: Vec<Placement>,
     shadowless: std::collections::HashSet<String>,
+    objects: Objects,
 }
 
 impl Gather {
@@ -1635,6 +1821,7 @@ impl Gather {
             }
             at = here.parent();
         }
+        self.objects.of(cx.outer.unwrap_or(prim));
         self.placements.push(Placement {
             mesh,
             material,
@@ -2072,6 +2259,7 @@ pub(crate) fn load_portion(
                 materials: &mut materials,
                 bodies: &mut bodies,
                 hidden: &mut hidden,
+                outer: None,
             },
         )?;
     }
@@ -2177,6 +2365,7 @@ pub(crate) fn load_portion(
                         materials: &mut model_materials,
                         bodies: &mut model_bodies,
                         hidden: &mut model_hidden,
+                        outer: Some(&root),
                     },
                 )?;
             }
@@ -2208,6 +2397,7 @@ pub(crate) fn load_portion(
         .map(|(_, selected, names)| names.iter().position(|n| n == selected).unwrap_or(0) as u8)
         .collect();
     let shadowless = std::mem::take(&mut gather.shadowless);
+    let semantics = std::mem::take(&mut gather.objects.semantics);
     let (parts, meshes, placements, mut lods) = gather.finish(&authored, &mut low, &mut high);
     // A lod prim's authored extentsHint sizes it in place of its own geometry: the parts of one model on bodies of
     // their own (a walker's limbs) that each hint the whole model's extent change level together.
@@ -2324,6 +2514,7 @@ pub(crate) fn load_portion(
             grade,
             bounds: (low, high),
             splats,
+            semantics,
         },
         layers,
         exposure,
@@ -2395,6 +2586,7 @@ impl Merged {
         scene.bounds = (scene.bounds.0.min(region.bounds.0), scene.bounds.1.max(region.bounds.1));
         scene.shadowless.extend(region.shadowless);
         scene.splats.append(&mut region.splats);
+        scene.semantics.merge(std::mem::take(&mut region.semantics));
     }
 
     pub fn finish(self) -> Scene {

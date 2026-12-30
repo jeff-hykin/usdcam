@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placement, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM13";
+const MAGIC: &[u8; 8] = b"USDCAM15";
 
 /// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another. It holds a few stages' scenes
 /// and bakes (a street's bake is about 3.5 GB): under one bake, each stage written evicts the last one's, and every
@@ -71,6 +71,9 @@ struct Header {
     splats: Vec<(usize, u32, [f32; 16], Option<String>)>,
     /// `Scene::shadowless`.
     shadowless: Vec<String>,
+    /// `Scene::semantics`.
+    #[serde(default)]
+    semantics: scene::Semantics,
     /// The exposure a large map's region was read with (`scene::load_portion`); None for a whole stage.
     #[serde(default)]
     exposure: Option<f32>,
@@ -194,6 +197,7 @@ fn read_full(file: &Path) -> Option<(Scene, Vec<String>, Option<f32>)> {
         grade: header.grade,
         bounds: (header.bounds.0.into(), header.bounds.1.into()),
         splats,
+        semantics: header.semantics,
     };
     Some((scene, layers, header.exposure))
 }
@@ -231,6 +235,7 @@ fn write_full(file: &Path, scene: &Scene, layers: &[String], exposure: Option<f3
             .collect::<Option<_>>()
             .ok_or("a layer has no file to stamp")?,
         shadowless: scene.shadowless.iter().cloned().collect(),
+        semantics: scene.semantics.clone(),
         exposure,
         materials: scene.materials.clone(),
         parts: indexed

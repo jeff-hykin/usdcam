@@ -21,40 +21,43 @@ use crate::lens::Pinhole;
 use crate::scene::{Scene, Vertex};
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const OUT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+const OUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 const SHADER: &str = r#"
 struct Frame { view_proj: mat4x4<f32>, eye: vec4<f32>, forward: vec4<f32> };
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var<uniform> id: vec4<f32>;
 
-struct VOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32> };
+struct VOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) @interpolate(flat) object: f32 };
 
-struct IOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) @interpolate(flat) id: f32 };
+struct IOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) @interpolate(flat) id: f32, @location(2) @interpolate(flat) object: f32 };
 
-@vertex fn vs(@location(0) position: vec3<f32>) -> VOut {
+// A part's vertex: its position and (w) the object it is of.
+@vertex fn vs(@location(0) position: vec4<f32>) -> VOut {
     var o: VOut;
-    o.clip = frame.view_proj * vec4<f32>(position, 1.0);
-    o.world = position;
+    o.clip = frame.view_proj * vec4<f32>(position.xyz, 1.0);
+    o.world = position.xyz;
+    o.object = position.w;
     return o;
 }
 
-@fragment fn fs(v: VOut) -> @location(0) vec2<f32> {
-    return vec2<f32>(dot(v.world - frame.eye.xyz, frame.forward.xyz), id.x);
+@fragment fn fs(v: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(dot(v.world - frame.eye.xyz, frame.forward.xyz), id.x, v.object, 0.0);
 }
 
 // A placed mesh: its instance's frame and its own id, whatever draw it is batched in.
-@vertex fn vs_placed(@location(0) position: vec3<f32>, @location(1) c0: vec4<f32>, @location(2) c1: vec4<f32>, @location(3) c2: vec4<f32>, @location(4) c3: vec4<f32>, @location(5) placed_id: f32) -> IOut {
+@vertex fn vs_placed(@location(0) position: vec3<f32>, @location(1) c0: vec4<f32>, @location(2) c1: vec4<f32>, @location(3) c2: vec4<f32>, @location(4) c3: vec4<f32>, @location(5) placed_id: f32, @location(6) placed_object: f32) -> IOut {
     var o: IOut;
     let world = mat4x4<f32>(c0, c1, c2, c3) * vec4<f32>(position, 1.0);
     o.clip = frame.view_proj * world;
     o.world = world.xyz;
     o.id = placed_id;
+    o.object = placed_object;
     return o;
 }
 
-@fragment fn fs_placed(v: IOut) -> @location(0) vec2<f32> {
-    return vec2<f32>(dot(v.world - frame.eye.xyz, frame.forward.xyz), v.id);
+@fragment fn fs_placed(v: IOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(dot(v.world - frame.eye.xyz, frame.forward.xyz), v.id, v.object, 0.0);
 }
 "#;
 
@@ -72,12 +75,13 @@ struct Draw {
     offset: u32,
 }
 
-/// A placement as the probe draws it: its frame (columns) and its body + 1.
+/// A placement as the probe draws it: its frame (columns), its body + 1 and its object (`Semantics`).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct PlacedInstance {
     model: [[f32; 4]; 4],
     id: f32,
+    object: f32,
 }
 
 /// One shared mesh drawn at each of its placements (instances `instances` of the placed buffer).
@@ -153,8 +157,9 @@ impl Probe {
             let id = part.body.map_or(0.0, |b| b as f32 + 1.0);
             let at = index * align as usize;
             ids[at..at + 4].copy_from_slice(&id.to_le_bytes());
-            let positions: Vec<[f32; 3]> =
-                part.vertices.iter().map(|v: &Vertex| v.position).collect();
+            // Each vertex's object, from the gprims the part's vertices came from, in order.
+            let objects = part.prims.iter().flat_map(|(prim, count)| std::iter::repeat_n(scene.semantics.object(prim) as f32, *count as usize)).chain(std::iter::repeat(0.0));
+            let positions: Vec<[f32; 4]> = part.vertices.iter().zip(objects).map(|(v, o): (&Vertex, f32)| [v.position[0], v.position[1], v.position[2], o]).collect();
             draws.push(Draw {
                 buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("probe part"),
@@ -175,6 +180,7 @@ impl Probe {
             by_mesh[p.mesh].push(PlacedInstance {
                 model: p.transform.to_cols_array_2d(),
                 id: p.body.map_or(0.0, |b| b as f32 + 1.0),
+                object: scene.semantics.object(&p.prim) as f32,
             });
         }
         let mut instances = Vec::new();
@@ -262,6 +268,11 @@ impl Probe {
             bind_group_layouts: &[Some(&frame_layout), Some(&ids_layout)],
             immediate_size: 0,
         });
+        let part_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 4]>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+        };
         let positions_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<[f32; 3]>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -270,7 +281,7 @@ impl Probe {
         let placed_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<PlacedInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32],
+            attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32, 6 => Float32],
         };
         let make = |vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -308,7 +319,7 @@ impl Probe {
                 cache: None,
             })
         };
-        let pipeline = make("vs", "fs", &[Some(positions_layout.clone())]);
+        let pipeline = make("vs", "fs", &[Some(part_layout)]);
         let placed_pipeline = make("vs_placed", "fs_placed", &[Some(positions_layout), Some(placed_layout)]);
         let size = wgpu::Extent3d {
             width,
@@ -334,7 +345,7 @@ impl Probe {
         let out_view = out.create_view(&Default::default());
         let depth =
             target(DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
-        let row = (width * 8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        let row = (width * 16).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("probe readback"),
@@ -365,8 +376,9 @@ impl Probe {
         })
     }
 
-    /// Depth and body per pixel (rows top down) from `eye` with optical axes `optical` (x right, y down, z forward).
-    pub fn render(&mut self, eye: Vec3, optical: Mat3) -> Result<(Vec<f32>, Vec<u32>), String> {
+    /// Depth, body and object (`Semantics`) per pixel (rows top down) from `eye` with optical axes `optical` (x
+    /// right, y down, z forward).
+    pub fn render(&mut self, eye: Vec3, optical: Mat3) -> Result<(Vec<f32>, Vec<u32>, Vec<u32>), String> {
         let camera = Mat4::from_cols(
             optical.x_axis.extend(0.0),
             (-optical.y_axis).extend(0.0),
@@ -446,24 +458,22 @@ impl Probe {
             .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
             .map_err(|e| e.to_string())?;
         let count = (self.width * self.height) as usize;
-        let (mut depth, mut body) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        let (mut depth, mut body, mut object) = (Vec::with_capacity(count), Vec::with_capacity(count), Vec::with_capacity(count));
         {
             let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
             for line in data
                 .chunks_exact(self.row as usize)
                 .take(self.height as usize)
             {
-                for [d0, d1, d2, d3, b0, b1, b2, b3] in
-                    line.as_chunks::<8>().0.iter().take(self.width as usize)
-                {
-                    let d = f32::from_le_bytes([*d0, *d1, *d2, *d3]);
-                    let b = f32::from_le_bytes([*b0, *b1, *b2, *b3]);
+                for texel in line.as_chunks::<16>().0.iter().take(self.width as usize) {
+                    let [d, b, o, _]: [f32; 4] = bytemuck::cast(*texel);
                     depth.push(d);
                     body.push(b.round() as u32);
+                    object.push(o.round() as u32);
                 }
             }
         }
         self.readback.unmap();
-        Ok((depth, body))
+        Ok((depth, body, object))
     }
 }

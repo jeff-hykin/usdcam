@@ -1781,6 +1781,7 @@ mod tests {
             grade: Default::default(),
             bounds: (glam::Vec3::ZERO, glam::Vec3::ONE),
             splats: Vec::new(),
+            semantics: Default::default(),
         };
         let under = light_at(&scene, glam::Vec3::splat(0.05), true, glam::Vec3::new(0.0, 0.0, 0.0));
         let beside = light_at(&scene, glam::Vec3::splat(0.05), true, glam::Vec3::new(30.0, 0.0, 0.0));

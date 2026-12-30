@@ -210,7 +210,7 @@ fn two_prims_sharing_a_mesh_and_material_keep_their_own_ids() {
     let lens = Pinhole::from_fovy(320, 240, 50.0);
     let pose = Pose::look_at([-2.0, -6.0, 0.8], [-2.0, 0.0, 0.8], [0.0, 0.0, 1.0]);
     let mut probe = usdcam::probe::Probe::new(&scene, lens, 0.01).unwrap();
-    let (depth, ids) = probe.render(pose.eye, pose.optical).unwrap();
+    let (depth, ids, _) = probe.render(pose.eye, pose.optical).unwrap();
     let at = |x: f32| {
         let (u, v) = project(&lens, &pose, [x, -0.15, 0.8]);
         (v * 320 + u) as usize
@@ -266,4 +266,34 @@ fn a_wide_fisheyes_depth_is_distance_along_each_ray() {
     // The color image is drawn too, with no black edge where the lens sees the stage.
     let image = camera.render(&pose).unwrap();
     assert_eq!((image.width, image.height), (640, 480));
+}
+
+#[test]
+fn segmentation_names_each_object_and_its_class() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/semantics.usda");
+    let stage = Stage::open(path, &Look::default(), &Default::default()).unwrap();
+    let lens = Lens::from_fovy(640, 480, 60.0);
+    let pose = Pose::look_at([0.0, 0.0, 10.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let depth = Camera::new(&stage, lens.clone(), Look::default()).unwrap().render_depth(&pose).unwrap();
+    let at = |x: f32, y: f32| {
+        let local = pose.optical.transpose() * (usdcam::glam::Vec3::new(x, y, 0.0) - pose.eye);
+        let u = (lens.pinhole.cx + lens.pinhole.fx * local.x / local.z).round() as u32;
+        let v = (lens.pinhole.cy + lens.pinhole.fy * local.y / local.z).round() as u32;
+        let i = (v * depth.width + u) as usize;
+        (depth.objects[i], depth.classes[i])
+    };
+    let s = &stage.scene.semantics;
+    // The car's two boxes are one object, named by the prim above them, of class "car" (its name less its number).
+    let (body, roof) = (at(-3.0, 0.0), at(-2.0, 0.0));
+    assert_eq!(body, roof);
+    assert_eq!(s.prim(body.0), Some("/street/things/car_obj0001"));
+    assert_eq!(s.class_name(body.1), Some("car"));
+    // The label wins over the trunk's own name.
+    let tree = at(3.0, 0.0);
+    assert_eq!(s.prim(tree.0), Some("/street/things/plant"));
+    assert_eq!(s.class_name(tree.1), Some("tree"));
+    // The ground is an object of no class.
+    let ground = at(0.0, 5.0);
+    assert!(ground.0 != 0 && ground.0 != body.0 && ground.0 != tree.0, "{ground:?}");
+    assert_eq!(ground.1, 0);
 }

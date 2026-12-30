@@ -1,6 +1,7 @@
 //! A camera's three views of a stage, side by side for checking: `views <stage.usda> <poses.jsonl> <out dir> [frames]`.
 //! Per pose, `<n>_rgb.png`, `<n>_depth.png` (meters along the optical axis, near bright to far dark, nothing black) and
-//! `<n>_bodies.png` (which body each pixel shows, a color a body, nothing black). LENS: the lens as JSON
+//! `<n>_bodies.png`, `<n>_objects.png` and `<n>_classes.png` (which body, object and class each pixel shows, a
+//! color each, nothing black; the classes' colors are printed). LENS: the lens as JSON
 //! (`{"width":1920,...,"model":"equidistant"}`), else a 1280x720 pinhole 60° tall. DEPTH_FAR: the depth shown darkest,
 //! meters (30). LOOK: any of the look's fields as JSON, the rest their defaults.
 
@@ -43,9 +44,17 @@ fn main() -> Result<(), String> {
         let shade = |m: f32| if m <= 0.0 { [0, 0, 0] } else { turbo(1.0 - (m / far).clamp(0.0, 1.0)) };
         let pixels: Vec<u8> = depth.meters.iter().flat_map(|&m| shade(m)).collect();
         image::RgbImage::from_raw(w, h, pixels).ok_or("depth size")?.save(format!("{out}/{n:03}_depth.png")).map_err(|e| e.to_string())?;
-        let pixels: Vec<u8> = depth.bodies.iter().zip(&depth.meters).flat_map(|(&b, &m)| if m <= 0.0 { [0, 0, 0] } else { body_color(b) }).collect();
-        image::RgbImage::from_raw(w, h, pixels).ok_or("bodies size")?.save(format!("{out}/{n:03}_bodies.png")).map_err(|e| e.to_string())?;
+        for (name, ids) in [("bodies", &depth.bodies), ("objects", &depth.objects), ("classes", &depth.classes)] {
+            let pixels: Vec<u8> = ids.iter().zip(&depth.meters).flat_map(|(&b, &m)| if m <= 0.0 { [0, 0, 0] } else { body_color(b) }).collect();
+            image::RgbImage::from_raw(w, h, pixels).ok_or("ids size")?.save(format!("{out}/{n:03}_{name}.png")).map_err(|e| e.to_string())?;
+        }
     }
+    let semantics = &stage.scene.semantics;
+    for (id, name) in semantics.classes.iter().enumerate() {
+        let color = body_color(id as u32 + 1);
+        println!("class {} {name} rgb({},{},{})", id + 1, color[0], color[1], color[2]);
+    }
+    println!("{} objects", semantics.objects.len());
     println!("{} poses into {out}", poses.len());
     Ok(())
 }

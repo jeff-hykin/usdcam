@@ -573,6 +573,7 @@ mod tests {
             grade: Default::default(),
             bounds: (Vec3::splat(-10.), Vec3::splat(10.)),
             splats: Vec::new(),
+            semantics: Default::default(),
         };
         let occluders = crate::occluders::Occluders::new(&scene, &|_| true);
         let (shapes, placements) = occluders.parts();

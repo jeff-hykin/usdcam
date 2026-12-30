@@ -138,6 +138,10 @@ pub struct Depth {
     pub height: u32,
     pub meters: Vec<f32>,
     pub bodies: Vec<u32>,
+    /// Segmentation: each pixel's object and its class (0 for none, the splats' too), named by the stage's
+    /// `scene.semantics` (`scene::Semantics`).
+    pub objects: Vec<u32>,
+    pub classes: Vec<u32>,
 }
 
 impl Depth {
@@ -290,15 +294,16 @@ impl<'s> Camera<'s> {
                     .insert(probe::Probe::new(&self.stage.scene, drawn, self.look.near)?)
             }
         };
-        let (mut meters, bodies) = probe.render(pose.eye, pose.optical)?;
+        let (mut meters, bodies, mut objects) = probe.render(pose.eye, pose.optical)?;
         // Splats (which the probe does not draw): their depth where they are nearer than any mesh, as the stage's own (body 0).
         let drawn = self.remap.as_ref().map_or(self.lens.pinhole, |r| r.source);
         let mut bodies = bodies;
         if let Some(splats) = self.renderer.splat_depth(drawn, self.look.near, pose.eye, pose.optical)? {
-            for ((m, b), s) in meters.iter_mut().zip(bodies.iter_mut()).zip(splats) {
+            for (((m, b), o), s) in meters.iter_mut().zip(bodies.iter_mut()).zip(objects.iter_mut()).zip(splats) {
                 if s > 0.0 && (*m == 0.0 || s < *m) {
                     *m = s;
                     *b = 0;
+                    *o = 0;
                 }
             }
         }
@@ -306,16 +311,12 @@ impl<'s> Camera<'s> {
             ray_distance(&mut meters, drawn);
         }
         let p = self.lens.pinhole;
-        let (meters, bodies) = match &self.remap {
-            Some(remap) => (remap.nearest(&meters), remap.nearest(&bodies)),
-            None => (meters, bodies),
+        let (meters, bodies, objects) = match &self.remap {
+            Some(remap) => (remap.nearest(&meters), remap.nearest(&bodies), remap.nearest(&objects)),
+            None => (meters, bodies, objects),
         };
-        Ok(Depth {
-            width: p.width,
-            height: p.height,
-            meters,
-            bodies,
-        })
+        let classes = objects.iter().map(|&o| self.stage.scene.semantics.class_of(o)).collect();
+        Ok(Depth { width: p.width, height: p.height, meters, bodies, objects, classes })
     }
 }
 
@@ -325,18 +326,19 @@ impl Camera<'_> {
     fn render_depth_faces(&mut self, pose: &Pose) -> Result<Depth, String> {
         let Some(remap) = self.remap.clone() else { return Err("no remap".into()) };
         let (aw, ah) = (remap.source.width as usize, remap.source.height as usize);
-        let (mut meters, mut bodies) = (vec![0.0f32; aw * ah], vec![0u32; aw * ah]);
+        let (mut meters, mut bodies, mut objects) = (vec![0.0f32; aw * ah], vec![0u32; aw * ah], vec![0u32; aw * ah]);
         if self.face_probes.len() != remap.faces.len() {
             self.face_probes = remap.faces.iter().map(|f| probe::Probe::new(&self.stage.scene, f.pinhole, self.look.near)).collect::<Result<_, _>>()?;
         }
         for (face, probe) in remap.faces.iter().zip(&mut self.face_probes) {
             let optical = pose.optical * face.rotation;
-            let (mut m, mut b) = probe.render(pose.eye, optical)?;
+            let (mut m, mut b, mut o) = probe.render(pose.eye, optical)?;
             if let Some(splats) = self.renderer.splat_depth(face.pinhole, self.look.near, pose.eye, optical)? {
-                for ((m, b), s) in m.iter_mut().zip(b.iter_mut()).zip(splats) {
+                for (((m, b), o), s) in m.iter_mut().zip(b.iter_mut()).zip(o.iter_mut()).zip(splats) {
                     if s > 0.0 && (*m == 0.0 || s < *m) {
                         *m = s;
                         *b = 0;
+                        *o = 0;
                     }
                 }
             }
@@ -350,12 +352,15 @@ impl Camera<'_> {
                     if at < meters.len() {
                         meters[at] = if z > 0.0 { local.length() } else { 0.0 };
                         bodies[at] = b[i];
+                        objects[at] = o[i];
                     }
                 }
             }
         }
         let p = self.lens.pinhole;
-        Ok(Depth { width: p.width, height: p.height, meters: remap.nearest(&meters), bodies: remap.nearest(&bodies) })
+        let objects = remap.nearest(&objects);
+        let classes = objects.iter().map(|&o| self.stage.scene.semantics.class_of(o)).collect();
+        Ok(Depth { width: p.width, height: p.height, meters: remap.nearest(&meters), bodies: remap.nearest(&bodies), objects, classes })
     }
 }
 
