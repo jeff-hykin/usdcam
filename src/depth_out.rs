@@ -19,6 +19,7 @@
 use bevy::prelude::*;
 use bevy::render::{
     extract_component::{ExtractComponent, ExtractComponentPlugin},
+    camera::ExtractedCamera,
     renderer::{RenderContext, RenderDevice, ViewQuery},
     view::ViewDepthStencilTexture,
     RenderApp, RenderStartup,
@@ -124,8 +125,8 @@ fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>) {
 }
 
 /// The current view's depth buffer, in meters, into its `DepthTarget`.
-fn depth_out(view: ViewQuery<(&ViewDepthStencilTexture, &DepthTarget)>, pipelines: Res<DepthPipelines>, device: Res<RenderDevice>, mut ctx: RenderContext) {
-    let (depth, target) = view.into_inner();
+fn depth_out(view: ViewQuery<(&ViewDepthStencilTexture, &DepthTarget, &ExtractedCamera)>, pipelines: Res<DepthPipelines>, device: Res<RenderDevice>, mut ctx: RenderContext) {
+    let (depth, target, camera) = view.into_inner();
     let texture: &wgpu::Texture = depth.texture();
     let (pipeline, layout) = if texture.sample_count() > 1 { &pipelines.multi } else { &pipelines.single };
     let device = device.wgpu_device();
@@ -149,13 +150,17 @@ fn depth_out(view: ViewQuery<(&ViewDepthStencilTexture, &DepthTarget)>, pipeline
             view: &target.view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            // A wide fisheye's faces each write their part (`camera.viewport`); every pixel is some face's each frame.
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    if let Some(v) = &camera.viewport {
+        pass.set_viewport(v.physical_position.x as f32, v.physical_position.y as f32, v.physical_size.x as f32, v.physical_size.y as f32, 0.0, 1.0);
+    }
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &bind, &[]);
     pass.draw(0..3, 0..1);

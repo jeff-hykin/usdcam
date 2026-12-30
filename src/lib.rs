@@ -162,6 +162,8 @@ pub struct Camera<'s> {
     look: Look,
     renderer: render::Renderer,
     probe: Option<probe::Probe>,
+    /// A wide fisheye's probes, a face each (`lens::Remap::faces`).
+    face_probes: Vec<probe::Probe>,
     /// The ideal pinhole drawn and how it maps to a distorted lens's pixels (the GPU resamples color; depth is resampled here).
     remap: Option<std::sync::Arc<lens::Remap>>,
     poses: HashMap<usize, Mat4>,
@@ -206,6 +208,7 @@ impl<'s> Camera<'s> {
             look,
             renderer,
             probe: None,
+            face_probes: Vec::new(),
             remap,
             poses: HashMap::new(),
         })
@@ -233,6 +236,7 @@ impl<'s> Camera<'s> {
             look,
             renderer,
             probe: None,
+            face_probes: Vec::new(),
             remap,
             poses: HashMap::new(),
         })
@@ -274,6 +278,9 @@ impl<'s> Camera<'s> {
     }
 
     pub fn render_depth(&mut self, pose: &Pose) -> Result<Depth, String> {
+        if self.remap.as_ref().is_some_and(|r| !r.faces.is_empty()) {
+            return self.render_depth_faces(pose);
+        }
         let probe = match &mut self.probe {
             Some(probe) => probe,
             None => {
@@ -305,6 +312,46 @@ impl<'s> Camera<'s> {
             meters,
             bodies,
         })
+    }
+}
+
+impl Camera<'_> {
+    /// `render_depth` for a wide fisheye: each face's depth (and splats'), turned to distance along the camera's own
+    /// axis, into the atlas, then through the lens.
+    fn render_depth_faces(&mut self, pose: &Pose) -> Result<Depth, String> {
+        let Some(remap) = self.remap.clone() else { return Err("no remap".into()) };
+        let (aw, ah) = (remap.source.width as usize, remap.source.height as usize);
+        let (mut meters, mut bodies) = (vec![0.0f32; aw * ah], vec![0u32; aw * ah]);
+        if self.face_probes.len() != remap.faces.len() {
+            self.face_probes = remap.faces.iter().map(|f| probe::Probe::new(&self.stage.scene, f.pinhole, self.look.near)).collect::<Result<_, _>>()?;
+        }
+        for (face, probe) in remap.faces.iter().zip(&mut self.face_probes) {
+            let optical = pose.optical * face.rotation;
+            let (mut m, mut b) = probe.render(pose.eye, optical)?;
+            if let Some(splats) = self.renderer.splat_depth(face.pinhole, self.look.near, pose.eye, optical)? {
+                for ((m, b), s) in m.iter_mut().zip(b.iter_mut()).zip(splats) {
+                    if s > 0.0 && (*m == 0.0 || s < *m) {
+                        *m = s;
+                        *b = 0;
+                    }
+                }
+            }
+            let p = face.pinhole;
+            for v in 0..p.height as usize {
+                for u in 0..p.width as usize {
+                    let i = v * p.width as usize + u;
+                    let z = m[i];
+                    let local = glam::Vec3::new((u as f32 - p.cx) / p.fx * z, (v as f32 - p.cy) / p.fy * z, z);
+                    let at = (face.origin.1 as usize + v) * aw + face.origin.0 as usize + u;
+                    if at < meters.len() {
+                        meters[at] = if z > 0.0 { (face.rotation * local).z.max(0.0) } else { 0.0 };
+                        bodies[at] = b[i];
+                    }
+                }
+            }
+        }
+        let p = self.lens.pinhole;
+        Ok(Depth { width: p.width, height: p.height, meters: remap.nearest(&meters), bodies: remap.nearest(&bodies) })
     }
 }
 

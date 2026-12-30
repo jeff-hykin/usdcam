@@ -32,7 +32,7 @@ use bevy::{
     render::render_resource::AsBindGroup,
     shader::ShaderRef,
     app::{AppLabel, PluginsState, SubApps, TaskPoolThreadAssignmentPolicy, TerminalCtrlCHandlerPlugin},
-    camera::{visibility::RenderLayers, CameraProjection, Exposure, Hdr, ManualTextureViewHandle, RenderTarget},
+    camera::{visibility::RenderLayers, CameraProjection, Exposure, Hdr, ManualTextureViewHandle, RenderTarget, Viewport},
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
     light::{EnvironmentMapLight, GeneratedEnvironmentMapLight, Skybox},
     log::LogPlugin,
@@ -709,11 +709,15 @@ impl Engine {
     }
 
     /// A camera drawing into `output`'s light target as `options` say; its index.
-    fn add_camera(&mut self, output: &Output, options: &Options) -> usize {
+    /// With `face`, one of a wide fisheye's views: its part of the target, and whether it is the first (which clears it).
+    fn add_camera(&mut self, output: &Output, options: &Options, face: Option<(Viewport, bool)>) -> usize {
         let index = self.cameras.len();
         let world = self.apps.main.world_mut();
         let handle = ManualTextureViewHandle(index as u32);
-        let size = UVec2::new(options.lens.width, options.lens.height);
+        let size = match &face {
+            Some(_) => UVec2::new(output.light.width(), output.light.height()),
+            None => UVec2::new(options.lens.width, options.lens.height),
+        };
         world.resource_mut::<ManualTextureViews>().insert(
             handle,
             ManualTextureView {
@@ -745,7 +749,17 @@ impl Engine {
                 // The splat plugin indexes its per-camera sort buffers by order.
                 order: index as isize,
                 is_active: false,
-                clear_color: ClearColorConfig::Custom(Color::linear_rgb(clear.x, clear.y, clear.z)),
+                // A face after a wide fisheye's first draws over what that one cleared.
+                clear_color: match face {
+                    Some((_, false)) => ClearColorConfig::None,
+                    _ => ClearColorConfig::Custom(Color::linear_rgb(clear.x, clear.y, clear.z)),
+                },
+                viewport: face.as_ref().map(|(v, _)| v.clone()),
+                // A face writes its part of the target over the others' (Bevy's default clears all of it each camera).
+                output_mode: match face {
+                    Some(_) => bevy::camera::CameraOutputMode::Write { blend_state: None, clear_color: ClearColorConfig::None },
+                    None => default(),
+                },
                 ..default()
             },
             Transform::IDENTITY,
@@ -1498,7 +1512,9 @@ fn locked(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 pub struct Renderer {
     // Dropped in `Drop` under `GPU_LIFETIME` (the last renderer of an engine destroys its GPU device).
     engine: std::mem::ManuallyDrop<Arc<Mutex<Engine>>>,
-    camera: usize,
+    /// Its cameras in the engine: one, or a wide fisheye's faces (`lens::Remap::faces`), each with its rotation off
+    /// the lens's optical frame.
+    cameras: Vec<(usize, Mat3)>,
     output: std::mem::ManuallyDrop<Output>,
     /// The readback buffer of the frame `render_into` started last.
     pending: Option<usize>,
@@ -1534,13 +1550,27 @@ impl Renderer {
     }
 
     fn on(engine: Arc<Mutex<Engine>>, _scene: &Scene, agx: &Agx, options: &Options) -> Result<Renderer, String> {
-        let (output, camera, adapter) = {
+        let (output, cameras, adapter) = {
             let mut e = locked(&engine);
             let output = Output::new(&e.device, &e.queue, agx, options)?;
-            let camera = e.add_camera(&output, options);
-            (output, camera, e.adapter.clone())
+            // A wide fisheye: a camera a face, each drawing its part of the atlas, the first clearing it.
+            let faces = options.remap.as_ref().map_or(&[][..], |r| &r.faces[..]);
+            let cameras = if faces.is_empty() {
+                vec![(e.add_camera(&output, options, None), Mat3::IDENTITY)]
+            } else {
+                faces
+                    .iter()
+                    .enumerate()
+                    .map(|(k, face)| {
+                        let face_options = Options { lens: face.pinhole, ..options.clone() };
+                        let viewport = Viewport { physical_position: UVec2::new(face.origin.0, face.origin.1), physical_size: UVec2::new(face.pinhole.width, face.pinhole.height), ..default() };
+                        (e.add_camera(&output, &face_options, Some((viewport, k == 0))), face.rotation)
+                    })
+                    .collect()
+            };
+            (output, cameras, e.adapter.clone())
         };
-        Ok(Renderer { engine: std::mem::ManuallyDrop::new(engine), camera, output: std::mem::ManuallyDrop::new(output), pending: None, adapter })
+        Ok(Renderer { engine: std::mem::ManuallyDrop::new(engine), cameras, output: std::mem::ManuallyDrop::new(output), pending: None, adapter })
     }
 
     /// Another view of the same scene in the same Bevy app: its own lens, target and readback; the scene's entities, meshes, textures and materials shared with this one.
@@ -1600,7 +1630,7 @@ impl Renderer {
             return Err("cameras drawn together must share a stage: make them with `another`".into());
         }
         let mut e = locked(&engine);
-        let cameras: Vec<(usize, Vec3, Mat3)> = renderers.iter().zip(views).map(|(r, &(eye, optical))| (r.camera, eye, optical)).collect();
+        let cameras: Vec<(usize, Vec3, Mat3)> = renderers.iter().zip(views).flat_map(|(r, &(eye, optical))| r.cameras.iter().map(move |&(camera, rotation)| (camera, eye, optical * rotation))).collect();
         let started = std::time::Instant::now();
         e.update(&cameras, poses);
         let updated = started.elapsed().as_secs_f64();

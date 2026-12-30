@@ -156,15 +156,29 @@ impl Lens {
         (x, y)
     }
 
-    /// `undistort` for the fisheye model: the angle off the axis whose distorted radius is (xd, yd)'s (Newton, as
-    /// OpenCV's fisheye::undistortPoints), then its pinhole point (tan θ along the same direction). Past 90° there is
-    /// none: such a pixel's point goes to the pinhole's edge.
-    fn undistort_fisheye(&self, xd: f64, yd: f64) -> (f64, f64) {
-        let [k1, k2, k3, k4] = std::array::from_fn(|i| self.coefficient(i));
-        let distorted = (xd * xd + yd * yd).sqrt();
-        if distorted < 1e-12 {
-            return (xd, yd);
+    /// The direction (in the camera's optical frame: x right, y down, z forward; unit length) a pixel (u, v) sees,
+    /// past 90° off the axis too (a fisheye's edge), where `undistort`'s pinhole point does not exist.
+    pub fn ray(&self, u: f64, v: f64) -> [f64; 3] {
+        let p = &self.pinhole;
+        let (xd, yd) = ((u - f64::from(p.cx)) / f64::from(p.fx), (v - f64::from(p.cy)) / f64::from(p.fy));
+        if self.model == DistortionModel::Fisheye {
+            let distorted = (xd * xd + yd * yd).sqrt();
+            if distorted < 1e-12 {
+                return [0.0, 0.0, 1.0];
+            }
+            let theta = self.fisheye_angle(distorted);
+            let (s, c) = theta.sin_cos();
+            return [s * xd / distorted, s * yd / distorted, c];
         }
+        let (x, y) = self.undistort(u, v);
+        let n = (x * x + y * y + 1.0).sqrt();
+        [x / n, y / n, 1.0 / n]
+    }
+
+    /// The fisheye model's angle off the axis whose distorted radius is `distorted` (Newton, as OpenCV's
+    /// fisheye::undistortPoints), from 0 to π.
+    fn fisheye_angle(&self, distorted: f64) -> f64 {
+        let [k1, k2, k3, k4] = std::array::from_fn(|i| self.coefficient(i));
         let mut theta = distorted;
         for _ in 0..20 {
             let t2 = theta * theta;
@@ -172,27 +186,70 @@ impl Lens {
             let slope = 1.0 + t2 * (3.0 * k1 + t2 * (5.0 * k2 + t2 * (7.0 * k3 + t2 * 9.0 * k4)));
             theta -= f / slope.max(1e-9);
         }
-        let theta = theta.clamp(0.0, std::f64::consts::FRAC_PI_2 - 1e-6);
+        theta.clamp(0.0, std::f64::consts::PI)
+    }
+
+    /// `undistort` for the fisheye model: the angle off the axis whose distorted radius is (xd, yd)'s (Newton, as
+    /// OpenCV's fisheye::undistortPoints), then its pinhole point (tan θ along the same direction). Past 90° there is
+    /// none: such a pixel's point goes to the pinhole's edge.
+    fn undistort_fisheye(&self, xd: f64, yd: f64) -> (f64, f64) {
+        let distorted = (xd * xd + yd * yd).sqrt();
+        if distorted < 1e-12 {
+            return (xd, yd);
+        }
+        let theta = self.fisheye_angle(distorted).min(std::f64::consts::FRAC_PI_2 - 1e-6);
         let scale = theta.tan() / distorted;
         (xd * scale, yd * scale)
     }
 }
 
 /// Where each pixel of a distorted image is found in an ideal pinhole's image drawn at the same focal length: the pinhole to draw and a source point per pixel.
+/// A fisheye wider than a pinhole can hold (past ~140° across) is drawn as views along a cube's faces around the
+/// camera instead (`faces`), each cropped to what the lens sees of it, side by side in `source`.
 #[derive(Debug, Clone)]
 pub struct Remap {
+    /// The image drawn: the pinhole, or (with `faces`) the faces' atlas (its size; its intrinsics mean nothing).
     pub source: Pinhole,
+    /// A wide fisheye's views, empty for one pinhole.
+    pub faces: Vec<Face>,
     width: u32,
     height: u32,
     /// Per output pixel (rows top down), its point in `source`'s pixels.
     at: Vec<[f32; 2]>,
 }
 
+/// One of a wide fisheye's views (`Remap::faces`): a pinhole looking along a cube face around the camera (a 90°
+/// square at the lens's focal length, cropped to the part of it the lens sees).
+#[derive(Debug, Clone)]
+pub struct Face {
+    /// Its optical axes in the camera's optical frame (columns: x right, y down, z forward).
+    pub rotation: glam::Mat3,
+    pub pinhole: Pinhole,
+    /// Its top-left pixel in the atlas (`Remap::source`).
+    pub origin: (u32, u32),
+}
+
 /// The ideal pinhole drawn is at most this many times the image's size on a side (a fisheye's edge reaches to infinity).
 const MAX_GROWTH: f64 = 3.0;
 
+/// Pixels drawn around the part of a face the lens sees: screen-space effects (anti-aliasing, contact shadows) go
+/// wrong at a view's edge, which would show as a seam where faces meet.
+const FACE_MARGIN: f64 = 8.0;
+
+/// A fisheye seeing farther off its axis than this (radians, ~70°) is drawn as cube faces (`Remap::faces`): one
+/// pinhole would grow past `MAX_GROWTH` and leave its edge black.
+const WIDEST_PINHOLE: f64 = 1.22;
+
 impl Remap {
     pub fn new(lens: &Lens) -> Remap {
+        if lens.model == DistortionModel::Fisheye {
+            let p = &lens.pinhole;
+            let corners = [(0.0, 0.0), (f64::from(p.width), 0.0), (0.0, f64::from(p.height)), (f64::from(p.width), f64::from(p.height))];
+            let widest = corners.iter().map(|&(u, v)| lens.ray(u, v)[2].clamp(-1.0, 1.0).acos()).fold(0.0, f64::max);
+            if widest > WIDEST_PINHOLE {
+                return Remap::faces(lens);
+            }
+        }
         let p = lens.pinhole;
         let (w, h) = (p.width as usize, p.height as usize);
         let mut ideal = Vec::with_capacity(w * h);
@@ -232,6 +289,84 @@ impl Remap {
             .collect();
         Remap {
             source,
+            faces: Vec::new(),
+            width: p.width,
+            height: p.height,
+            at,
+        }
+    }
+
+    /// `new` for a wide fisheye: each pixel's ray to the cube face it leaves through, each face that any pixel sees
+    /// cropped to their bounds (a pixel of margin around), the faces packed in rows into one atlas.
+    fn faces(lens: &Lens) -> Remap {
+        let p = lens.pinhole;
+        let (w, h) = (p.width as usize, p.height as usize);
+        let (fx, fy) = (f64::from(p.fx), f64::from(p.fy));
+        // The faces' axes in the camera's frame: front, right, left, down, up, back.
+        let v = |x: f32, y: f32, z: f32| glam::Vec3::new(x, y, z);
+        let rotations = [
+            glam::Mat3::IDENTITY,
+            glam::Mat3::from_cols(v(0., 0., -1.), v(0., 1., 0.), v(1., 0., 0.)),
+            glam::Mat3::from_cols(v(0., 0., 1.), v(0., 1., 0.), v(-1., 0., 0.)),
+            glam::Mat3::from_cols(v(1., 0., 0.), v(0., 0., -1.), v(0., 1., 0.)),
+            glam::Mat3::from_cols(v(1., 0., 0.), v(0., 0., 1.), v(0., -1., 0.)),
+            glam::Mat3::from_cols(v(-1., 0., 0.), v(0., 1., 0.), v(0., 0., -1.)),
+        ];
+        // Each pixel's face and its point in that face's whole 90° square (the square's center at (fx, fy)).
+        let mut hits: Vec<(usize, f64, f64)> = Vec::with_capacity(w * h);
+        let mut bounds = [[f64::MAX, f64::MAX, f64::MIN, f64::MIN]; 6];
+        for v in 0..h {
+            for u in 0..w {
+                let d = lens.ray(u as f64, v as f64);
+                let d = glam::DVec3::from_array(d);
+                let k = (0..6).max_by(|&a, &b| rotations[a].z_axis.as_dvec3().dot(d).total_cmp(&rotations[b].z_axis.as_dvec3().dot(d))).unwrap_or(0);
+                let local = rotations[k].as_dmat3().transpose() * d;
+                let (x, y) = (fx + fx * local.x / local.z, fy + fy * local.y / local.z);
+                let b = &mut bounds[k];
+                *b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+                hits.push((k, x, y));
+            }
+        }
+        // The faces seen, each its bounds' pixels (and `FACE_MARGIN` around), in rows no wider
+        // than the widest face twice over.
+        let seen: Vec<usize> = (0..6).filter(|&k| bounds[k][0] <= bounds[k][2]).collect();
+        let crop = |k: usize| {
+            let b = bounds[k];
+            // Past the face's 90° square too: a pixel on its edge needs its margin (the next face's view starts there).
+            let (x0, y0) = ((b[0] - FACE_MARGIN).floor(), (b[1] - FACE_MARGIN).floor());
+            let (x1, y1) = ((b[2] + FACE_MARGIN).ceil(), (b[3] + FACE_MARGIN).ceil());
+            (x0, y0, ((x1 - x0) as u32).max(1), ((y1 - y0) as u32).max(1))
+        };
+        let row_width = seen.iter().map(|&k| crop(k).2).max().unwrap_or(1) * 2;
+        let (mut x, mut y, mut row, mut width) = (0u32, 0u32, 0u32, 0u32);
+        let mut faces: Vec<Face> = Vec::new();
+        let mut placed = [None; 6];
+        for &k in &seen {
+            let (x0, y0, cw, ch) = crop(k);
+            if x > 0 && x + cw > row_width {
+                (x, y, row) = (0, y + row, 0);
+            }
+            placed[k] = Some((faces.len(), x, y, x0, y0));
+            faces.push(Face {
+                rotation: rotations[k],
+                pinhole: Pinhole { width: cw, height: ch, fx: p.fx, fy: p.fy, cx: (fx - x0) as f32, cy: (fy - y0) as f32 },
+                origin: (x, y),
+            });
+            x += cw;
+            width = width.max(x);
+            row = row.max(ch);
+        }
+        let height = y + row;
+        let at = hits
+            .into_iter()
+            .map(|(k, fx_, fy_)| match placed[k] {
+                Some((_, ox, oy, x0, y0)) => [(f64::from(ox) + fx_ - x0) as f32, (f64::from(oy) + fy_ - y0) as f32],
+                None => [0.0, 0.0],
+            })
+            .collect();
+        Remap {
+            source: Pinhole { width: width.max(1), height: height.max(1), fx: p.fx, fy: p.fy, cx: 0.0, cy: 0.0 },
+            faces,
             width: p.width,
             height: p.height,
             at,
@@ -300,6 +435,21 @@ mod fisheye_tests {
                 let (ex, ey) = (theta.tan() * phi.cos(), theta.tan() * phi.sin());
                 assert!((x - ex).abs() < 1e-6 * ex.abs().max(1.0) && (y - ey).abs() < 1e-6 * ey.abs().max(1.0), "θ {theta} φ {phi}: ({x}, {y}) vs ({ex}, {ey})");
             }
+        }
+        // Past 90° off the axis a ray points backward.
+        let wide = Lens { pinhole: Pinhole { width: 1920, height: 1080, fx: 500.0, fy: 500.0, cx: 960.0, cy: 540.0 }, distortion: vec![0.0; 4], model: DistortionModel::Fisheye };
+        let theta = 1.9f64;
+        let d = wide.ray(960.0 + 500.0 * theta, 540.0);
+        assert!((d[0] - theta.sin()).abs() < 1e-6 && (d[2] - theta.cos()).abs() < 1e-6, "{d:?}");
+        // So it is drawn as faces, every pixel landing inside the face it looks through.
+        let remap = Remap::new(&wide);
+        assert!(remap.faces.len() >= 3, "{} faces", remap.faces.len());
+        for &[u, v] in &remap.at {
+            let inside = remap.faces.iter().any(|f| {
+                let (x, y) = (u - f.origin.0 as f32, v - f.origin.1 as f32);
+                x >= 0.0 && y >= 0.0 && x <= f.pinhole.width as f32 - 1.0 && y <= f.pinhole.height as f32 - 1.0
+            });
+            assert!(inside, "({u}, {v}) in no face");
         }
         // ROS's name for it.
         assert_eq!(DistortionModel::from_ros("equidistant"), DistortionModel::Fisheye);
