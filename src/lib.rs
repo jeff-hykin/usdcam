@@ -40,13 +40,14 @@ pub mod render;
 pub mod scene;
 mod sky;
 mod stream;
+mod cells;
 mod geometry_stream;
 mod still_shadow;
 pub mod splat;
 mod world;
 
 pub use lens::{Lens, Pinhole};
-pub use look::{Headlight, Look, Memory, ToneMap};
+pub use look::{Bake, Headlight, Look, Memory, ToneMap};
 pub use lut::Agx;
 pub use render::Format;
 pub use scene::{Scene, Style};

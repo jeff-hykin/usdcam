@@ -50,6 +50,10 @@ pub struct Settings {
     /// Rays from each bounce's surface gathering a second bounce onto it; 0 for one bounce.
     #[serde(default)]
     pub second_bounce_rays: u32,
+    /// Bounces of light baked (1 to any): past the second, each second-bounce ray follows on, one ray a bounce, its
+    /// light carried by the colors it met. Left out of a bake's key at 2 (the bakes made before it count 2).
+    #[serde(default = "two_bounces", skip_serializing_if = "is_two_bounces")]
+    pub bounces: u32,
     /// How many of the lamps lighting a texel its shadowmask keeps apart (1 to `MAX_SLOTS`, Unity's 4): the renderer
     /// lights those per pixel (normal maps, live shadows near the camera), the rest are in its baked light.
     #[serde(default = "default_slot_lamps")]
@@ -65,7 +69,7 @@ pub const MAX_SLOTS: usize = 4;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, slot_lamps: MAX_SLOTS as u32 }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, slot_lamps: MAX_SLOTS as u32 }
     }
 }
 
@@ -207,6 +211,14 @@ pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, 
     }
     bytes(&serde_json::to_vec(settings).unwrap_or_default());
     h.finish()
+}
+
+fn two_bounces() -> u32 {
+    2
+}
+
+fn is_two_bounces(bounces: &u32) -> bool {
+    *bounces == 2
 }
 
 /// Changes whenever this module's bake would differ for the same inputs.
@@ -603,7 +615,7 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
     // covered spot takes the light the ground outside throws onto the walls and ceiling around it).
     let bounced = |from: Vec3, dir: Vec3| -> Vec3 {
         let Some((given, off, normal, albedo)) = first_bounce(from, dir) else { return Vec3::ZERO };
-        let k = settings.second_bounce_rays;
+        let k = if settings.bounces >= 2 { settings.second_bounce_rays } else { 0 };
         if k == 0 {
             return given;
         }
@@ -615,7 +627,22 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
             let (r, phi) = (((j as f32 + 0.5) / k as f32).sqrt(), spin + j as f32 * 2.399_963);
             let (x, y) = (r * phi.cos(), r * phi.sin());
             let d = (tangent * x + bitangent * y + normal * (1.0 - x * x - y * y).max(0.0).sqrt()).normalize();
-            second += first_bounce(off, d).map_or(Vec3::ZERO, |(g, ..)| g);
+            let Some((mut leaving, mut at, mut facing, mut carried)) = first_bounce(off, d) else { continue };
+            // Bounces past the second: the path goes on one cosine-weighted ray at a time, each surface's light
+            // carried back by the colors before it.
+            for extra in 2..settings.bounces {
+                let (t, b) = (facing.any_orthonormal_vector(), facing.cross(facing.any_orthonormal_vector()));
+                let u = (at.x * 39.346 + at.y * 11.135 + at.z * 83.155 + extra as f32 * 7.31).sin().fract().abs();
+                let v = (at.x * 73.156 + at.y * 52.235 + at.z * 9.151 + extra as f32 * 3.17).sin().fract().abs();
+                let (r, phi) = (u.sqrt(), v * std::f32::consts::TAU);
+                let (x, y) = (r * phi.cos(), r * phi.sin());
+                let onward = (t * x + b * y + facing * (1.0 - x * x - y * y).max(0.0).sqrt()).normalize();
+                let Some((g, next_at, next_facing, color)) = first_bounce(at, onward) else { break };
+                leaving += carried * g;
+                carried *= color;
+                (at, facing) = (next_at, next_facing);
+            }
+            second += leaving;
         }
         given + albedo * second / k as f32
     };

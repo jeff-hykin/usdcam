@@ -71,6 +71,9 @@ struct Header {
     splats: Vec<(usize, u32, [f32; 16], Option<String>)>,
     /// `Scene::shadowless`.
     shadowless: Vec<String>,
+    /// The exposure a large map's region was read with (`scene::load_portion`); None for a whole stage.
+    #[serde(default)]
+    exposure: Option<f32>,
 }
 
 fn file_for(
@@ -79,6 +82,7 @@ fn file_for(
     sun_strength: f32,
     style: &Style,
     bodies_key: &str,
+    region: &str,
 ) -> Option<PathBuf> {
     let mut hasher = DefaultHasher::new();
     let absolute = std::fs::canonicalize(path).ok()?;
@@ -90,6 +94,7 @@ fn file_for(
         sun_strength.to_bits(),
         format!("{style:?}"),
         bodies_key,
+        region,
     )
         .hash(&mut hasher);
     let name = absolute
@@ -100,6 +105,20 @@ fn file_for(
 }
 
 fn read(file: &Path) -> Option<Scene> {
+    read_full(file).map(|(scene, _, _)| scene)
+}
+
+/// A cached region, the files of its layers and the exposure it was read with.
+fn read_with_exposure(file: &Path) -> Option<(Scene, Vec<String>, f32)> {
+    let (scene, layers, exposure) = read_full(file)?;
+    Some((scene, layers, exposure?))
+}
+
+fn write_with_exposure(file: &Path, scene: &Scene, layers: &[String], exposure: f32) -> Result<(), String> {
+    write_full(file, scene, layers, Some(exposure))
+}
+
+fn read_full(file: &Path) -> Option<(Scene, Vec<String>, Option<f32>)> {
     let bytes = std::fs::read(file).ok()?;
     let rest = bytes.strip_prefix(MAGIC.as_slice())?;
     let (length, rest) = rest.split_first_chunk::<8>()?;
@@ -159,7 +178,8 @@ fn read(file: &Path) -> Option<Scene> {
     if let Ok(handle) = std::fs::File::options().append(true).open(file) {
         let _ = handle.set_modified(std::time::SystemTime::now());
     }
-    Some(Scene {
+    let layers = header.layers.iter().map(|(layer, _, _)| layer.clone()).collect();
+    let scene = Scene {
         shadowless: header.shadowless.into_iter().collect(),
         materials: header.materials,
         parts,
@@ -174,7 +194,8 @@ fn read(file: &Path) -> Option<Scene> {
         grade: header.grade,
         bounds: (header.bounds.0.into(), header.bounds.1.into()),
         splats,
-    })
+    };
+    Some((scene, layers, header.exposure))
 }
 
 /// A part's corners as its distinct vertices (bit for bit) and an index per corner.
@@ -195,6 +216,10 @@ fn indexed(vertices: &[Vertex]) -> (Vec<Vertex>, Vec<u32>) {
 }
 
 fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
+    write_full(file, scene, layers, None)
+}
+
+fn write_full(file: &Path, scene: &Scene, layers: &[String], exposure: Option<f32>) -> Result<(), String> {
     let indexed: Vec<(Vec<Vertex>, Vec<u32>)> =
         scene.parts.iter().map(|p| indexed(&p.vertices)).collect();
     let shared: Vec<(Vec<Vertex>, Vec<u32>)> =
@@ -206,6 +231,7 @@ fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
             .collect::<Option<_>>()
             .ok_or("a layer has no file to stamp")?,
         shadowless: scene.shadowless.iter().cloned().collect(),
+        exposure,
         materials: scene.materials.clone(),
         parts: indexed
             .iter()
@@ -306,11 +332,41 @@ pub fn load(
     sun_strength: f32,
     style: &Style,
 ) -> Result<Scene, String> {
-    let file = file_for(path, textures, sun_strength, style, bodies_key);
+    let file = file_for(path, textures, sun_strength, style, bodies_key, "");
     if let Some(scene) = file.as_deref().and_then(read) {
         return Ok(scene);
     }
-    let (scene, layers) = scene::load_with_layers(path, body_of, textures, sun_strength, style)?;
+    let regions = scene::regions(path)?;
+    let (scene, layers) = if regions.is_empty() {
+        scene::load_with_layers(path, body_of, textures, sun_strength, style)?
+    } else {
+        // A large map: its base (all but its payloads), then each region alone, each region cached on its own, so a
+        // changed region is all that is read again, and no more than one region is composed at a time.
+        let started = std::time::Instant::now();
+        let (base, mut layers, exposure) = scene::load_portion(path, scene::Portion::Base, body_of, textures, sun_strength, style)?;
+        let mut merged = scene::Merged::new(base, exposure);
+        for region in &regions {
+            let region_file = file_for(path, textures, sun_strength, style, bodies_key, region);
+            let (scene, region_layers, exposure) = match region_file.as_deref().and_then(read_with_exposure) {
+                Some(cached) => cached,
+                None => {
+                    let (scene, region_layers, exposure) = scene::load_portion(path, scene::Portion::Region(region), body_of, textures, sun_strength, style)?;
+                    if let Some(file) = &region_file {
+                        if let Err(error) = write_with_exposure(file, &scene, &region_layers, exposure) {
+                            tracing::warn!(%error, %region, "a loaded region was not cached");
+                        }
+                    }
+                    (scene, region_layers, exposure)
+                }
+            };
+            layers.extend(region_layers);
+            merged.add(scene, exposure);
+        }
+        layers.sort();
+        layers.dedup();
+        tracing::info!(regions = regions.len(), seconds = started.elapsed().as_secs_f64(), "loaded a large map by its regions");
+        (merged.finish(), layers)
+    };
     if let Some(file) = &file {
         if let Err(error) = write(file, &scene, &layers) {
             tracing::warn!(%error, file = %file.display(), "the loaded scene was not cached");

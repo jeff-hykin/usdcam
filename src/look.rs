@@ -70,6 +70,20 @@ pub struct Look {
     /// Texels on the longest side of the largest picture bloom spreads light in (Bevy's 512): smaller is cheaper and
     /// its glow coarser.
     pub bloom_size: u32,
+    /// Lamps farther than this many meters from every camera are left out, as games draw lights only so far (for maps
+    /// with more lamps than one view needs; their light on the far ground goes with them); 0: every lamp lights.
+    pub lamp_distance: f32,
+    /// A draw distance: still geometry farther than this many meters from every camera is not drawn, judged by
+    /// square cells of the ground `cell_size` meters on a side, so a frame's work follows what is near the cameras,
+    /// not the size of the map; 0: everything is drawn.
+    pub draw_distance: f32,
+    pub cell_size: f32,
+    /// Draws built on the GPU (Bevy's indirect draws, with GPU culling) rather than batched on the CPU. Off: building
+    /// them remade ~1500 GPU buffers a frame (NVIDIA on Linux: 56 -> 67 fps a camera with it off; M5 Max 131 -> 145).
+    pub indirect_drawing: bool,
+    /// How the light bake (`bake`, with the stage's `dimos:look:bake`) is made: more rays and bounces bake smoother,
+    /// fuller light and take longer.
+    pub bake: Bake,
 }
 
 impl Default for Look {
@@ -88,6 +102,11 @@ impl Default for Look {
             lod_hysteresis: 0.15,
             memory: Memory::default(),
             bloom_size: 512,
+            lamp_distance: 0.0,
+            draw_distance: 0.0,
+            cell_size: 64.0,
+            indirect_drawing: false,
+            bake: Bake::default(),
         }
     }
 }
@@ -163,6 +182,35 @@ impl Memory {
     }
 }
 
+/// How the light bake is made (`Look::bake`, `crate::bake::Settings`). Missing fields take their defaults.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Bake {
+    /// Rays per texel toward the sky.
+    pub sky_rays: u32,
+    /// Bounces of light: 1 (direct light alone onto what it bounces from), 2, or more (each past the second one ray
+    /// a bounce).
+    pub bounces: u32,
+    /// Rays per texel gathering the first bounce.
+    pub bounce_rays: u32,
+    /// Rays from each first bounce's surface gathering the second.
+    pub second_bounce_rays: u32,
+    /// Texels on a side of a light map page.
+    pub page_size: u32,
+    /// Light map texels per meter of surface; None: the stage's `dimos:look:bakeTexelsPerMeter` (10).
+    pub texels_per_meter: Option<f32>,
+    /// The lamps a texel keeps apart for per-pixel light (1 to 4, Unity's 4); None: the stage's
+    /// `dimos:look:bakeLampsPerTexel` (4).
+    pub lamps_per_texel: Option<u32>,
+}
+
+impl Default for Bake {
+    fn default() -> Self {
+        let d = crate::bake::Settings::default();
+        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None }
+    }
+}
+
 impl Look {
     /// The renderer's options for drawing `scene` through `lens` with this look.
     pub fn options(&self, scene: &Scene, lens: Pinhole, style: &Style) -> Options {
@@ -195,6 +243,11 @@ impl Look {
             lod_hysteresis: self.lod_hysteresis,
             memory: self.memory,
             bloom_size: self.bloom_size.max(1),
+            lamp_distance: self.lamp_distance.max(0.0),
+            draw_distance: self.draw_distance.max(0.0),
+            cell_size: self.cell_size.max(1.0),
+            indirect_drawing: self.indirect_drawing,
+            bake: self.bake,
             remap: None,
         }
     }

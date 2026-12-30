@@ -1,6 +1,6 @@
 [package]
 name = "usdcam"
-version = "0.2.13"
+version = "0.2.14"
 edition = "2021"
 rust-version = "1.97.1"
 description = "Render a USD stage from a camera pose with Bevy, offscreen: RGB, depth and body ids through a pinhole or OpenCV-distorted lens, UsdPreviewSurface materials, UsdLux lights with shadows, bloom, fog, AgX tone mapping, YUV on the GPU"
@@ -83,3 +83,4 @@ bevy_gaussian_splatting = { git = "https://github.com/jeff-hykin/bevy_gaussian_s
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+mimalloc = { version = "0.1", default-features = false }

@@ -5,6 +5,12 @@ use std::time::Instant;
 
 use usdcam::{Agx, Camera, Lens, Look, Pinhole, Pose, Rig, Stage};
 
+// USDCAM_BENCH_MIMALLOC builds: mimalloc for every allocation (Bevy and wgpu allocate many small things a frame,
+// which glibc's allocator is slow at).
+#[cfg(feature_mimalloc_bench)]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }

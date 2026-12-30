@@ -81,7 +81,11 @@ Every memory limit is a field of `Look::memory` (`usdcam::Memory`; sizes in mega
 | `upload_batch_megabytes` | 256 | Textures handed to the GPU an update while loading and streaming. |
 | `upload_piece_megabytes` | 64 | An image at least this large is written to the GPU this much at a time. |
 
+`Look::lamp_distance` (0: off) leaves out lamps farther than that from every camera, as games draw lights only so far: on a map with more lamps than a view needs (a 3 x 3 grid of the street, 198 lamps, 2 cameras on an M5 Max) 150 m took 40 fps to 50.
+
 `Look::bloom_size` (512) sets the largest picture bloom spreads light in: smaller is cheaper, its glow coarser.
+
+`Look::bake` (`usdcam::Bake`) sets how the light bake (the stage's `dimos:look:bake`) is made: `sky_rays` (32), `bounces` (2: past the second each path goes on one ray a bounce), `bounce_rays` (8), `second_bounce_rays` (4), `page_size` (4096), and `texels_per_meter` / `lamps_per_texel` over the stage's own. More rays and bounces bake smoother, fuller light and take longer; a bake with other settings is a new bake (cached on its own).
 
 The log line `GPU memory of images and meshes` reports what images and meshes take after the first frame and again after geometry streams.
 

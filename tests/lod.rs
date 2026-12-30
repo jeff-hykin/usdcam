@@ -86,8 +86,9 @@ fn green(c: [u8; 3]) -> bool {
 #[test]
 fn a_moving_body_changes_level_by_where_it_is_posed() {
     use usdcam::glam::{Mat4, Vec3};
-    // authored 100 m out, posed 3 m from the camera: drawn as near (the most detailed level)
-    let near = moving(Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)), [-3.0, 0.0, 0.5], [0.0, 0.0, 0.5]);
+    // authored 100 m out, posed 2 m from the camera (90 pixels across, past the 60 of the finest level; at 3 m it
+    // was 60.0 to the rounding, a level apart on x86 and ARM): drawn as near (the most detailed level)
+    let near = moving(Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)), [-2.0, 0.0, 0.5], [0.0, 0.0, 0.5]);
     assert!(count(&near, green) > 1000 && count(&near, red) < 50, "near: green {} red {}", count(&near, green), count(&near, red));
     // posed far away: the coarser level
     let far = moving(Mat4::from_translation(Vec3::new(40.0, 0.0, 0.0)), [-3.0, 0.0, 0.5], [40.0, 0.0, 0.5]);

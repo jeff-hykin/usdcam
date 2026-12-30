@@ -69,6 +69,8 @@ pub(crate) struct Built {
     pub stream: Option<crate::stream::Streamer>,
     /// The still meshes streamed by how near a camera is (`geometry_stream`), None unless the look's streamDistance is set.
     pub geometry: Option<crate::geometry_stream::GeometryStreamer>,
+    /// The still entities by cell of the ground, hidden past the look's draw distance; None without one.
+    pub cells: Option<crate::cells::Cells>,
 }
 
 /// An image made empty whose texels are written in pieces (`render::Engine::upload`): Bevy uploads each image from one
@@ -269,6 +271,8 @@ pub(crate) struct Lod {
     pub body: Option<usize>,
     pub level: Option<u8>,
     pub entities: Vec<Vec<Entity>>,
+    /// The draw distance's cell it is in (`cells`), None when on a body or no draw distance is kept.
+    pub cell: Option<usize>,
 }
 
 impl Lod {
@@ -899,7 +903,17 @@ pub(crate) fn build(
             }
         };
         let lamps: &[crate::scene::Lamp] = if lamps_on { &scene.lamps } else { &[] };
-        let settings = crate::bake::Settings { texels_per_meter: options.grade.bake_texels_per_meter, slot_lamps: options.grade.bake_lamps_per_texel, ..Default::default() };
+        let b = &options.bake;
+        let settings = crate::bake::Settings {
+            texels_per_meter: b.texels_per_meter.unwrap_or(options.grade.bake_texels_per_meter).max(0.01),
+            slot_lamps: b.lamps_per_texel.unwrap_or(options.grade.bake_lamps_per_texel).clamp(1, crate::bake::MAX_SLOTS as u32),
+            sky_rays: b.sky_rays.max(1),
+            bounces: b.bounces.max(1),
+            bounce_rays: b.bounce_rays,
+            second_bounce_rays: b.second_bounce_rays,
+            page_size: b.page_size.max(64),
+            ..Default::default()
+        };
         // moonShadows 3: the moon's light and still geometry's shadow of it baked too, in a slot where it is the brightest.
         let moon = scene.sun.as_ref().filter(|s| s.shadows && options.grade.night.moon_shadows == 3).map(|s| (s.direction.normalize_or(glam::Vec3::NEG_Z), s.irradiance));
         let light = crate::bake::Light { lamps, sky: &sky, moon };
@@ -1209,6 +1223,8 @@ pub(crate) fn build(
     let mut part_lods: Vec<((u32, u8), Entity)> = Vec::new();
     // Where each still mesh is drawn, for geometry streaming (`geometry_stream`): a sphere a placement.
     let mut still_meshes: HashMap<AssetId<Mesh>, (Handle<Mesh>, Vec<Entity>, Vec<(glam::Vec3, f32)>)> = HashMap::new();
+    // Each still entity and its bounding sphere, for the draw distance's cells (`cells`).
+    let mut still_spheres: Vec<(Entity, (glam::Vec3, f32))> = Vec::new();
     for (mesh, material, body, ao, corners, slot, casts, lod) in part_meshes {
         let handle = materials.get(world, material, ao, carried_by(body).is_none());
         let still_sphere = carried_by(body).is_none().then(|| bounding_sphere(corners.iter().copied(), glam::Mat4::IDENTITY));
@@ -1218,6 +1234,7 @@ pub(crate) fn build(
             let entry = still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
             entry.1.push(e.id());
             entry.2.push(sphere);
+            still_spheres.push((e.id(), sphere));
         }
         handle.insert(&mut e);
         if let Some(lod) = lod {
@@ -1245,7 +1262,7 @@ pub(crate) fn build(
     let mut lods: Vec<Lod> = scene
         .lods
         .iter()
-        .map(|g| Lod { center: g.center, radius: g.radius, levels: g.levels, body: g.body, level: None, entities: Vec::new() })
+        .map(|g| Lod { center: g.center, radius: g.radius, levels: g.levels, body: g.body, level: None, entities: Vec::new(), cell: None })
         .collect();
     for ((group, level), entity) in part_lods {
         if let Some(g) = lods.get_mut(group as usize) {
@@ -1271,6 +1288,7 @@ pub(crate) fn build(
             let entry = still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
             entry.1.push(e.id());
             entry.2.push(sphere);
+            still_spheres.push((e.id(), sphere));
         }
         handle.insert(&mut e);
         if let Some(b) = carried_by(p.body) {
@@ -1487,7 +1505,17 @@ pub(crate) fn build(
             .collect();
         crate::geometry_stream::GeometryStreamer::new(world, meshes, options.memory.stream_distance, &options.memory)
     });
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream, geometry }
+    let cells = (options.draw_distance > 0.0).then(|| {
+        let mut cells = crate::cells::Cells::new(options.cell_size, options.draw_distance);
+        for (entity, (center, radius)) in still_spheres {
+            cells.add(world, entity, center, radius);
+        }
+        for g in lods.iter_mut().filter(|g| g.body.is_none()) {
+            g.cell = Some(cells.cell_of(world, g.center));
+        }
+        cells
+    });
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream, geometry, cells }
 }
 
 #[cfg(test)]

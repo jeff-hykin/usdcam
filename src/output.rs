@@ -256,6 +256,7 @@ impl Output {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, agx: &Agx, options: &Options) -> Result<Output, String> {
         let drawn = (options.lens.width, options.lens.height);
         let size = options.remap.as_ref().map_or(drawn, |r| r.size());
+        tracing::info!(drawn_width = drawn.0, drawn_height = drawn.1, shown_width = size.0, shown_height = size.1, "camera target");
         if options.format != Format::Rgb && (size.0 % 2 != 0 || size.1 % 2 != 0) {
             return Err(format!("a YUV 4:2:0 image is an even size, not {}x{}", size.0, size.1));
         }

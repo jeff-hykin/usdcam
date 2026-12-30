@@ -1797,15 +1797,63 @@ pub fn load_with_layers(
     sun_strength: f32,
     style: &Style,
 ) -> Result<(Scene, Vec<String>), String> {
+    let (scene, layers, _) = load_portion(path, Portion::Whole, body_of, textures, sun_strength, style)?;
+    Ok((scene, layers))
+}
+
+/// Which of a stage `load_portion` reads: all of it, all but its payloads (a large map's regions), or one region.
+#[derive(Clone, Copy)]
+pub(crate) enum Portion<'a> {
+    Whole,
+    Base,
+    Region(&'a str),
+}
+
+/// A large map's regions: its prims whose payload is unloaded under a loaded parent, found with every payload left
+/// unloaded (a stage of none is read whole).
+pub(crate) fn regions(path: &str) -> Result<Vec<String>, String> {
     let stage = usd::Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .load(usd::InitialLoadSet::LoadNone)
+        .open(path)
+        .map_err(usd_error)?;
+    // Unloaded prims too: the default traversal (loaded prims only) never reaches them.
+    let unloaded_too = usd::PrimPredicate::new(usd::PrimStatus::ACTIVE.union(usd::PrimStatus::DEFINED), usd::PrimStatus::ABSTRACT).with_instance_proxies(true);
+    let loaded = |path: &sdf::Path| stage.prim(path.clone()).ok().and_then(|prim| prim.is_loaded().ok()).unwrap_or(true);
+    let mut found = Vec::new();
+    stage
+        .traverse(unloaded_too, |p| {
+            if !loaded(p) && p.parent().is_none_or(|parent| loaded(&parent)) {
+                found.push(p.to_string());
+            }
+        })
+        .map_err(usd_error)?;
+    Ok(found)
+}
+
+/// `load_with_layers` of a `portion` of the stage, and the exposure its lights were scaled by (a region has no
+/// RenderSettings of its own: `Scene::merge` scales its lights by the base's).
+pub(crate) fn load_portion(
+    path: &str,
+    portion: Portion,
+    body_of: &BodyOf,
+    textures: bool,
+    sun_strength: f32,
+    style: &Style,
+) -> Result<(Scene, Vec<String>, f32), String> {
+    let builder = usd::Stage::builder()
         .schema_registry(openusd_schemas::schema_registry())
         .resolver(Memo {
             inner: ar::DefaultResolver::new(),
             identifiers: RefCell::default(),
             resolved: RefCell::default(),
-        })
-        .open(path)
-        .map_err(usd_error)?;
+        });
+    let builder = match portion {
+        Portion::Whole => builder,
+        Portion::Base => builder.load(usd::InitialLoadSet::LoadNone),
+        Portion::Region(region) => builder.mask(usd::StagePopulationMask::new([region.to_string()]).map_err(usd_error)?),
+    };
+    let stage = builder.open(path).map_err(usd_error)?;
     let mut paths = Vec::new();
     stage
         // Into instances too: a placed copy is often an instanceable reference.
@@ -2264,5 +2312,88 @@ pub fn load_with_layers(
             splats,
         },
         layers,
+        exposure,
     ))
+}
+
+/// Builds one scene of a large map's base and its regions (`Portion`), sharing the materials and meshes that are the
+/// same in several (a region's copy of a model the base or another region has).
+pub(crate) struct Merged {
+    scene: Scene,
+    exposure: f32,
+    materials: HashMap<String, usize>,
+    meshes: HashMap<u64, usize>,
+}
+
+impl Merged {
+    pub fn new(base: Scene, exposure: f32) -> Merged {
+        let materials = base.materials.iter().enumerate().map(|(i, m)| (material_key(m), i)).collect();
+        let meshes = base.meshes.iter().enumerate().map(|(i, m)| (vertices_key(m), i)).collect();
+        Merged { scene: base, exposure, materials, meshes }
+    }
+
+    /// Adds a region, read with `exposure` (its lights scaled to the base's).
+    pub fn add(&mut self, mut region: Scene, exposure: f32) {
+        let scene = &mut self.scene;
+        let material: Vec<usize> = region
+            .materials
+            .drain(..)
+            .map(|m| {
+                let key = material_key(&m);
+                *self.materials.entry(key).or_insert_with(|| {
+                    scene.materials.push(m);
+                    scene.materials.len() - 1
+                })
+            })
+            .collect();
+        let mesh: Vec<usize> = region
+            .meshes
+            .drain(..)
+            .map(|m| {
+                *self.meshes.entry(vertices_key(&m)).or_insert_with(|| {
+                    scene.meshes.push(m);
+                    scene.meshes.len() - 1
+                })
+            })
+            .collect();
+        let groups = scene.lods.len() as u32;
+        let lod = |l: Option<(u32, u8)>| l.map(|(g, level)| (g + groups, level));
+        scene.lods.append(&mut region.lods);
+        scene.parts.extend(region.parts.into_iter().map(|mut p| {
+            p.material = material[p.material];
+            p.lod = lod(p.lod);
+            p
+        }));
+        scene.placements.extend(region.placements.into_iter().map(|mut p| {
+            p.mesh = mesh[p.mesh];
+            p.material = material[p.material];
+            p.lod = lod(p.lod);
+            p
+        }));
+        let scale = if exposure > 0.0 { self.exposure / exposure } else { 1.0 };
+        scene.lamps.extend(region.lamps.into_iter().map(|mut l| {
+            l.intensity *= scale;
+            l
+        }));
+        scene.sun = scene.sun.take().or(region.sun);
+        scene.dome = scene.dome.take().or(region.dome);
+        scene.bounds = (scene.bounds.0.min(region.bounds.0), scene.bounds.1.max(region.bounds.1));
+        scene.shadowless.extend(region.shadowless);
+        scene.splats.append(&mut region.splats);
+    }
+
+    pub fn finish(self) -> Scene {
+        self.scene
+    }
+}
+
+fn material_key(m: &Material) -> String {
+    serde_json::to_string(m).unwrap_or_default()
+}
+
+fn vertices_key(m: &Mesh) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytemuck::cast_slice::<Vertex, u8>(&m.vertices).hash(&mut h);
+    h.finish()
 }

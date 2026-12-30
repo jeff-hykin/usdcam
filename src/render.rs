@@ -80,6 +80,15 @@ pub struct Options {
     pub memory: crate::look::Memory,
     /// Texels on the longest side of bloom's largest picture (`Look::bloom_size`).
     pub bloom_size: u32,
+    /// Lamps farther than this from every camera are left out (`Look::lamp_distance`); 0: none are.
+    pub lamp_distance: f32,
+    /// Still geometry farther than this from every camera is not drawn, by cells `cell_size` on a side (`Look`).
+    pub draw_distance: f32,
+    pub cell_size: f32,
+    /// Draws built on the GPU (Bevy's indirect draws) rather than batched on the CPU (`Look::indirect_drawing`).
+    pub indirect_drawing: bool,
+    /// How the light bake is made (`Look::bake`).
+    pub bake: crate::look::Bake,
     pub style: Style,
     /// Leave out what is outside the view (Bevy always does: kept for the API).
     pub cull: bool,
@@ -121,7 +130,8 @@ static PLAIN_MATERIALS: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 
 /// `PLAIN_MATERIALS` for the GPU the engine runs on.
 fn plain_materials(adapter: &wgpu::AdapterInfo) -> bool {
-    adapter.backend == wgpu::Backend::Vulkan && adapter.vendor == 0x10de
+    // USDCAM_PLAIN_MATERIALS=1: the NVIDIA path anywhere, to test it on another GPU.
+    std::env::var_os("USDCAM_PLAIN_MATERIALS").is_some() || (adapter.backend == wgpu::Backend::Vulkan && adapter.vendor == 0x10de)
 }
 
 impl MaterialHandle {
@@ -539,6 +549,9 @@ pub(crate) struct Engine {
     eyes: Vec<Option<glam::Vec3>>,
     /// How GPU memory is taken, filled and given back (the look's).
     memory: crate::look::Memory,
+    /// `Look::lamp_distance`, and which lamps (by `built.lamps` index) it leaves out now.
+    lamp_distance: f32,
+    lamps_out: Vec<bool>,
     /// Updates drawn, and the one after which GPU memory is logged next.
     frames: u64,
     memory_log_at: u64,
@@ -594,6 +607,12 @@ fn headless(memory: &crate::look::Memory) -> Result<SubApps, String> {
                 render_creation: WgpuSettings {
                     backends: Some(backends),
                     power_preference: wgpu::PowerPreference::HighPerformance,
+                    // USDCAM_GPU_TIMING: each render pass's GPU time (timestamp queries, Vulkan and DX12).
+                    features: if std::env::var_os("USDCAM_GPU_TIMING").is_some() {
+                        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+                    } else {
+                        wgpu::Features::empty()
+                    },
                     // Small blocks (`look::Memory::gpu_block_min_megabytes`, 8-64 MB by default, wgpu's own 128-256): a block
                     // goes back only once all in it is freed, so streamed meshes and textures free memory (CudaLaptop:
                     // 1.88 vs 2.02 GB, fps the same).
@@ -618,6 +637,9 @@ fn headless(memory: &crate::look::Memory) -> Result<SubApps, String> {
                 },
             }),
     );
+    if std::env::var_os("USDCAM_GPU_TIMING").is_some() {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     bevy::asset::embedded_asset!(app, "shaders/baked_ao.wesl");
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusion>>::default());
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, StillOcclusion>>::default());
@@ -642,7 +664,10 @@ impl Engine {
     fn new(scene: &Scene, moving: &BTreeSet<usize>, hidden: &BTreeSet<usize>, options: &Options) -> Result<Engine, String> {
         // The thread that makes the engine is the one that draws with it.
         interactive_thread();
-        let mut apps = headless(&options.memory)?;
+        let mut apps = {
+            let _made_or_destroyed = GPU_LIFETIME.lock().unwrap_or_else(|p| p.into_inner());
+            headless(&options.memory)?
+        };
         let render = apps.sub_apps.get(&RenderApp.intern()).ok_or("no render app")?.world();
         let device = render.resource::<RenderDevice>().wgpu_device().clone();
         let queue: wgpu::Queue = (**render.resource::<RenderQueue>()).clone();
@@ -671,7 +696,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -716,6 +741,12 @@ impl Engine {
             Transform::IDENTITY,
         ));
         // Ambient occlusion (Bevy's screen-space AO, its radius the look's) needs one sample a pixel: SMAA smooths the edges then.
+        // Draws batched on the CPU, not built on the GPU (`Look::indirect_drawing`): the GPU's indirect draws remade
+        // ~1500 buffers and ~1000 descriptor sets a frame, 12.5 vs 5.3 ms of a frame's CPU on NVIDIA (Linux, Vulkan)
+        // and slower on an M5 Max too (131 vs 145 fps a camera).
+        if !options.indirect_drawing {
+            camera.insert(bevy::render::view::NoIndirectDrawing);
+        }
         let occlusion = options.grade.occlusion;
         if occlusion.on() {
             camera.insert((Msaa::Off, Smaa::default()));
@@ -886,10 +917,14 @@ impl Engine {
                 }
             }
         }
+        if let Some(cells) = self.built.cells.as_mut() {
+            cells.update(world, &eyes);
+        }
         // Each lod group's level, from the camera nearest it (cameras far apart each see what is near them in detail).
         if !eyes.is_empty() {
             let (focal, threshold, slack) = self.lod;
-            for g in &mut self.built.lods {
+            let cells = self.built.cells.as_ref();
+            for g in self.built.lods.iter_mut().filter(|g| g.cell.is_none_or(|c| cells.is_none_or(|cells| cells.shown(c)))) {
                 let center = match g.body.and_then(|b| poses.get(&b)) {
                     Some(pose) => pose.transform_point3(g.center),
                     None => g.center,
@@ -906,6 +941,19 @@ impl Engine {
                         }
                     }
                     g.level = Some(level);
+                }
+            }
+        }
+        // Lamps farther than `Look::lamp_distance` from every camera are left out of every view.
+        if self.lamp_distance > 0.0 && !eyes.is_empty() {
+            self.lamps_out.resize(self.built.lamps.len(), false);
+            for (i, lamp) in self.built.lamps.iter().enumerate() {
+                let out = eyes.iter().all(|e| e.distance(lamp.position) > self.lamp_distance);
+                if out != self.lamps_out[i] {
+                    self.lamps_out[i] = out;
+                    if let Ok(mut e) = world.get_entity_mut(lamp.entity) {
+                        e.insert(if out { Visibility::Hidden } else { Visibility::Inherited });
+                    }
                 }
             }
         }
@@ -983,7 +1031,32 @@ impl Engine {
         }
         // Drawn before the frame when it can be (it needs its picture and textures on the GPU, a frame after they are made).
         let _ = self.draw_still();
-        self.apps.update();
+        // Bevy's `SubApps::update`, timed by part (USDCAM_FRAME_TIMING): the main world, extracting, the render world.
+        let started = std::time::Instant::now();
+        self.apps.main.run_default_schedule();
+        let main = started.elapsed().as_secs_f64();
+        let mut extract = 0.0;
+        for (_, sub_app) in self.apps.sub_apps.iter_mut() {
+            let at = std::time::Instant::now();
+            sub_app.extract(self.apps.main.world_mut());
+            extract += at.elapsed().as_secs_f64();
+            sub_app.update();
+        }
+        self.apps.main.world_mut().clear_trackers();
+        let render = started.elapsed().as_secs_f64() - main - extract;
+        if let Some(store) = self.apps.main.world().get_resource::<bevy::diagnostic::DiagnosticsStore>() {
+            let mut passes: Vec<(f64, String)> = store
+                .iter()
+                .filter(|d| d.path().as_str().ends_with("elapsed_gpu"))
+                .filter_map(|d| Some((d.smoothed()?, d.path().as_str().trim_start_matches("render/").trim_end_matches("/elapsed_gpu").to_string())))
+                .collect();
+            passes.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let line = passes.iter().take(14).map(|(ms, name)| format!("{name} {ms:.2}")).collect::<Vec<_>>().join(", ");
+            GPU_TIMES.with(|g| *g.borrow_mut() = Some(line));
+        }
+        FRAME_TIMES.with(|t| {
+            t.borrow_mut().add(4, main).add(5, extract).add(6, render);
+        });
         // A frame drawn before every pipeline it needs exists (a shader still loading, a pipeline still compiling)
         // leaves things out, and one drawn before its environment map was made whole lights it otherwise: draw it
         // again until neither is so.
@@ -1196,6 +1269,46 @@ impl Engine {
     }
 }
 
+thread_local! {
+    /// USDCAM_GPU_TIMING: the passes' GPU times (Bevy's render diagnostics), the largest first, logged with the frame times.
+    static GPU_TIMES: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// USDCAM_FRAME_TIMING=1: where a frame's time goes, logged each 300 frames.
+    static FRAME_TIMES: std::cell::RefCell<FrameTimes> = std::cell::RefCell::new(FrameTimes::default());
+}
+
+/// Mean milliseconds a frame (every camera drawn together) in the Bevy update, encoding and submitting, waiting for
+/// the GPU, and copying out.
+#[derive(Default)]
+struct FrameTimes {
+    sums: [f64; 7],
+    frames: u32,
+}
+
+impl FrameTimes {
+    fn add(&mut self, at: usize, seconds: f64) -> &mut Self {
+        self.sums[at] += seconds;
+        self
+    }
+
+    fn tick(&mut self) {
+        self.frames += 1;
+        if self.frames >= 300 && GPU_TIMES.with(|g| g.borrow().is_some()) {
+            GPU_TIMES.with(|g| {
+                if let Some(line) = g.borrow_mut().take() {
+                    tracing::info!(passes = %line, "GPU time a frame by pass, ms");
+                }
+            });
+        }
+        if self.frames >= 300 {
+            if std::env::var_os("USDCAM_FRAME_TIMING").is_some() {
+                let ms = self.sums.map(|s| s * 1000.0 / f64::from(self.frames));
+                tracing::info!(update_ms = ms[0], submit_ms = ms[1], wait_ms = ms[2], copy_ms = ms[3], main_ms = ms[4], extract_ms = ms[5], render_ms = ms[6], "frame times");
+            }
+            *self = FrameTimes::default();
+        }
+    }
+}
+
 /// How many times a frame is drawn again while its pipelines are still being made before it is handed back as it is (a shader that never loads).
 const MAX_REDRAWS: usize = 1000;
 
@@ -1366,12 +1479,28 @@ fn locked(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 
 /// One camera on a stage drawn by Bevy, and what it hands back.
 pub struct Renderer {
-    engine: Arc<Mutex<Engine>>,
+    // Dropped in `Drop` under `GPU_LIFETIME` (the last renderer of an engine destroys its GPU device).
+    engine: std::mem::ManuallyDrop<Arc<Mutex<Engine>>>,
     camera: usize,
-    output: Output,
+    output: std::mem::ManuallyDrop<Output>,
     /// The readback buffer of the frame `render_into` started last.
     pending: Option<usize>,
     pub adapter: wgpu::AdapterInfo,
+}
+
+/// Held while a GPU device is made or destroyed: NVIDIA's Vulkan driver (595, Linux) deadlocks when one thread
+/// destroys a device while another makes an instance (cameras made and dropped on several threads at once).
+static GPU_LIFETIME: Mutex<()> = Mutex::new(());
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        let _made_or_destroyed = GPU_LIFETIME.lock().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: each is dropped once, here, and never used after.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.output);
+            std::mem::ManuallyDrop::drop(&mut self.engine);
+        }
+    }
 }
 
 impl Renderer {
@@ -1394,7 +1523,7 @@ impl Renderer {
             let camera = e.add_camera(&output, options);
             (output, camera, e.adapter.clone())
         };
-        Ok(Renderer { engine, camera, output, pending: None, adapter })
+        Ok(Renderer { engine: std::mem::ManuallyDrop::new(engine), camera, output: std::mem::ManuallyDrop::new(output), pending: None, adapter })
     }
 
     /// Another view of the same scene in the same Bevy app: its own lens, target and readback; the scene's entities, meshes, textures and materials shared with this one.
@@ -1455,10 +1584,15 @@ impl Renderer {
         }
         let mut e = locked(&engine);
         let cameras: Vec<(usize, Vec3, Mat3)> = renderers.iter().zip(views).map(|(r, &(eye, optical))| (r.camera, eye, optical)).collect();
+        let started = std::time::Instant::now();
         e.update(&cameras, poses);
+        let updated = started.elapsed().as_secs_f64();
         let mut encoder = e.device.create_command_encoder(&Default::default());
         let at: Vec<usize> = renderers.iter_mut().map(|r| r.output.encode(&e.queue, &mut encoder)).collect();
         let index = e.queue.submit([encoder.finish()]);
+        FRAME_TIMES.with(|t| {
+            t.borrow_mut().add(0, updated).add(1, started.elapsed().as_secs_f64() - updated).tick();
+        });
         for (r, &at) in renderers.iter_mut().zip(&at) {
             r.output.submitted(at, index.clone());
         }
@@ -1468,8 +1602,14 @@ impl Renderer {
     /// Wait for readback buffer `at`'s frame and copy it into `out`.
     pub(crate) fn collect(&mut self, at: usize, out: &mut Vec<u8>) -> Result<(), String> {
         let device = locked(&self.engine).device.clone();
+        let started = std::time::Instant::now();
         self.output.wait(&device, at)?;
-        self.output.take(at, out)
+        let waited = started.elapsed().as_secs_f64();
+        let taken = self.output.take(at, out);
+        FRAME_TIMES.with(|t| {
+            t.borrow_mut().add(2, waited).add(3, started.elapsed().as_secs_f64() - waited);
+        });
+        taken
     }
 
     /// The stage's splats' depth along the optical axis per pixel of `lens` from `eye` (None when it has none): see `Engine::splat_depth`.
