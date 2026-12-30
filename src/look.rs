@@ -209,7 +209,7 @@ pub struct Bake {
     pub pages_at_once: u32,
     /// How many texels are lit as one batch (~80 bytes each until lit).
     pub texels_at_once: u32,
-    /// Light the bake on the GPU (hardware ray queries) where it can; else, and off, on the CPU.
+    /// Light the bake on the GPU (hardware ray queries) where it has them (on by default); else, and off, on the CPU.
     pub gpu: bool,
     /// Texels the GPU lights a submission (a long one would trip a driver's watchdog).
     pub gpu_texels_per_submit: u32,
@@ -218,7 +218,7 @@ pub struct Bake {
 impl Default for Bake {
     fn default() -> Self {
         let d = crate::bake::Settings::default();
-        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None, stream_pages: false, pages_at_once: d.pages_at_once, texels_at_once: d.texels_at_once, gpu: d.gpu, gpu_texels_per_submit: d.gpu_texels_per_submit }
+        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None, stream_pages: false, pages_at_once: d.pages_at_once, texels_at_once: d.texels_at_once, gpu: true, gpu_texels_per_submit: d.gpu_texels_per_submit }
     }
 }
 
