@@ -296,3 +296,71 @@ fn streamed_pages_keep_their_density_an_area_a_page() {
         }
     }
 }
+
+#[test]
+fn the_gpu_lights_texels_as_the_cpu_does() {
+    if !usdcam::bake::gpu_available() {
+        eprintln!("no GPU with ray queries: skipped");
+        return;
+    }
+    let (mut scene, lamp) = stage();
+    // A gray material, so light bounces.
+    scene.materials = vec![usdcam::scene::Material {
+        color: [0.5; 3],
+        texture: None,
+        roughness: 0.5,
+        clearcoat: 0.0,
+        clearcoat_roughness: 0.01,
+        opacity: 1.0,
+        emission: [0.0; 3],
+        texture_scale: [1.0; 4],
+        texture_bias: [0.0; 4],
+        texture_wrap: [usdcam::scene::Wrap::Repeat; 2],
+        normal_map: None,
+        roughness_map: None,
+        metallic: None,
+        metallic_map: None,
+        st_transform: None,
+        vertex_color: false,
+        opacity_from_texture: false,
+        alpha_cutoff: None,
+    }];
+    let sky = |d: Vec3| Vec3::new(0.2, 0.3, 0.5) * (0.5 + 0.5 * d.z.max(0.0));
+    let moon_light = Some((Vec3::new(0.3, 0.2, -1.0).normalize(), Vec3::new(0.05, 0.06, 0.1)));
+    let black = |_: Vec3| Vec3::ZERO;
+    let lamps = [lamp];
+    // Each light alone, then all: (name, lamps, sky, moon, bounce rays).
+    let cases: [(&str, &[Lamp], &(dyn Fn(Vec3) -> Vec3 + Sync), Option<(Vec3, Vec3)>, u32); 5] = [
+        ("lamp", &lamps, &black, None, 0),
+        ("sky", &[], &sky, None, 0),
+        ("moon", &[], &black, moon_light, 0),
+        ("lamp bounce", &lamps, &black, None, 64),
+        ("all", &lamps, &sky, moon_light, 64),
+    ];
+    let mut worst = 0.0f32;
+    for (name, lamps, sky, moon, bounce_rays) in cases {
+        let light = Light { lamps, sky, moon };
+        let cpu = Settings { texels_per_meter: 4.0, page_size: 512, sky_rays: 256, bounce_rays, ..Default::default() };
+        let gpu = Settings { gpu: true, ..cpu };
+        let (a, b) = (bake(&scene, &|_| true, &light, &cpu), bake(&scene, &|_| true, &light, &gpu));
+        let (mut sum_a, mut sum_b, mut same_slots, mut covered) = (Vec3::ZERO, Vec3::ZERO, 0usize, 0usize);
+        for (page, (page_a, page_b)) in a.pages.iter().zip(&b.pages).enumerate() {
+            for (k, (ta, tb)) in page_a.iter().zip(page_b).enumerate() {
+                if ta[3].to_f32() == 0.0 {
+                    continue;
+                }
+                covered += 1;
+                sum_a += Vec3::new(ta[0].to_f32(), ta[1].to_f32(), ta[2].to_f32());
+                sum_b += Vec3::new(tb[0].to_f32(), tb[1].to_f32(), tb[2].to_f32());
+                same_slots += usize::from(a.slots[page][k] == b.slots[page][k]);
+            }
+        }
+        let ratio = (sum_b + 1e-6) / (sum_a + 1e-6);
+        eprintln!("{name}: covered {covered}, cpu light {sum_a}, gpu/cpu {ratio}, same slots {:.3}", same_slots as f32 / covered as f32);
+        worst = worst.max((ratio - Vec3::ONE).abs().max_element());
+        assert!(same_slots as f32 / covered as f32 > 0.97, "{name}: slots differ");
+    }
+    let ratio = Vec3::splat(1.0 + worst);
+    assert!((ratio - Vec3::ONE).abs().max_element() < 0.02, "gpu/cpu light {ratio}");
+}
+

@@ -43,6 +43,7 @@ mod stream;
 mod cells;
 mod page_stream;
 mod occluders;
+mod gpu_bake;
 mod geometry_stream;
 mod still_shadow;
 pub mod splat;

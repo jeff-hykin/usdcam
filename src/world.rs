@@ -1011,6 +1011,8 @@ pub(crate) fn build(
             stream_pages: b.stream_pages,
             pages_at_once: b.pages_at_once.max(1),
             texels_at_once: b.texels_at_once.max(1),
+            gpu: b.gpu,
+            gpu_texels_per_submit: b.gpu_texels_per_submit.max(1),
             ..Default::default()
         };
         // moonShadows 3: the moon's light and still geometry's shadow of it baked too, in a slot where it is the brightest.

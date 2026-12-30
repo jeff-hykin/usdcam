@@ -120,6 +120,12 @@ impl Occluders {
         (self.placed.iter().map(|p| self.shapes[p.shape].triangles.len()).sum(), self.shapes.iter().map(|s| s.triangles.len()).sum())
     }
 
+    /// The shapes (triangles in their own space, their texture coordinates) and placements (shape, material,
+    /// transform), as the GPU bake builds its acceleration structures from them (`gpu_bake`).
+    pub fn parts(&self) -> (Vec<(&[Triangle], &[[[f32; 2]; 3]])>, Vec<(usize, usize, Affine3A)>) {
+        (self.shapes.iter().map(|s| (&s.triangles[..], &s.uvs[..])).collect(), self.placed.iter().map(|p| (p.shape, p.material, p.to_world)).collect())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.top.is_none()
     }

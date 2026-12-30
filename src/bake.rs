@@ -71,6 +71,17 @@ pub struct Settings {
     /// MB). Left out of a bake's key (it changes no texel).
     #[serde(default = "default_texels_at_once", skip_serializing)]
     pub texels_at_once: u32,
+    /// Light the texels on the GPU (`gpu_bake`: hardware ray queries, as Unity's and Unreal's GPU lightmappers),
+    /// where it has them; else, and off, on the CPU. Its noise differs from the CPU's, so it is in a bake's key when on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gpu: bool,
+    /// Texels the GPU lights a submission: a long one would trip a driver's watchdog. Left out of a bake's key.
+    #[serde(default = "default_gpu_texels_per_submit", skip_serializing)]
+    pub gpu_texels_per_submit: u32,
+}
+
+fn default_gpu_texels_per_submit() -> u32 {
+    1 << 16
 }
 
 fn default_texels_at_once() -> u32 {
@@ -90,7 +101,7 @@ pub const MAX_SLOTS: usize = 4;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, stream_pages: false, slot_lamps: MAX_SLOTS as u32, pages_at_once: default_pages_at_once(), texels_at_once: default_texels_at_once() }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, stream_pages: false, slot_lamps: MAX_SLOTS as u32, pages_at_once: default_pages_at_once(), texels_at_once: default_texels_at_once(), gpu: false, gpu_texels_per_submit: default_gpu_texels_per_submit() }
     }
 }
 
@@ -415,6 +426,11 @@ pub const MAX_PAGES: u32 = 16;
 
 /// Bake the stage's still geometry: parts and placements not on a `moving` or `hidden` body. Each lod group's
 /// levels are all baked (any may be shown); every still triangle at its group's finest level occludes.
+/// Whether this machine's GPU can light a bake (`Settings::gpu`: hardware ray queries).
+pub fn gpu_available() -> bool {
+    crate::gpu_bake::available()
+}
+
 pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings) -> Baked {
     bake_into(scene, still, light, settings, None)
 }
@@ -760,8 +776,63 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
         texels.par_iter_mut().for_each(|t| t.1 = unocclude(t.1, t.3, texel));
         (texels, lamps)
     };
-    // Texels lit (`texel_light`), in parallel, so a large instance (a street's ground) is not one thread's work.
+    // On the GPU (`Settings::gpu`), where it can.
+    let gpu = settings.gpu.then(|| {
+        let (shapes, placements) = occluders.parts();
+        let mut materials = masks.gpu_materials(&albedos);
+        // A placement naming a material the stage lacks is solid and white, as the CPU's rays take it.
+        let named = placements.iter().map(|p| p.1 + 1).max().unwrap_or(0);
+        materials.0.resize(materials.0.len().max(named), crate::gpu_bake::GpuMaterial { albedo: [1.0; 3], mask: -1, ..bytemuck::Zeroable::zeroed() });
+        let far = 2.0 * (scene.bounds.1 - scene.bounds.0).length() + 1000.0;
+        let inputs = crate::gpu_bake::Inputs { shapes, placements, materials: materials.0, masks: materials.1, far };
+        crate::gpu_bake::GpuBaker::new(&inputs, light, &reaches, settings)
+    });
+    let gpu = match gpu {
+        Some(Ok(gpu)) => {
+            log("made the GPU bake's acceleration structures");
+            Some(gpu)
+        }
+        Some(Err(error)) => {
+            tracing::warn!(%error, "the bake's texels are lit on the CPU");
+            None
+        }
+        None => None,
+    };
+    // Texels lit (`texel_light`): on the GPU, or in parallel on the CPU (so a large instance, a street's ground, is not
+    // one thread's work).
     let light_texels = |jobs: &[Job]| -> Vec<(Vec3, [u8; 2 * MAX_SLOTS])> {
+        if let Some(gpu) = &gpu {
+            let mut lamp_ids: Vec<u32> = Vec::new();
+            let mut last: Option<(*const usize, u32)> = None;
+            let gpu_jobs: Vec<crate::gpu_bake::GpuJob> = jobs
+                .iter()
+                .map(|j| {
+                    let offset = match last {
+                        Some((at, offset)) if at == j.lamps.as_ptr() => offset,
+                        _ => {
+                            let offset = lamp_ids.len() as u32;
+                            lamp_ids.extend(j.lamps.iter().map(|&l| l as u32));
+                            last = Some((j.lamps.as_ptr(), offset));
+                            offset
+                        }
+                    };
+                    crate::gpu_bake::GpuJob {
+                        point: j.point.to_array(),
+                        texel: j.texel,
+                        normal: j.normal.to_array(),
+                        lamp_offset: offset,
+                        face: j.face.to_array(),
+                        lamp_count: j.lamps.len() as u32,
+                        seed: [j.seed as u32, (j.seed >> 32) as u32],
+                        pad: [0; 2],
+                    }
+                })
+                .collect();
+            match gpu.light(&gpu_jobs, &lamp_ids) {
+                Ok(lit) => return lit,
+                Err(error) => tracing::warn!(%error, "a batch of the bake's texels is lit on the CPU"),
+            }
+        }
         jobs.par_iter().map(|j| texel_light(j.point, j.normal, j.face, j.texel, j.lamps, light, &reaches, settings, j.seed, &open, &sky_open, &bounced)).collect()
     };
     // An instance's lit texels into its page, dilated past its edges.
@@ -975,6 +1046,41 @@ impl Masks {
             })
             .collect();
         Masks { by_material, clear: scene.materials.iter().map(|m| m.opacity < 0.5).collect() }
+    }
+
+    /// Each material as the GPU bake's rays meet it (its color as light bounces off it, `albedos`), and the cut-out
+    /// masks' alpha pictures its layers name.
+    fn gpu_materials(&self, albedos: &[Vec3]) -> (Vec<crate::gpu_bake::GpuMaterial>, Vec<&image::GrayImage>) {
+        let mut pictures: Vec<&image::GrayImage> = Vec::new();
+        let mut layer_of: HashMap<*const image::GrayImage, i32> = HashMap::new();
+        let wrap = |w: crate::scene::Wrap| match w {
+            crate::scene::Wrap::Repeat => 0,
+            crate::scene::Wrap::Clamp => 1,
+            crate::scene::Wrap::Mirror => 2,
+            crate::scene::Wrap::Black => 3,
+        };
+        let materials = (0..self.clear.len())
+            .map(|k| {
+                let mut out = crate::gpu_bake::GpuMaterial { albedo: albedos.get(k).copied().unwrap_or(Vec3::ONE).to_array(), clear: u32::from(self.clear[k]), mask: -1, ..bytemuck::Zeroable::zeroed() };
+                if let Some(Some(mask)) = self.by_material.get(k) {
+                    let picture: &image::GrayImage = &mask.alpha;
+                    out.mask = *layer_of.entry(picture as *const _).or_insert_with(|| {
+                        pictures.push(picture);
+                        pictures.len() as i32 - 1
+                    });
+                    let m = &mask.material;
+                    out.wrap = [wrap(m.texture_wrap[0]), wrap(m.texture_wrap[1])];
+                    if let Some(st) = m.st_transform {
+                        out.has_st = 1;
+                        out.st0 = [st[0][0], st[0][1], st[0][2], 0.0];
+                        out.st1 = [st[1][0], st[1][1], st[1][2], 0.0];
+                    }
+                    out.alpha = [m.texture_scale[3], m.texture_bias[3], m.opacity, mask.threshold];
+                }
+                out
+            })
+            .collect();
+        (materials, pictures)
     }
 
     fn any(&self) -> bool {
