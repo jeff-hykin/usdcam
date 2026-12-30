@@ -8,10 +8,13 @@ use std::collections::HashMap;
 
 struct Cell {
     parent: Entity,
+    key: (i32, i32),
     /// What its children cover, x and y.
     low: glam::Vec2,
     high: glam::Vec2,
     shown: bool,
+    /// What is put in it or reads it (`add`, `cell_of`) and has not let it go (`release`); none: it is gone.
+    users: usize,
 }
 
 pub(crate) struct Cells {
@@ -19,13 +22,15 @@ pub(crate) struct Cells {
     distance: f32,
     keys: HashMap<(i32, i32), usize>,
     cells: Vec<Cell>,
+    /// Cells let go (their parents gone), to take again: an index never moves.
+    free: Vec<usize>,
     /// The eyes it last judged from: it judges again once one has moved a quarter of a cell (or one comes or goes).
     judged: Vec<glam::Vec3>,
 }
 
 impl Cells {
     pub fn new(size: f32, distance: f32) -> Cells {
-        Cells { size: size.max(1.0), distance, keys: HashMap::new(), cells: Vec::new(), judged: Vec::new() }
+        Cells { size: size.max(1.0), distance, keys: HashMap::new(), cells: Vec::new(), free: Vec::new(), judged: Vec::new() }
     }
 
     /// Puts `entity` (a still mesh, its bounding sphere `center`, `radius`) under its cell, made on first use.
@@ -41,16 +46,48 @@ impl Cells {
         index
     }
 
-    /// The cell `point` is in, made on first use.
+    /// The cell `point` is in, made on first use; one user more of it.
     pub fn cell_of(&mut self, world: &mut World, point: glam::Vec3) -> usize {
         let key = ((point.x / self.size).floor() as i32, (point.y / self.size).floor() as i32);
         if let Some(&index) = self.keys.get(&key) {
+            self.cells[index].users += 1;
             return index;
         }
         let parent = world.spawn((Transform::IDENTITY, Visibility::Inherited)).id();
-        self.cells.push(Cell { parent, low: point.truncate(), high: point.truncate(), shown: true });
-        self.keys.insert(key, self.cells.len() - 1);
-        self.cells.len() - 1
+        let cell = Cell { parent, key, low: point.truncate(), high: point.truncate(), shown: true, users: 1 };
+        let index = match self.free.pop() {
+            Some(index) => {
+                self.cells[index] = cell;
+                index
+            }
+            None => {
+                self.cells.push(cell);
+                self.cells.len() - 1
+            }
+        };
+        self.keys.insert(key, index);
+        index
+    }
+
+    /// One user fewer of cell `index` (from `add` or `cell_of`): with none left its parent goes (what was put in it
+    /// gone already) and its index is taken again.
+    pub fn release(&mut self, world: &mut World, index: usize) {
+        let Some(cell) = self.cells.get_mut(index).filter(|c| c.users > 0) else { return };
+        cell.users -= 1;
+        if cell.users > 0 {
+            return;
+        }
+        if let Ok(e) = world.get_entity_mut(cell.parent) {
+            e.despawn();
+        }
+        self.keys.remove(&cell.key);
+        self.free.push(index);
+    }
+
+    /// The cells with a parent in the world.
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.cells.iter().filter(|c| c.users > 0).count()
     }
 
     pub fn shown(&self, cell: usize) -> bool {
@@ -65,7 +102,7 @@ impl Cells {
         }
         self.judged = eyes.to_vec();
         let mut changed = false;
-        for cell in &mut self.cells {
+        for cell in self.cells.iter_mut().filter(|c| c.users > 0) {
             let near = eyes.iter().map(|e| e.truncate().clamp(cell.low, cell.high).distance(e.truncate())).fold(f32::INFINITY, f32::min);
             let shown = near <= self.distance;
             if shown != cell.shown {

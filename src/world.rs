@@ -1956,6 +1956,8 @@ struct LiveCell {
     materials: Vec<usize>,
     shared: Vec<(u64, bool, bool)>,
     lods: Vec<usize>,
+    /// The draw distance's cells it put its root in or its lod groups read (`cells::Cells::release` when it goes).
+    grid: Vec<usize>,
 }
 
 impl Live {
@@ -2214,14 +2216,17 @@ impl Built {
         }
         let root = world.spawn((Transform::IDENTITY, Visibility::Inherited)).id();
         world.entity_mut(root).add_children(&spawned.entities);
+        let mut grid = Vec::new();
         if let Some(cells) = self.cells.as_mut() {
             let (low, high) = scene.bounds;
-            cells.add(world, root, (low + high) / 2.0, (high - low).length() / 2.0);
+            grid.push(cells.add(world, root, (low + high) / 2.0, (high - low).length() / 2.0));
         }
         let mut slots = Vec::with_capacity(lods.len());
         for mut g in lods {
             if let (Some(cells), None) = (self.cells.as_mut(), g.body) {
-                g.cell = Some(cells.cell_of(world, g.center));
+                let at = cells.cell_of(world, g.center);
+                grid.push(at);
+                g.cell = Some(at);
             }
             let at = match live.free_lods.pop() {
                 Some(at) => {
@@ -2243,7 +2248,7 @@ impl Built {
                 .collect();
             geometry.add(world, meshes);
         }
-        live.cells.insert(id, LiveCell { root, entities: spawned.entities, materials: used, shared: shared_keys, lods: slots });
+        live.cells.insert(id, LiveCell { root, entities: spawned.entities, materials: used, shared: shared_keys, lods: slots, grid });
         staged
     }
 
@@ -2255,6 +2260,11 @@ impl Built {
             geometry.remove(&cell.entities);
         }
         world.despawn(cell.root);
+        if let Some(cells) = self.cells.as_mut() {
+            for at in cell.grid {
+                cells.release(world, at);
+            }
+        }
         for at in cell.lods {
             self.lods[at] = Lod::retired();
             self.live.free_lods.push(at);

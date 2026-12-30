@@ -620,6 +620,8 @@ pub(crate) struct Engine {
     probe_misses: std::collections::HashSet<(i32, i32, i32)>,
     /// A large map's cells streamed in and out by where the cameras are (`crate::partition`), None for a stage read whole.
     partition: Option<crate::partition::Partition>,
+    /// Each camera's own partition settings (by camera index): the cameras are the partition's streaming sources.
+    sources: Vec<Option<crate::look::Partition>>,
 }
 
 /// A cell's reflections: the light probe Bevy's shiny surfaces in it read.
@@ -753,8 +755,8 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), partition: None };
-        engine.partition = options.partition.as_ref().map(|(settings, index)| crate::partition::Partition::new(Arc::clone(index), *settings, engine.built.live.context().clone()));
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), partition: None, sources: Vec::new() };
+        engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
         engine.probe_key = options.reflections.and_then(|r| probe_key(&engine.built, &r, options));
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
@@ -889,6 +891,7 @@ impl Engine {
             crate::gaussians::camera(world, entity, index);
         }
         self.cameras.push(entity);
+        self.sources.push(options.partition.as_ref().map(|(settings, _)| *settings));
         (self.splats_ready, self.splats_settled) = (false, false);
         // The splat plugin indexes its cameras by order: the position pass's camera stays after every view's.
         if let Some(pass) = &self.depth {
@@ -951,7 +954,8 @@ impl Engine {
             self.eyes[index] = Some(glam::Vec3::from_array(eye.to_array()));
         }
         let eyes: Vec<glam::Vec3> = self.eyes.iter().flatten().copied().collect();
-        self.stream_cells(&eyes, false);
+        let sources = self.sources_at(None);
+        self.stream_cells(&sources, false);
         if let (false, Some(geometry)) = (eyes.is_empty(), self.built.geometry.as_mut()) {
             // GPU memory logged again a few frames after meshes come or go (Bevy frees a buffer once it empties).
             if geometry.update(self.apps.main.world_mut(), &eyes) {
@@ -1182,17 +1186,24 @@ impl Engine {
         tracing::warn!("pipelines still waiting after {MAX_REDRAWS} redraws of a frame");
     }
 
-    /// A large map's cells into and out of the world for cameras at `eyes` (`partition::Partition::update`): the first
+    /// The partition's streaming sources: each camera last drawn at its eye with its own settings, and `also` (a
+    /// camera's eye about to be drawn, by its index).
+    fn sources_at(&self, also: Option<(usize, glam::Vec3)>) -> Vec<crate::partition::Source> {
+        let at = |index: usize, eye: glam::Vec3| self.sources.get(index).copied().flatten().map(|settings| crate::partition::Source { eye, settings });
+        self.eyes.iter().enumerate().filter_map(|(i, e)| at(i, (*e)?)).chain(also.and_then(|(i, eye)| at(i, eye))).collect()
+    }
+
+    /// A large map's cells into and out of the world for `sources` (`partition::Partition::update`): the first
     /// view's, and with `wait`, every cell in range joins now, its images staged before the frame; later ones' images
     /// go to Bevy as they come.
-    fn stream_cells(&mut self, eyes: &[glam::Vec3], wait: bool) {
+    fn stream_cells(&mut self, sources: &[crate::partition::Source], wait: bool) {
         let Some(partition) = self.partition.as_mut() else { return };
-        if eyes.is_empty() {
+        if sources.is_empty() {
             return;
         }
         let first = wait || !partition.settled();
         let before = partition.loaded().0;
-        let images = partition.update(self.apps.main.world_mut(), &mut self.built, eyes, wait);
+        let images = partition.update(self.apps.main.world_mut(), &mut self.built, sources, wait);
         if partition.loaded().0 != before {
             self.memory_logged = false;
             self.memory_log_at = self.frames + 3;
@@ -2316,9 +2327,8 @@ impl Renderer {
     pub(crate) fn cells_near(&mut self, eye: Vec3) -> Option<(u64, Vec<Arc<Scene>>)> {
         let mut e = locked(&self.engine);
         e.partition.as_ref()?;
-        let mut eyes: Vec<glam::Vec3> = e.eyes.iter().flatten().copied().collect();
-        eyes.push(glam::Vec3::from_array(eye.to_array()));
-        e.stream_cells(&eyes, true);
+        let sources = e.sources_at(Some((self.cameras[0].0, glam::Vec3::from_array(eye.to_array()))));
+        e.stream_cells(&sources, true);
         e.partition.as_ref().map(crate::partition::Partition::loaded)
     }
 
@@ -2347,5 +2357,25 @@ impl Renderer {
         if let Some(partition) = locked(&self.engine).partition.as_mut() {
             partition.finish_asked();
         }
+    }
+
+    /// The draw distance's cells with a parent in the world.
+    #[cfg(test)]
+    pub(crate) fn grid_cells(&self) -> usize {
+        locked(&self.engine).built.cells.as_ref().map_or(0, crate::cells::Cells::count)
+    }
+
+    /// Holds the partition's worker (it takes no cell) or lets it go on.
+    #[cfg(test)]
+    pub(crate) fn hold_cells(&self, held: bool) {
+        if let Some(partition) = locked(&self.engine).partition.as_ref() {
+            partition.hold(held);
+        }
+    }
+
+    /// The cells asked of the partition's worker, the next first, and those it took (`partition::Partition::asked`).
+    #[cfg(test)]
+    pub(crate) fn asked_cells(&self) -> (Vec<String>, Vec<String>) {
+        locked(&self.engine).partition.as_ref().map(crate::partition::Partition::asked).unwrap_or_default()
     }
 }

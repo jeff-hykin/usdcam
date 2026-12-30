@@ -18,9 +18,11 @@
 //! (`world::prepare_cell`: its textures decoded, its meshes built) and joins the world on the drawing thread
 //! (`world::Built::add_cell`), the nearest first and about a budget a frame; one farther than the range times the
 //! unload factor from every camera leaves it (`world::Built::remove_cell`). The first frame, and a depth image, wait for
-//! every cell in range.
+//! every cell in range. The worker takes the nearest cell asked first, the queue judged again each frame from where
+//! the cameras are now (a cell no camera is in range of any more is dropped from it). Each camera is a source with
+//! its own range and unload factor (`Look::partition` of the camera).
 
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use bevy::prelude::*;
 
@@ -42,13 +44,63 @@ enum State {
     Missing,
 }
 
+/// A streaming source: a camera's eye and its own settings (`Look::partition`).
+#[derive(Clone, Copy)]
+pub(crate) struct Source {
+    pub eye: glam::Vec3,
+    pub settings: crate::look::Partition,
+}
+
+/// The cells asked of the worker with how near a camera each is, the farthest first (the nearest is taken from the end).
+#[derive(Default)]
+struct Asked {
+    cells: Vec<(usize, f32)>,
+    /// The worker takes none while held (tests), and stops once closed.
+    held: bool,
+    closed: bool,
+    /// The cells it took, in order (tests).
+    #[cfg(test)]
+    taken: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Queue {
+    asked: Mutex<Asked>,
+    wake: Condvar,
+}
+
+impl Queue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Asked> {
+        self.asked.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The nearest cell asked, waiting for one; None once closed.
+    fn take(&self) -> Option<usize> {
+        let mut asked = self.lock();
+        loop {
+            if asked.closed {
+                return None;
+            }
+            if !asked.held {
+                if let Some((i, _)) = asked.cells.pop() {
+                    #[cfg(test)]
+                    asked.taken.push(i);
+                    return Some(i);
+                }
+            }
+            asked = self.wake.wait(asked).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
 pub(crate) struct Partition {
     index: Arc<RegionIndex>,
-    settings: crate::look::Partition,
     context: CellContext,
     states: Vec<State>,
     ready: Vec<(usize, Prepared)>,
-    ask: mpsc::Sender<usize>,
+    queue: Arc<Queue>,
+    /// Whether a worker thread takes the queue (else cells are made ready on the drawing thread).
+    worker: bool,
     got: mpsc::Receiver<(usize, Option<Prepared>)>,
     /// Whether a view has been judged (the first waits for every cell in range).
     settled: bool,
@@ -69,22 +121,22 @@ fn prepare(info: &crate::cache::CellInfo, context: &CellContext) -> Option<Prepa
 
 impl Partition {
     /// No cell in the world yet, and a worker to make them ready.
-    pub fn new(index: Arc<RegionIndex>, settings: crate::look::Partition, context: CellContext) -> Partition {
-        let (ask, asked) = mpsc::channel::<usize>();
+    pub fn new(index: Arc<RegionIndex>, context: CellContext) -> Partition {
+        let queue = Arc::new(Queue::default());
         let (give, got) = mpsc::channel();
-        let (worker_index, worker_context) = (Arc::clone(&index), context.clone());
+        let (worker_index, worker_context, worker_queue) = (Arc::clone(&index), context.clone(), Arc::clone(&queue));
         let started = std::thread::Builder::new().name("usdcam cells".into()).spawn(move || {
-            for i in asked {
+            while let Some(i) = worker_queue.take() {
                 if give.send((i, prepare(&worker_index.cells[i], &worker_context))).is_err() {
                     return;
                 }
             }
         });
-        if let Err(error) = started {
+        if let Err(error) = &started {
             tracing::error!(%error, "no thread to read a large map's cells: they are read on the drawing thread");
         }
         let states = index.cells.iter().map(|_| State::Away).collect();
-        Partition { index, settings, context, states, ready: Vec::new(), ask, got, settled: false, generation: 0 }
+        Partition { index, context, states, ready: Vec::new(), queue, worker: started.is_ok(), got, settled: false, generation: 0 }
     }
 
     /// Cell `i` made ready (waiting to join the world), or missing.
@@ -98,46 +150,55 @@ impl Partition {
         }
     }
 
-    /// Meters on the ground from the nearest eye to cell `i`'s bounds.
-    fn distance(&self, i: usize, eyes: &[glam::Vec3]) -> f32 {
+    /// How cell `i` stands to `sources`: meters on the ground from the nearest eye to its bounds, whether a source
+    /// has it in its loading range, and whether one keeps it (within its range times its unload factor).
+    fn judge(&self, i: usize, sources: &[Source]) -> (f32, bool, bool) {
         let (low, high) = self.index.cells[i].bounds;
-        eyes.iter().map(|e| e.truncate().clamp(low.truncate(), high.truncate()).distance(e.truncate())).fold(f32::INFINITY, f32::min)
+        let (mut nearest, mut wanted, mut kept) = (f32::INFINITY, false, false);
+        for s in sources {
+            let d = s.eye.truncate().clamp(low.truncate(), high.truncate()).distance(s.eye.truncate());
+            nearest = nearest.min(d);
+            wanted |= d <= s.settings.loading_range;
+            kept |= d <= s.settings.loading_range * s.settings.unload_factor.max(1.0);
+        }
+        (nearest, wanted, kept)
     }
 
-    /// Cells into and out of the world for cameras at `eyes`: those out past the unload distance leave, those within
-    /// the loading range are asked of the worker, and those it has made ready join, the nearest first, about the budget
-    /// (at least one a frame). With `wait` (and on the first call) every cell in range joins now. The images they bring,
-    /// their handles reserved, for Bevy.
-    pub fn update(&mut self, world: &mut World, built: &mut Built, eyes: &[glam::Vec3], wait: bool) -> Vec<(Handle<Image>, Image)> {
-        if eyes.is_empty() {
+    /// Cells into and out of the world for `sources` (the cameras): those past every source's unload distance leave,
+    /// those within a source's loading range are asked of the worker (the nearest taken first; those no longer in
+    /// range dropped from what it is asked), and those it has made ready join, the nearest first, about the largest
+    /// source's budget (at least one a frame). With `wait` (and on the first call) every cell in range joins now. The
+    /// images they bring, their handles reserved, for Bevy.
+    pub fn update(&mut self, world: &mut World, built: &mut Built, sources: &[Source], wait: bool) -> Vec<(Handle<Image>, Image)> {
+        if sources.is_empty() {
             return Vec::new();
         }
         let wait = wait || !self.settled;
         self.settled = true;
-        let distances: Vec<f32> = (0..self.states.len()).map(|i| self.distance(i, eyes)).collect();
-        let range = self.settings.loading_range;
-        let keep = range * self.settings.unload_factor.max(1.0);
+        let judged: Vec<(f32, bool, bool)> = (0..self.states.len()).map(|i| self.judge(i, sources)).collect();
+        let distances: Vec<f32> = judged.iter().map(|j| j.0).collect();
         while let Ok((i, prepared)) = self.got.try_recv() {
             if matches!(self.states[i], State::Loading) {
                 self.made(i, prepared);
             }
         }
-        for i in (0..self.states.len()).filter(|&i| distances[i] > keep) {
+        for (i, &(_, wanted, kept)) in judged.iter().enumerate() {
             match self.states[i] {
-                State::Loaded(_) => {
+                State::Loaded(_) if !kept => {
                     built.remove_cell(world, i);
                     self.generation += 1;
                     self.states[i] = State::Away;
                 }
-                State::Loading | State::Ready => self.states[i] = State::Away,
-                State::Away | State::Missing => {}
+                State::Loading | State::Ready if !wanted => self.states[i] = State::Away,
+                _ => {}
             }
         }
         self.ready.retain(|(i, _)| matches!(self.states[*i], State::Ready));
+        let wanted = |i: usize| judged[i].1;
         if wait {
-            // Every cell in range not yet ready, made ready now on every core (one asked of the worker as well is
+            // Every cell in range not yet ready, made ready now on every core (one the worker is making as well is
             // dropped when it comes back).
-            let now: Vec<usize> = (0..self.states.len()).filter(|&i| distances[i] <= range && matches!(self.states[i], State::Away | State::Loading)).collect();
+            let now: Vec<usize> = (0..self.states.len()).filter(|&i| wanted(i) && matches!(self.states[i], State::Away | State::Loading)).collect();
             let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(now.len().max(1));
             let (index, context) = (&self.index, &self.context);
             let made: Vec<(usize, Option<Prepared>)> = std::thread::scope(|s| {
@@ -150,21 +211,34 @@ impl Partition {
             for (i, prepared) in made {
                 self.made(i, prepared);
             }
-        } else {
-            let mut wanted: Vec<usize> = (0..self.states.len()).filter(|&i| distances[i] <= range && matches!(self.states[i], State::Away)).collect();
-            wanted.sort_by(|&a, &b| distances[a].total_cmp(&distances[b]));
-            for i in wanted {
-                if self.ask.send(i).is_ok() {
-                    self.states[i] = State::Loading;
-                } else {
-                    let prepared = prepare(&self.index.cells[i], &self.context);
-                    self.made(i, prepared);
-                }
+            let states = &self.states;
+            self.queue.lock().cells.retain(|(i, _)| matches!(states[*i], State::Loading));
+        } else if !self.worker {
+            let away: Vec<usize> = (0..self.states.len()).filter(|&i| wanted(i) && matches!(self.states[i], State::Away)).collect();
+            for i in away {
+                let prepared = prepare(&self.index.cells[i], &self.context);
+                self.made(i, prepared);
             }
+        } else {
+            // What the worker is asked, judged again: those no longer loading dropped, the rest by how near a camera
+            // is now, the cells newly in range added, the nearest taken first.
+            let mut asked = self.queue.lock();
+            asked.cells.retain(|(i, _)| matches!(self.states[*i], State::Loading));
+            for (i, d) in &mut asked.cells {
+                *d = distances[*i];
+            }
+            let away: Vec<usize> = (0..self.states.len()).filter(|&i| wanted(i) && matches!(self.states[i], State::Away)).collect();
+            for i in away {
+                self.states[i] = State::Loading;
+                asked.cells.push((i, distances[i]));
+            }
+            asked.cells.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+            drop(asked);
+            self.queue.wake.notify_all();
         }
         // The nearest first, within the budget.
-        self.ready.sort_by(|a, b| distances[a.0].total_cmp(&distances[b.0]));
-        let budget = crate::look::Memory::bytes(self.settings.budget_megabytes_per_frame);
+        self.ready.sort_by(|a, b| distances[a.0].total_cmp(&distances[b.0]).then(a.0.cmp(&b.0)));
+        let budget = sources.iter().map(|s| crate::look::Memory::bytes(s.settings.budget_megabytes_per_frame)).max().unwrap_or(0);
         let mut spent = 0;
         let mut staged = Vec::new();
         let mut joining = std::mem::take(&mut self.ready).into_iter();
@@ -193,6 +267,21 @@ impl Partition {
         }
     }
 
+    /// Holds the worker (it takes no cell) or lets it go on.
+    #[cfg(test)]
+    pub fn hold(&self, held: bool) {
+        self.queue.lock().held = held;
+        self.queue.wake.notify_all();
+    }
+
+    /// The keys of the cells asked of the worker and not yet taken, the next taken first, and of those it took, in order.
+    #[cfg(test)]
+    pub fn asked(&self) -> (Vec<String>, Vec<String>) {
+        let asked = self.queue.lock();
+        let key = |&i: &usize| self.index.cells[i].key.clone();
+        (asked.cells.iter().rev().map(|(i, _)| key(i)).collect(), asked.taken.iter().map(key).collect())
+    }
+
     /// Whether a view has been judged.
     pub fn settled(&self) -> bool {
         self.settled
@@ -214,6 +303,13 @@ impl Partition {
     /// The keys (`cache::CellInfo::key`) of the cells in the world.
     pub fn loaded_keys(&self) -> Vec<String> {
         self.states.iter().zip(&self.index.cells).filter(|(s, _)| matches!(s, State::Loaded(_))).map(|(_, c)| c.key.clone()).collect()
+    }
+}
+
+impl Drop for Partition {
+    fn drop(&mut self) {
+        self.queue.lock().closed = true;
+        self.queue.wake.notify_all();
     }
 }
 
@@ -323,6 +419,103 @@ mod tests {
             assert_eq!(now.len(), frame + 1);
             assert!(now.contains(&cell.key), "frame {frame} joins {}", cell.key);
         }
+    }
+
+    /// The keys of the cells within `range` of (x, y), the nearest first.
+    fn within(index: &crate::cache::RegionIndex, x: f32, y: f32, range: f32) -> Vec<String> {
+        let mut near: Vec<&crate::cache::CellInfo> = index.cells.iter().filter(|c| ground_distance(c, x, y) <= range).collect();
+        near.sort_by(|a, b| ground_distance(a, x, y).total_cmp(&ground_distance(b, x, y)));
+        near.into_iter().map(|c| c.key.clone()).collect()
+    }
+
+    /// Whether `keys` go from the nearest to (x, y) to the farthest.
+    fn nearest_first(index: &crate::cache::RegionIndex, keys: &[String], x: f32, y: f32) -> bool {
+        let d: Vec<f32> = keys.iter().map(|k| ground_distance(index.cells.iter().find(|c| &c.key == k).unwrap(), x, y)).collect();
+        d.windows(2).all(|w| w[0] <= w[1])
+    }
+
+    #[test]
+    fn the_worker_takes_the_nearest_cell_first_and_drops_those_the_camera_left() {
+        private_cache();
+        let look = streamed(20.0, 1.25, 16.0);
+        let stage = Stage::open(WORLD, &look, &Default::default()).unwrap();
+        let index = stage.partition.clone().unwrap();
+        let mut camera = Camera::new(&stage, Lens::from_fovy(64, 48, 60.0), look).unwrap();
+        camera.render(&over(-1000.0, -1000.0)).unwrap();
+        // The worker held: what one corner asks waits in its queue, the nearest first.
+        camera.renderer.hold_cells(true);
+        camera.render(&over(0.0, 0.0)).unwrap();
+        let first = within(&index, 0.0, 0.0, 20.0);
+        let (asked, taken) = camera.renderer.asked_cells();
+        assert!(first.len() >= 3 && taken.is_empty(), "{first:?} {taken:?}");
+        assert_eq!(asked.iter().collect::<BTreeSet<_>>(), first.iter().collect::<BTreeSet<_>>());
+        assert!(nearest_first(&index, &asked, 0.0, 0.0), "{asked:?}");
+        // At the far corner: none of the first corner's cells are asked any more, the far corner's are, nearest first.
+        camera.render(&over(40.0, 40.0)).unwrap();
+        let far = within(&index, 40.0, 40.0, 20.0);
+        assert!(far.len() >= 3 && far.iter().all(|k| !first.contains(k)), "{far:?} {first:?}");
+        let (asked, _) = camera.renderer.asked_cells();
+        assert_eq!(asked.iter().collect::<BTreeSet<_>>(), far.iter().collect::<BTreeSet<_>>());
+        assert!(nearest_first(&index, &asked, 40.0, 40.0), "{asked:?}");
+        // Let go, it takes them nearest first and only them; they join, and none of the first corner's.
+        camera.renderer.hold_cells(false);
+        camera.renderer.finish_asked_cells();
+        let (asked, taken) = camera.renderer.asked_cells();
+        assert!(asked.is_empty());
+        assert_eq!(taken.iter().collect::<BTreeSet<_>>(), far.iter().collect::<BTreeSet<_>>());
+        assert!(nearest_first(&index, &taken, 40.0, 40.0), "{taken:?}");
+        camera.render(&over(40.0, 40.0)).unwrap();
+        assert_eq!(loaded(&camera), far.into_iter().collect());
+    }
+
+    #[test]
+    fn two_cameras_each_stream_the_cells_in_their_own_range() {
+        private_cache();
+        let (near_range, far_range) = (4.0, 15.0);
+        let near_look = streamed(near_range, 1.25, 16.0);
+        let stage = Stage::open(WORLD, &near_look, &Default::default()).unwrap();
+        let index = stage.partition.clone().unwrap();
+        let lens = Lens::from_fovy(64, 48, 60.0);
+        let mut a = Camera::new(&stage, lens.clone(), near_look).unwrap();
+        let mut b = a.another(lens, streamed(far_range, 1.25, 16.0), &crate::Agx::builtin()).unwrap();
+        a.render(&over(3.0, 5.0)).unwrap();
+        let a_cells: BTreeSet<String> = within(&index, 3.0, 5.0, near_range).into_iter().collect();
+        assert!(!a_cells.is_empty());
+        assert_eq!(loaded(&a), a_cells);
+        // The second camera, across the grid, brings the cells in its own (larger) range; the first keeps its own.
+        b.render(&over(45.0, 35.0)).unwrap();
+        b.renderer.finish_asked_cells();
+        b.render(&over(45.0, 35.0)).unwrap();
+        let b_cells: BTreeSet<String> = within(&index, 45.0, 35.0, far_range).into_iter().collect();
+        let beyond_near: Vec<&String> = b_cells.iter().filter(|k| !within(&index, 45.0, 35.0, near_range * 1.25).contains(k)).collect();
+        assert!(!beyond_near.is_empty(), "the second camera's range reaches cells the first's would not");
+        assert_eq!(loaded(&a), a_cells.union(&b_cells).cloned().collect());
+        // The first camera leaves: its cells go, the second's stay.
+        a.render(&over(-1000.0, 5.0)).unwrap();
+        assert_eq!(loaded(&b), b_cells);
+    }
+
+    #[test]
+    fn the_draw_distances_cells_made_for_a_cell_go_with_it() {
+        private_cache();
+        let look = Look { draw_distance: 1000.0, cell_size: 3.0, ..streamed(30.0, 1.25, 16.0) };
+        let stage = Stage::open(WORLD, &look, &Default::default()).unwrap();
+        let mut camera = Camera::new(&stage, Lens::from_fovy(64, 48, 60.0), look).unwrap();
+        let far = over(-1000.0, -1000.0);
+        camera.render(&far).unwrap();
+        let base = (camera.renderer.counts(), camera.renderer.grid_cells());
+        camera.render(&over(20.0, 20.0)).unwrap();
+        camera.renderer.finish_asked_cells();
+        for _ in 0..3 {
+            camera.render(&over(20.0, 20.0)).unwrap();
+        }
+        assert_eq!(loaded(&camera).len(), 16);
+        assert!(camera.renderer.grid_cells() > base.1, "{} grid cells, {} with the base alone", camera.renderer.grid_cells(), base.1);
+        for _ in 0..3 {
+            camera.render(&far).unwrap();
+        }
+        assert!(loaded(&camera).is_empty());
+        assert_eq!((camera.renderer.counts(), camera.renderer.grid_cells()), base);
     }
 
     /// A copy of the fixture whose first two cells each hold a sign painted with one texture.
