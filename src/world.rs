@@ -327,6 +327,22 @@ enum Wanted {
     MetalRough { roughness: Option<(String, u8)>, metallic: Option<(String, u8)>, wrap: [Wrap; 2] },
 }
 
+/// A material's emissiveColor texture, decoded as a color.
+fn emission_texture(m: &crate::scene::Material) -> Option<Wanted> {
+    m.emission_map.as_ref().map(|e| Wanted::Color { file: e.file.clone(), raw: e.raw, wrap: e.wrap })
+}
+
+/// A material's occlusion texture: Bevy reads occlusion from red, so a map read from another channel (a packed
+/// metallic-roughness picture's) is left out.
+fn occlusion_texture(m: &crate::scene::Material) -> Option<Wanted> {
+    let o = m.occlusion_map.as_ref()?;
+    if o.channel != 0 && o.channel != 4 {
+        tracing::warn!(file = o.file, channel = o.channel, "an occlusion texture read from other than red is left out");
+        return None;
+    }
+    Some(Wanted::Color { file: o.file.clone(), raw: true, wrap: o.wrap })
+}
+
 fn sampler(wrap: [Wrap; 2]) -> ImageSampler {
     let address = |w: Wrap| match w {
         Wrap::Repeat => ImageAddressMode::Repeat,
@@ -871,6 +887,8 @@ pub(crate) fn build(
             wanted.push(Wanted::Normal { file: n.file.clone(), wrap: n.wrap });
         }
         wanted.extend(metal_rough(m));
+        wanted.extend(emission_texture(m));
+        wanted.extend(occlusion_texture(m));
     }
     wanted.sort();
     wanted.dedup();
@@ -930,6 +948,8 @@ pub(crate) fn build(
                 }
             }
             let metal_rough_texture = metal_rough(m).and_then(|w| images.get(&w).cloned());
+            let emissive_texture = emission_texture(m).and_then(|w| images.get(&w).cloned());
+            let occlusion_texture = occlusion_texture(m).and_then(|w| images.get(&w).cloned());
             let standard = StandardMaterial {
                 base_color: Color::linear_rgba(m.color[0] * s[0], m.color[1] * s[1], m.color[2] * s[2], m.opacity),
                 base_color_texture: tex,
@@ -940,7 +960,13 @@ pub(crate) fn build(
                 perceptual_roughness: m.roughness_map.as_ref().map_or(m.roughness, factor),
                 metallic: m.metallic_map.as_ref().map_or(m.metallic.unwrap_or(0.0), factor),
                 // usdcam 0.1's diffuse-only materials (no metallic input): Bevy's dielectric 4% reflectance stays.
-                emissive: LinearRgba::rgb(m.emission[0], m.emission[1], m.emission[2]),
+                // A texture's glow times its scale (UsdUVTexture's), else the constant's.
+                emissive: match &m.emission_map {
+                    Some(e) if emissive_texture.is_some() => LinearRgba::rgb(e.scale[0], e.scale[1], e.scale[2]),
+                    _ => LinearRgba::rgb(m.emission[0], m.emission[1], m.emission[2]),
+                },
+                emissive_texture,
+                occlusion_texture,
                 alpha_mode: match (m.opacity_from_texture, m.alpha_cutoff) {
                     (true, Some(cut)) => AlphaMode::Mask(cut),
                     (true, None) => AlphaMode::Blend,
@@ -962,6 +988,8 @@ pub(crate) fn build(
             out.extend(m.texture.as_ref().map(|(f, raw)| Wanted::Color { file: f.clone(), raw: *raw, wrap: m.texture_wrap }));
             out.extend(m.normal_map.as_ref().map(|n| Wanted::Normal { file: n.file.clone(), wrap: n.wrap }));
             out.extend(metal_rough(m));
+            out.extend(emission_texture(m));
+            out.extend(occlusion_texture(m));
             out
         };
         let by_material: Vec<Vec<Wanted>> = scene.materials.iter().map(wants).collect();

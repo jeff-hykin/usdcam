@@ -113,6 +113,10 @@ pub struct Material {
     /// A tangent-space normal map (UsdPreviewSurface `normal`).
     #[serde(default)]
     pub normal_map: Option<Map>,
+    /// emissiveColor's texture: the glow per texel (times its scale).
+    pub emission_map: Option<Map>,
+    /// occlusion's texture: how much of the ambient light reaches each texel (1 all of it).
+    pub occlusion_map: Option<Map>,
     #[serde(default)]
     pub roughness_map: Option<Map>,
     /// `metallic` as a value, None when unauthored.
@@ -1140,6 +1144,8 @@ impl Materials<'_> {
             texture_bias: [0.0; 4],
             texture_wrap: [Wrap::Repeat; 2],
             normal_map: None,
+            emission_map: None,
+            occlusion_map: None,
             roughness_map: None,
             metallic: None,
             metallic_map: None,
@@ -1232,6 +1238,7 @@ impl Materials<'_> {
                     if self.textures {
                         for (channel, input, slot) in [
                             (&surface.normal, "inputs:normal", &mut material.normal_map),
+                            (&surface.emissive_color, "inputs:emissiveColor", &mut material.emission_map),
                         ] {
                             if let Channel::Texture(file) = channel {
                                 *slot = map_of(stage, shader, input, file);
@@ -1240,6 +1247,7 @@ impl Materials<'_> {
                         for (channel, input, slot) in [
                             (&surface.roughness, "inputs:roughness", &mut material.roughness_map),
                             (&surface.metallic, "inputs:metallic", &mut material.metallic_map),
+                            (&surface.occlusion, "inputs:occlusion", &mut material.occlusion_map),
                         ] {
                             if let Channel::Texture(file) = channel {
                                 *slot = map_of(stage, shader, input, file);

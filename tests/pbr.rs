@@ -82,3 +82,16 @@ fn a_clamped_texture_does_not_repeat() {
     assert!(clamped[1] > 2 * clamped[0], "clamped {clamped:?}");
     assert!(repeated[0] > 2 * repeated[1], "repeated {repeated:?}");
 }
+
+#[test]
+fn an_emissive_texture_glows_where_its_texels_say() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/emissive.usda");
+    let stage = Stage::open(path, &Look::default(), &Default::default()).unwrap();
+    assert!(stage.scene.materials.iter().any(|m| m.emission_map.is_some()), "emissiveColor's texture read");
+    let (lens, pose) = above();
+    let image = Camera::new(&stage, lens.clone(), Look::default()).unwrap().render(&pose).unwrap();
+    // The texture's left half red, its right half green; the quad is black and unlit, so only its glow shows.
+    let (left, right) = (at(&image, &lens, &pose, -1.0, 0.0), at(&image, &lens, &pose, 1.0, 0.0));
+    assert!(left[0] > 100 && left[0] > 3 * left[1], "left {left:?}");
+    assert!(right[1] > 100 && right[1] > 3 * right[0], "right {right:?}");
+}

@@ -317,6 +317,8 @@ fn the_gpu_lights_texels_as_the_cpu_does() {
         texture_bias: [0.0; 4],
         texture_wrap: [usdcam::scene::Wrap::Repeat; 2],
         normal_map: None,
+        emission_map: None,
+        occlusion_map: None,
         roughness_map: None,
         metallic: None,
         metallic_map: None,
