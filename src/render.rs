@@ -102,6 +102,8 @@ pub struct Options {
     pub remap: Option<std::sync::Arc<crate::lens::Remap>>,
     /// Depth of field (`look::Focus`): what is nearer or farther than its distance blurs, as through a real lens.
     pub focus: Option<crate::look::Focus>,
+    /// Reflections of the stage in shiny surfaces (`look::Reflections`); the first camera's are the engine's.
+    pub reflections: Option<crate::look::Reflections>,
 }
 
 /// The image a renderer hands back.
@@ -572,6 +574,15 @@ pub(crate) struct Engine {
     stall_warned: bool,
     /// Where the last stall stood (things waiting, environment still filtering): a frame there is not drawn again.
     stalled_at: Option<(usize, bool)>,
+    /// `Look::reflections`, and the cubes drawn for it by cell (x, y, height).
+    reflections: Option<crate::look::Reflections>,
+    probes: HashMap<(i32, i32, i32), Probe>,
+}
+
+/// A cell's reflections: the light probe Bevy's shiny surfaces in it read.
+struct Probe {
+    entity: Entity,
+    center: glam::Vec3,
 }
 
 /// Where the sky's environment map is in being made (see `Engine::settle_environment`).
@@ -699,7 +710,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new() };
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -1088,6 +1099,10 @@ impl Engine {
         FRAME_TIMES.with(|t| {
             t.borrow_mut().add(4, main).add(5, extract).add(6, render);
         });
+        // The reflections a camera's new surroundings need, drawn before this frame is drawn again with them.
+        if self.capture_probes(views) {
+            self.apps.update();
+        }
         // A frame drawn before every pipeline it needs exists (a shader still loading, a pipeline still compiling)
         // leaves things out, and one drawn before its environment map was made whole lights it otherwise: draw it
         // again until neither is so.
@@ -1503,6 +1518,241 @@ impl Engine {
 
 /// The position pass's target among the cameras' (theirs are numbered by camera from 0).
 const DEPTH_TARGET: u32 = u32::MAX;
+/// A reflection cube's six faces' targets, below the position pass's.
+const PROBE_TARGET: u32 = u32::MAX - 1;
+
+/// A cube's faces as Bevy samples them (its cubemaps' z turned around): each face's right, down and forward in the
+/// world, in its layer order (+x, -x, +y, -y, then -z and +z of the world).
+const CUBE_FACES: [[[f32; 3]; 3]; 6] = [
+    [[0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]],
+    [[0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0]],
+    [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+    [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+    [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+    [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
+];
+
+impl Engine {
+    /// Draw the reflection cubes the cells around the cameras in `views` lack (`look::Reflections`), and let go of
+    /// the farthest past the most kept. Whether any was drawn (the frame is then to be drawn again).
+    fn capture_probes(&mut self, views: &[(usize, Vec3, Mat3)]) -> bool {
+        let Some(r) = self.reflections else { return false };
+        if views.is_empty() || (self.built.stream.is_some() && !self.textures_settled) {
+            return false;
+        }
+        let s = r.spacing.max(1.0);
+        let mut wanted: Vec<((i32, i32, i32), glam::Vec3)> = Vec::new();
+        for &(_, eye, _) in views {
+            let (cx, cy, cz) = ((eye.x / s).floor() as i32, (eye.y / s).floor() as i32, (eye.z / s).floor() as i32);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    let key = (cx + dx, cy + dy, cz);
+                    if !self.probes.contains_key(&key) && !wanted.iter().any(|w| w.0 == key) {
+                        let center = glam::Vec3::new((key.0 as f32 + 0.5) * s, (key.1 as f32 + 0.5) * s, (eye.z * 4.0).round() / 4.0);
+                        wanted.push((key, center));
+                    }
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        for &(key, center) in &wanted {
+            match self.capture_probe(center, r) {
+                Ok(entity) => {
+                    self.probes.insert(key, Probe { entity, center });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "reflections not drawn: the stage reflects the sky alone");
+                    self.reflections = None;
+                    return false;
+                }
+            }
+        }
+        // The farthest from every camera go past the most kept.
+        let eyes: Vec<glam::Vec3> = views.iter().map(|v| v.1).collect();
+        while self.probes.len() > r.most.max(9) {
+            let far = self.probes.iter().map(|(k, p)| (*k, eyes.iter().map(|e| e.distance(p.center)).fold(f32::MAX, f32::min))).max_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((key, _)) = far else { break };
+            if let Some(p) = self.probes.remove(&key) {
+                self.apps.main.world_mut().despawn(p.entity);
+            }
+        }
+        tracing::info!(cubes = wanted.len(), kept = self.probes.len(), seconds = started.elapsed().as_secs_f64(), "reflections drawn");
+        true
+    }
+
+    /// Draw the stage all round `center` into a cube (the other cameras idle meanwhile), read it back with its
+    /// smaller levels (a box filter: the rougher a surface the smaller the level it reads), and place it as a light
+    /// probe over its cell. The probe's entity.
+    fn capture_probe(&mut self, center: glam::Vec3, r: crate::look::Reflections) -> Result<Entity, String> {
+        let size = r.size.max(4).next_power_of_two();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reflection cube"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: crate::output::LIGHT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let lens = crate::lens::Pinhole { width: size, height: size, fx: size as f32 / 2.0, fy: size as f32 / 2.0, cx: (size as f32 - 1.0) / 2.0, cy: (size as f32 - 1.0) / 2.0 };
+        let (near, clear) = (self.near, self.built.clear);
+        let sky = self.built.sky.as_ref().map(|s| s.sky.clone());
+        let world = self.apps.main.world_mut();
+        let first = self.cameras.first().copied();
+        let environment = first.and_then(|e| world.get::<EnvironmentMapLight>(e).cloned());
+        // The cameras drawing frames idle while the cube is drawn.
+        let mut idle: Vec<(Entity, bool)> = Vec::new();
+        for e in self.cameras.iter().copied().chain(self.depth.as_ref().map(|d| d.camera)) {
+            if let Some(mut c) = world.get_mut::<Camera>(e) {
+                idle.push((e, c.is_active));
+                c.is_active = false;
+            }
+        }
+        let mut faces = Vec::new();
+        for (k, [right, down, forward]) in CUBE_FACES.iter().enumerate() {
+            let handle = ManualTextureViewHandle(PROBE_TARGET - k as u32);
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: k as u32,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            world.resource_mut::<ManualTextureViews>().insert(handle, ManualTextureView { texture_view: view.into(), size: UVec2::splat(size), view_format: crate::output::LIGHT });
+            let optical = Mat3::from_cols(Vec3::from_array(*right), Vec3::from_array(*down), Vec3::from_array(*forward));
+            let mut face = world.spawn((
+                Camera3d::default(),
+                RenderTarget::TextureView(handle),
+                RenderLayers::from_layers(&[0, crate::world::STILL_LAYER]),
+                Projection::custom(PinholeProjection { lens, near }),
+                Hdr,
+                Tonemapping::None,
+                DebandDither::Disabled,
+                Exposure { ev100: -(1.2f32.log2()) },
+                Camera { order: -1 - k as isize, is_active: true, clear_color: ClearColorConfig::Custom(Color::linear_rgb(clear.x, clear.y, clear.z)), ..default() },
+                Msaa::Off,
+                bevy::render::view::NoIndirectDrawing,
+                camera_transform(center, optical),
+            ));
+            if let Some(sky) = &sky {
+                face.insert(Skybox { image: Some(sky.clone()), brightness: 1.0, ..default() });
+            }
+            if let Some(light) = &environment {
+                face.insert(light.clone());
+            }
+            faces.push((face.id(), handle));
+        }
+        // Drawn once every pipeline the faces need is made (they are queued by the first draw), or no more are coming.
+        self.apps.update();
+        let mut last = usize::MAX;
+        for _ in 0..MAX_REDRAWS {
+            let waiting = self.waiting_count();
+            if waiting == 0 || waiting == last {
+                break;
+            }
+            last = waiting;
+            self.apps.update();
+        }
+        self.apps.update();
+        let world = self.apps.main.world_mut();
+        for (entity, handle) in faces {
+            world.despawn(entity);
+            world.resource_mut::<ManualTextureViews>().remove(&handle);
+        }
+        for (e, active) in idle {
+            if let Some(mut c) = world.get_mut::<Camera>(e) {
+                c.is_active = active;
+            }
+        }
+        // Read back, and each smaller level the mean of four texels of the one above.
+        let row = (size * 8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("reflection cube"),
+            size: u64::from(row) * u64::from(size) * 6,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size) } },
+            wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+        );
+        let index = self.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).map_err(|e| e.to_string())?;
+        let layers: Vec<Vec<[f32; 4]>> = {
+            let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
+            let s = size as usize;
+            (0..6)
+                .map(|layer| {
+                    (0..s)
+                        .flat_map(|y| {
+                            let at = (layer * s + y) * row as usize;
+                            bytemuck::cast_slice::<u8, [half::f16; 4]>(&data[at..at + s * 8]).iter().map(|p| p.map(|c| c.to_f32())).collect::<Vec<_>>()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        buffer.unmap();
+        let levels = size.trailing_zeros() + 1;
+        let mut bytes: Vec<u8> = Vec::new();
+        for mut level in layers {
+            let mut side = size as usize;
+            loop {
+                bytes.extend(level.iter().flat_map(|p| p.map(half::f16::from_f32)).flat_map(|c| c.to_le_bytes()));
+                if side == 1 {
+                    break;
+                }
+                let half_side = side / 2;
+                level = (0..half_side * half_side)
+                    .map(|i| {
+                        let (x, y) = (2 * (i % half_side), 2 * (i / half_side));
+                        let [a, b, c, d] = [level[y * side + x], level[y * side + x + 1], level[(y + 1) * side + x], level[(y + 1) * side + x + 1]];
+                        std::array::from_fn(|k| (a[k] + b[k] + c[k] + d[k]) / 4.0)
+                    })
+                    .collect();
+                side = half_side;
+            }
+        }
+        let mut image = Image::default();
+        image.data = Some(bytes);
+        image.texture_descriptor.size = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 };
+        image.texture_descriptor.mip_level_count = levels;
+        image.texture_descriptor.format = crate::output::LIGHT;
+        image.texture_descriptor.dimension = wgpu::TextureDimension::D2;
+        image.texture_view_descriptor = Some(wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() });
+        image.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+        let world = self.apps.main.world_mut();
+        let specular = world.resource_mut::<Assets<Image>>().add(image);
+        // What is not baked takes its diffuse light as the cameras do (the reflections are the specular alone).
+        let diffuse = match environment {
+            Some(light) => light.diffuse_map,
+            None => {
+                let a = self.built.ambient;
+                EnvironmentMapLight::solid_color(&mut world.resource_mut::<Assets<Image>>(), Color::linear_rgb(a.x, a.y, a.z)).diffuse_map
+            }
+        };
+        let s = r.spacing.max(1.0);
+        let probe = world
+            .spawn((
+                LightProbe { falloff: bevy::math::Vec3::splat(0.2) },
+                // What a street reflects is mostly beyond the cell (buildings, the far road): seen as if far away, not
+                // as if on the cell's box (Bevy's default, for a probe filling a room).
+                bevy::light::ParallaxCorrection::None,
+                EnvironmentMapLight { diffuse_map: diffuse, specular_map: specular, intensity: 1.0, rotation: Quat::IDENTITY, affects_lightmapped_mesh_diffuse: false },
+                // The cell, overlapping its neighbors as much as it fades out toward them.
+                Transform::from_translation(bevy::math::Vec3::from_array(center.to_array())).with_scale(bevy::math::Vec3::splat(s * 1.25)),
+            ))
+            .id();
+        Ok(probe)
+    }
+}
 
 fn locked(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
     engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner())

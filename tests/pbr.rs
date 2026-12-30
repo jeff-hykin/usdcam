@@ -95,3 +95,21 @@ fn an_emissive_texture_glows_where_its_texels_say() {
     assert!(left[0] > 100 && left[0] > 3 * left[1], "left {left:?}");
     assert!(right[1] > 100 && right[1] > 3 * right[0], "right {right:?}");
 }
+
+#[test]
+fn a_mirror_shows_the_stage_behind_the_camera_with_reflections_on() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mirror.usda");
+    let lens = Lens::from_fovy(320, 240, 40.0);
+    let pose = Pose::look_at([0.0, -4.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+    let middle = |look: Look| {
+        let stage = Stage::open(path, &look, &Default::default()).unwrap();
+        let image = Camera::new(&stage, lens.clone(), look).unwrap().render(&pose).unwrap();
+        let i = ((120 * image.width + 160) * 3) as usize;
+        [image.data[i], image.data[i + 1], image.data[i + 2]].map(u16::from)
+    };
+    // The middle of the ball faces the camera, so it mirrors what is behind it: the red wall.
+    let off = middle(Look::default());
+    let on = middle(Look { reflections: Some(usdcam::look::Reflections::default()), ..Look::default() });
+    assert!(on[0] > 80 && on[0] > 3 * on[1].max(on[2]), "with reflections {on:?}");
+    assert!(off[0] < on[0] / 2, "without {off:?}, with {on:?}");
+}

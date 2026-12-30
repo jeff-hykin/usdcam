@@ -84,6 +84,9 @@ pub struct Look {
     /// Depth of field: a lens focused at a distance, what is nearer or farther blurred (None: all sharp, as a
     /// pinhole). Its distance can follow the scene frame to frame (`Camera::set_focus`).
     pub focus: Option<Focus>,
+    /// The stage itself in shiny surfaces (car paint, windows, wet ground), from probes captured around the cameras
+    /// as they go (None: they reflect the sky alone).
+    pub reflections: Option<Reflections>,
     /// How the light bake (`bake`, with the stage's `dimos:look:bake`) is made: more rays and bounces bake smoother,
     /// fuller light and take longer.
     pub bake: Bake,
@@ -110,6 +113,7 @@ impl Default for Look {
             cell_size: 64.0,
             indirect_drawing: false,
             focus: None,
+            reflections: None,
             bake: Bake::default(),
         }
     }
@@ -207,6 +211,27 @@ impl Default for Focus {
     }
 }
 
+/// Reflections of the stage (`Look::reflections`): a cube of what is all round drawn at the middle of each square
+/// cell of the ground around a camera, at the camera's height, which the shiny surfaces in that cell reflect. Drawn
+/// once, as a camera first comes near (a few cameras' worth of drawing then); the moving bodies are in it as they
+/// were then, and the splats are not.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Reflections {
+    /// Meters on a side of a cell.
+    pub spacing: f32,
+    /// Texels on a side of a cube's face.
+    pub size: u32,
+    /// The most cubes kept (the farthest from every camera go first); each takes ~11 MB at 512.
+    pub most: usize,
+}
+
+impl Default for Reflections {
+    fn default() -> Self {
+        Reflections { spacing: 12.0, size: 256, most: 27 }
+    }
+}
+
 /// How the light bake is made (`Look::bake`, `crate::bake::Settings`). Missing fields take their defaults.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -289,6 +314,7 @@ impl Look {
             bake: self.bake,
             remap: None,
             focus: self.focus,
+            reflections: self.reflections,
         }
     }
 }
