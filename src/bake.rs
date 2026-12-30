@@ -238,8 +238,8 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Changes whenever streamed pages (`Settings::stream_pages`) would be packed otherwise.
-const STREAMED_VERSION: u32 = 2;
+/// Changes whenever streamed pages (`Settings::stream_pages`) would be packed or kept otherwise.
+const STREAMED_VERSION: u32 = 3;
 
 /// Changes whenever this module's bake would differ for the same inputs.
 const VERSION: u32 = 17;
@@ -394,6 +394,15 @@ pub const MAX_PAGES: u32 = 16;
 /// Bake the stage's still geometry: parts and placements not on a `moving` or `hidden` body. Each lod group's
 /// levels are all baked (any may be shown); every still triangle at its group's finest level occludes.
 pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings) -> Baked {
+    bake_into(scene, still, light, settings, None)
+}
+
+/// A page handed over as soon as it is lit: its number, its light, its slots and the ground its instances cover.
+pub type PageSink<'a> = &'a mut dyn FnMut(u32, Vec<[half::f16; 4]>, Vec<[u8; 2 * MAX_SLOTS]>, [f32; 4]);
+
+/// `bake`, with `sink` each page lit on its own and handed over (the returned bake then holds no pages or slots), so
+/// a map of hundreds of pages never holds more than one.
+pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings, mut sink: Option<PageSink>) -> Baked {
     let started = std::time::Instant::now();
     let log = |phase: &str| {
         if std::env::var_os("USDCAM_BAKE_LOG").is_some() {
@@ -695,12 +704,19 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
         }
         best.1
     };
-    // Every instance's texels, lit.
-    let pages_data: Vec<std::sync::Mutex<Vec<[half::f16; 4]>>> =
-        (0..pages).map(|_| std::sync::Mutex::new(vec![[half::f16::ZERO; 4]; (page * page) as usize])).collect();
-    let slots_data: Vec<std::sync::Mutex<Vec<[u8; 2 * MAX_SLOTS]>>> = (0..pages).map(|_| std::sync::Mutex::new(vec![[0u8; 2 * MAX_SLOTS]; (page * page) as usize])).collect();
-    instances.par_iter().enumerate().for_each(|(i, (_, _, inst))| {
-        let (page_index, ox, oy) = placed[i];
+    let mut page_bounds = vec![[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; pages as usize];
+    for (i, (_, _, inst)) in instances.iter().enumerate() {
+        let (center, radius) = crate::world::bounding_sphere(inst.vertices.iter().map(|v| v.position), inst.transform);
+        let b = &mut page_bounds[placed[i].0 as usize];
+        *b = [b[0].min(center.x - radius), b[1].min(center.y - radius), b[2].max(center.x + radius), b[3].max(center.y + radius)];
+    }
+    type PageTexels = std::sync::Mutex<Vec<[half::f16; 4]>>;
+    type PageSlots = std::sync::Mutex<Vec<[u8; 2 * MAX_SLOTS]>>;
+    let new_page = || (std::sync::Mutex::new(vec![[half::f16::ZERO; 4]; (page * page) as usize]), std::sync::Mutex::new(vec![[0u8; 2 * MAX_SLOTS]; (page * page) as usize]));
+    // An instance's texels, lit, into its page.
+    let fill = |i: usize, page_data: &PageTexels, slot_data: &PageSlots| {
+        let inst = &instances[i].2;
+        let (_, ox, oy) = placed[i];
         let (w, h) = inst.texels;
         let mut lit = vec![[0.0f32; 4]; (w * h) as usize];
         let mut slots = vec![[0u8; 2 * MAX_SLOTS]; (w * h) as usize];
@@ -768,7 +784,7 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
         let covered: Vec<bool> = lit.iter().map(|t| t[3] > 0.0).collect();
         dilate(&mut lit, w, h);
         dilate_nearest(&mut slots, covered, w, h);
-        let mut page_texels = pages_data[page_index as usize].lock().unwrap_or_else(|p| p.into_inner());
+        let mut page_texels = page_data.lock().unwrap_or_else(|p| p.into_inner());
         for y in 0..h {
             for x in 0..w {
                 let v = lit[(y * w + x) as usize];
@@ -776,13 +792,40 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
             }
         }
         drop(page_texels);
-        let mut page_slots = slots_data[page_index as usize].lock().unwrap_or_else(|p| p.into_inner());
+        let mut page_slots = slot_data.lock().unwrap_or_else(|p| p.into_inner());
         for y in 0..h {
             for x in 0..w {
                 page_slots[((oy + y) * page + ox + x) as usize] = slots[(y * w + x) as usize];
             }
         }
-    });
+    };
+    fn unlock<T>(m: std::sync::Mutex<T>) -> T {
+        m.into_inner().unwrap_or_else(|p| p.into_inner())
+    }
+    let (pages_out, slots_out): (Vec<Vec<[half::f16; 4]>>, Vec<Vec<[u8; 2 * MAX_SLOTS]>>) = match sink.as_mut() {
+        // A page at a time, its instances in parallel, handed over and let go.
+        Some(sink) => {
+            let mut members: Vec<Vec<usize>> = vec![Vec::new(); pages as usize];
+            for (i, &(pg, _, _)) in placed.iter().enumerate() {
+                members[pg as usize].push(i);
+            }
+            for (pg, members) in members.into_iter().enumerate() {
+                let (texels, slots) = new_page();
+                members.par_iter().for_each(|&i| fill(i, &texels, &slots));
+                sink(pg as u32, unlock(texels), unlock(slots), page_bounds[pg]);
+                log(&format!("lit page {} of {pages}", pg + 1));
+            }
+            (Vec::new(), Vec::new())
+        }
+        None => {
+            let data: Vec<(PageTexels, PageSlots)> = (0..pages).map(|_| new_page()).collect();
+            (0..instances.len()).into_par_iter().for_each(|i| {
+                let (texels, slots) = &data[placed[i].0 as usize];
+                fill(i, texels, slots);
+            });
+            data.into_iter().map(|(t, s)| (unlock(t), unlock(s))).unzip()
+        }
+    };
     log("lit every texel");
     // The moon's picture: a plane past the stage's far side from it, square to its light, one ray a texel.
     let moon = light.moon.zip(bvh.as_ref()).map(|((way, _), bvh)| {
@@ -809,20 +852,15 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
     // Where each instance is, in its page's uv; each mesh's layout as uv in [0, 1].
     let mut baked = Baked {
         page_size: page,
-        pages: pages_data.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())).collect(),
-        slots: slots_data.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())).collect(),
+        pages: pages_out,
+        slots: slots_out,
         mesh_uvs: vec![None; scene.meshes.len()],
         mesh_texels: vec![None; scene.meshes.len()],
         placements: vec![None; scene.placements.len()],
         parts: vec![Vec::new(); scene.parts.len()],
         moon,
-        page_bounds: vec![[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; pages as usize],
+        page_bounds,
     };
-    for (i, (_, _, inst)) in instances.iter().enumerate() {
-        let (center, radius) = crate::world::bounding_sphere(inst.vertices.iter().map(|v| v.position), inst.transform);
-        let b = &mut baked.page_bounds[placed[i].0 as usize];
-        *b = [b[0].min(center.x - radius), b[1].min(center.y - radius), b[2].max(center.x + radius), b[3].max(center.y + radius)];
-    }
     let unit = |l: &Layout| l.uv.iter().map(|q| (*q / l.size).to_array()).collect::<Vec<_>>();
     let mut used = vec![false; layouts.len()];
     for (_, _, inst) in &instances {

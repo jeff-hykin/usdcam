@@ -405,6 +405,14 @@ pub fn baked(key: u64, make: impl FnOnce() -> crate::bake::Baked) -> crate::bake
     baked
 }
 
+/// Keeps `baked` under `key` (a streamed bake's layout, its pages already in `streamed_pages`).
+pub fn store_bake(key: u64, baked: &crate::bake::Baked) {
+    let Some(file) = directory().map(|d| d.join(format!("{key:016x}.bake"))) else { return };
+    if let Err(error) = write_bake(&file, baked) {
+        tracing::warn!(%error, file = %file.display(), "the bake could not be cached");
+    }
+}
+
 /// The bake under `key` without its pages and slots (its layout and moon), when its pages are kept ready to stream
 /// (`streamed_pages`): a large map's are gigabytes, read a page at a time as cameras come near.
 pub fn baked_layout(key: u64) -> Option<crate::bake::Baked> {

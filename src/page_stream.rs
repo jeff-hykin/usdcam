@@ -1,5 +1,5 @@
 //! A bake larger than the GPU holds (`bake::Settings::stream_pages`, more than `bake::MAX_PAGES` pages), streamed as
-//! games stream their light maps: every page is kept on disk ready to upload (`write_pages`: its light
+//! games stream their light maps: every page is kept on disk ready to upload (`PagesWriter`: its light
 //! block-compressed, its lamp slots packed) and read as it is needed, and the GPU's atlas holds the `MAX_PAGES` pages
 //! nearest the cameras, a slot each. A page going into
 //! a slot is written there (its light, its slots' grid and pool cells) and the instances on it are tagged with that
@@ -21,28 +21,45 @@ pub(crate) struct Page {
 
 const MAGIC: &[u8; 8] = b"USDPAGE1";
 
-/// Writes pages ready to upload (light, grid, pool, bounds each) to `file`, a record a page (its lengths, its bounds,
-/// its bytes), through a partial file renamed into place.
-pub(crate) fn write_pages(file: &std::path::Path, pages: impl Iterator<Item = (Vec<u8>, Vec<u8>, Vec<u8>, [f32; 4])>) -> std::io::Result<()> {
-    use std::io::Write;
-    let partial = file.with_extension(format!("pages.{}.partial", std::process::id()));
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&partial)?);
-    out.write_all(MAGIC)?;
-    for (light, grid, pool, bounds) in pages {
-        for length in [light.len(), grid.len(), pool.len()] {
-            out.write_all(&(length as u64).to_le_bytes())?;
-        }
-        out.write_all(bytemuck::cast_slice(&bounds))?;
-        out.write_all(&light)?;
-        out.write_all(&grid)?;
-        out.write_all(&pool)?;
-    }
-    out.flush()?;
-    drop(out);
-    std::fs::rename(&partial, file)
+/// Writes pages ready to upload (light, grid, pool, bounds each) to a file, a record a page (its lengths, its bounds,
+/// its bytes), as they come (a bake hands each over as it is lit), through a partial file renamed into place.
+pub(crate) struct PagesWriter {
+    out: std::io::BufWriter<std::fs::File>,
+    partial: std::path::PathBuf,
+    file: std::path::PathBuf,
 }
 
-/// The pages of a pages file (`write_pages`), their bytes left on disk.
+impl PagesWriter {
+    pub fn create(file: &std::path::Path) -> std::io::Result<PagesWriter> {
+        use std::io::Write;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let partial = file.with_extension(format!("pages.{}.partial", std::process::id()));
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&partial)?);
+        out.write_all(MAGIC)?;
+        Ok(PagesWriter { out, partial, file: file.to_path_buf() })
+    }
+
+    pub fn push(&mut self, light: &[u8], grid: &[u8], pool: &[u8], bounds: [f32; 4]) -> std::io::Result<()> {
+        use std::io::Write;
+        for length in [light.len(), grid.len(), pool.len()] {
+            self.out.write_all(&(length as u64).to_le_bytes())?;
+        }
+        self.out.write_all(bytemuck::cast_slice(&bounds))?;
+        self.out.write_all(light)?;
+        self.out.write_all(grid)?;
+        self.out.write_all(pool)
+    }
+
+    pub fn finish(mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        self.out.flush()?;
+        std::fs::rename(&self.partial, &self.file)
+    }
+}
+
+/// The pages of a pages file (`PagesWriter`), their bytes left on disk.
 pub(crate) fn read_pages(file: &std::path::Path) -> Option<Vec<Page>> {
     use std::io::{Read, Seek};
     let mut input = std::io::BufReader::new(std::fs::File::open(file).ok()?);
