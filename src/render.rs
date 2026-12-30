@@ -577,6 +577,9 @@ pub(crate) struct Engine {
     /// `Look::reflections`, and the cubes drawn for it by cell (x, y, height).
     reflections: Option<crate::look::Reflections>,
     probes: HashMap<(i32, i32, i32), Probe>,
+    /// The cells wanted next (nearest a camera first), and the cube being drawn.
+    probe_queue: Vec<((i32, i32, i32), glam::Vec3)>,
+    capture: Option<Capture>,
 }
 
 /// A cell's reflections: the light probe Bevy's shiny surfaces in it read.
@@ -710,7 +713,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new() };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), probe_queue: Vec::new(), capture: None };
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -1071,6 +1074,9 @@ impl Engine {
                 *t = Transform::IDENTITY.looking_to(forward, if forward.z.abs() > 0.99 { bevy::math::Vec3::Y } else { bevy::math::Vec3::Z });
             }
         }
+        // The reflections the cameras' surroundings want: the first frame's drawn now, the rest a cube face with each frame.
+        self.plan_probes(views);
+        self.step_capture();
         // Drawn before the frame when it can be (it needs its picture and textures on the GPU, a frame after they are made).
         let _ = self.draw_still();
         // Bevy's `SubApps::update`, timed by part (USDCAM_FRAME_TIMING): the main world, extracting, the render world.
@@ -1099,10 +1105,6 @@ impl Engine {
         FRAME_TIMES.with(|t| {
             t.borrow_mut().add(4, main).add(5, extract).add(6, render);
         });
-        // The reflections a camera's new surroundings need, drawn before this frame is drawn again with them.
-        if self.capture_probes(views) {
-            self.apps.update();
-        }
         // A frame drawn before every pipeline it needs exists (a shader still loading, a pipeline still compiling)
         // leaves things out, and one drawn before its environment map was made whole lights it otherwise: draw it
         // again until neither is so.
@@ -1532,61 +1534,160 @@ const CUBE_FACES: [[[f32; 3]; 3]; 6] = [
     [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
 ];
 
+/// A reflection cube being drawn a face a frame, as games time-slice their live reflection probes
+/// (`Engine::step_capture`): no frame waits on it.
+struct Capture {
+    key: (i32, i32, i32),
+    center: glam::Vec3,
+    size: u32,
+    texture: wgpu::Texture,
+    /// Its six face cameras (idle but for the one drawing), and their targets.
+    faces: Vec<(Entity, ManualTextureViewHandle)>,
+    /// The faces drawn so far.
+    drawn: usize,
+    /// Its read back, once all six are drawn: the buffer, its row's bytes, and whether it is mapped.
+    read: Option<(wgpu::Buffer, u32, Arc<std::sync::atomic::AtomicBool>)>,
+    /// Its levels, made on a worker thread from what was read back.
+    levels: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    /// The cameras' environment light when it began (its diffuse is the probe's).
+    environment: Option<EnvironmentMapLight>,
+}
+
 impl Engine {
-    /// Draw the reflection cubes the cells around the cameras in `views` lack (`look::Reflections`), and let go of
-    /// the farthest past the most kept. Whether any was drawn (the frame is then to be drawn again).
-    fn capture_probes(&mut self, views: &[(usize, Vec3, Mat3)]) -> bool {
-        let Some(r) = self.reflections else { return false };
+    /// The cells around the cameras in `views` (`look::Reflections::ahead` cells out) still without a cube, nearest a
+    /// camera first. Before any cube is drawn, those next to the cameras are drawn at once (the first frame has them);
+    /// the rest a face a frame (`step_capture`).
+    fn plan_probes(&mut self, views: &[(usize, Vec3, Mat3)]) {
+        let Some(r) = self.reflections else { return };
         if views.is_empty() || (self.built.stream.is_some() && !self.textures_settled) {
-            return false;
+            return;
         }
         let s = r.spacing.max(1.0);
-        let mut wanted: Vec<((i32, i32, i32), glam::Vec3)> = Vec::new();
-        for &(_, eye, _) in views {
-            let (cx, cy, cz) = ((eye.x / s).floor() as i32, (eye.y / s).floor() as i32, (eye.z / s).floor() as i32);
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    let key = (cx + dx, cy + dy, cz);
-                    if !self.probes.contains_key(&key) && !wanted.iter().any(|w| w.0 == key) {
-                        let center = glam::Vec3::new((key.0 as f32 + 0.5) * s, (key.1 as f32 + 0.5) * s, (eye.z * 4.0).round() / 4.0);
-                        wanted.push((key, center));
+        let eyes: Vec<glam::Vec3> = views.iter().map(|v| v.1).collect();
+        let cells = |reach: i32| -> Vec<((i32, i32, i32), glam::Vec3, f32)> {
+            let mut out: Vec<((i32, i32, i32), glam::Vec3, f32)> = Vec::new();
+            for eye in &eyes {
+                let (cx, cy, cz) = ((eye.x / s).floor() as i32, (eye.y / s).floor() as i32, (eye.z / s).floor() as i32);
+                for dx in -reach..=reach {
+                    for dy in -reach..=reach {
+                        let key = (cx + dx, cy + dy, cz);
+                        if !out.iter().any(|w| w.0 == key) {
+                            let center = glam::Vec3::new((key.0 as f32 + 0.5) * s, (key.1 as f32 + 0.5) * s, (eye.z * 4.0).round() / 4.0);
+                            let near = eyes.iter().map(|e| e.distance(center)).fold(f32::MAX, f32::min);
+                            out.push((key, center, near));
+                        }
                     }
                 }
             }
-        }
-        if wanted.is_empty() {
-            return false;
-        }
-        let started = std::time::Instant::now();
-        for &(key, center) in &wanted {
-            match self.capture_probe(center, r) {
-                Ok(entity) => {
-                    self.probes.insert(key, Probe { entity, center });
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "reflections not drawn: the stage reflects the sky alone");
-                    self.reflections = None;
-                    return false;
+            out
+        };
+        if self.probes.is_empty() && self.capture.is_none() {
+            let started = std::time::Instant::now();
+            let first = cells(1);
+            for &(key, center, _) in &first {
+                match self.capture_probe(center, r) {
+                    Ok(entity) => {
+                        self.probes.insert(key, Probe { entity, center });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "reflections not drawn: the stage reflects the sky alone");
+                        self.reflections = None;
+                        return;
+                    }
                 }
             }
+            tracing::info!(cubes = first.len(), seconds = started.elapsed().as_secs_f64(), "reflections drawn for the first frame");
         }
-        // The farthest from every camera go past the most kept.
-        let eyes: Vec<glam::Vec3> = views.iter().map(|v| v.1).collect();
-        while self.probes.len() > r.most.max(9) {
+        let drawing = self.capture.as_ref().map(|c| c.key);
+        let mut wanted: Vec<((i32, i32, i32), glam::Vec3, f32)> = cells(r.ahead.max(1) as i32).into_iter().filter(|w| !self.probes.contains_key(&w.0) && Some(w.0) != drawing).collect();
+        wanted.sort_by(|a, b| a.2.total_cmp(&b.2));
+        self.probe_queue = wanted.into_iter().map(|w| (w.0, w.1)).collect();
+        // The farthest from every camera go past the most kept (never one the cameras want now).
+        let most = r.most.max((2 * r.ahead.max(1) as usize + 1).pow(2) * eyes.len().max(1));
+        while self.probes.len() > most {
             let far = self.probes.iter().map(|(k, p)| (*k, eyes.iter().map(|e| e.distance(p.center)).fold(f32::MAX, f32::min))).max_by(|a, b| a.1.total_cmp(&b.1));
             let Some((key, _)) = far else { break };
             if let Some(p) = self.probes.remove(&key) {
                 self.apps.main.world_mut().despawn(p.entity);
             }
         }
-        tracing::info!(cubes = wanted.len(), kept = self.probes.len(), seconds = started.elapsed().as_secs_f64(), "reflections drawn");
-        true
     }
 
-    /// Draw the stage all round `center` into a cube (the other cameras idle meanwhile), read it back with its
-    /// smaller levels (a box filter: the rougher a surface the smaller the level it reads), and place it as a light
-    /// probe over its cell. The probe's entity.
-    fn capture_probe(&mut self, center: glam::Vec3, r: crate::look::Reflections) -> Result<Entity, String> {
+    /// The next step of the cube being drawn, before this frame's update: one face drawn with the frame, then (once
+    /// all six are) a read back nothing waits on, its levels made on a worker thread, and the probe placed. A new cube
+    /// is begun for the nearest cell wanted when none is being drawn.
+    fn step_capture(&mut self) {
+        let Some(r) = self.reflections else { return };
+        if self.capture.is_none() {
+            if self.probe_queue.is_empty() {
+                return;
+            }
+            let (key, center) = self.probe_queue.remove(0);
+            let capture = self.begin_capture(key, center, r);
+            self.capture = Some(capture);
+        }
+        let Some(c) = self.capture.as_mut() else { return };
+        if c.drawn < 6 {
+            let world = self.apps.main.world_mut();
+            for (k, (e, _)) in c.faces.iter().enumerate() {
+                if let Some(mut camera) = world.get_mut::<Camera>(*e) {
+                    camera.is_active = k == c.drawn;
+                }
+            }
+            c.drawn += 1;
+            return;
+        }
+        if c.read.is_none() && c.levels.is_none() {
+            let world = self.apps.main.world_mut();
+            for (e, _) in &c.faces {
+                if let Some(mut camera) = world.get_mut::<Camera>(*e) {
+                    camera.is_active = false;
+                }
+            }
+            let (buffer, row) = read_cube(&self.device, &self.queue, &c.texture, c.size);
+            let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = mapped.clone();
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |done| flag.store(done.is_ok(), std::sync::atomic::Ordering::Release));
+            c.read = Some((buffer, row, mapped));
+            return;
+        }
+        if let Some((buffer, row, mapped)) = &c.read {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            if !mapped.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let data = match buffer.slice(..).get_mapped_range() {
+                Ok(view) => view.to_vec(),
+                Err(_) => return,
+            };
+            buffer.unmap();
+            let (row, size) = (*row, c.size);
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send.send(cube_levels(&data, row, size));
+            });
+            c.read = None;
+            c.levels = Some(receive);
+            return;
+        }
+        let ready = match c.levels.as_ref().map(|l| l.try_recv()) {
+            Some(Ok(bytes)) => Some(bytes),
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            _ => None,
+        };
+        let Some(c) = self.capture.take() else { return };
+        let (key, center) = (c.key, c.center);
+        match ready {
+            Some(bytes) => {
+                let entity = self.place_probe(c, bytes, r);
+                self.probes.insert(key, Probe { entity, center });
+            }
+            None => self.end_capture(c),
+        }
+    }
+
+    /// A cube's texture, and its six face cameras idle (`Capture`).
+    fn begin_capture(&mut self, key: (i32, i32, i32), center: glam::Vec3, r: crate::look::Reflections) -> Capture {
         let size = r.size.max(4).next_power_of_two();
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("reflection cube"),
@@ -1602,16 +1703,7 @@ impl Engine {
         let (near, clear) = (self.near, self.built.clear);
         let sky = self.built.sky.as_ref().map(|s| s.sky.clone());
         let world = self.apps.main.world_mut();
-        let first = self.cameras.first().copied();
-        let environment = first.and_then(|e| world.get::<EnvironmentMapLight>(e).cloned());
-        // The cameras drawing frames idle while the cube is drawn.
-        let mut idle: Vec<(Entity, bool)> = Vec::new();
-        for e in self.cameras.iter().copied().chain(self.depth.as_ref().map(|d| d.camera)) {
-            if let Some(mut c) = world.get_mut::<Camera>(e) {
-                idle.push((e, c.is_active));
-                c.is_active = false;
-            }
-        }
+        let environment = self.cameras.first().and_then(|&e| world.get::<EnvironmentMapLight>(e).cloned());
         let mut faces = Vec::new();
         for (k, [right, down, forward]) in CUBE_FACES.iter().enumerate() {
             let handle = ManualTextureViewHandle(PROBE_TARGET - k as u32);
@@ -1632,7 +1724,7 @@ impl Engine {
                 Tonemapping::None,
                 DebandDither::Disabled,
                 Exposure { ev100: -(1.2f32.log2()) },
-                Camera { order: -1 - k as isize, is_active: true, clear_color: ClearColorConfig::Custom(Color::linear_rgb(clear.x, clear.y, clear.z)), ..default() },
+                Camera { order: -1 - k as isize, is_active: false, clear_color: ClearColorConfig::Custom(Color::linear_rgb(clear.x, clear.y, clear.z)), ..default() },
                 Msaa::Off,
                 bevy::render::view::NoIndirectDrawing,
                 camera_transform(center, optical),
@@ -1645,85 +1737,26 @@ impl Engine {
             }
             faces.push((face.id(), handle));
         }
-        // Drawn once every pipeline the faces need is made (they are queued by the first draw), or no more are coming.
-        self.apps.update();
-        let mut last = usize::MAX;
-        for _ in 0..MAX_REDRAWS {
-            let waiting = self.waiting_count();
-            if waiting == 0 || waiting == last {
-                break;
-            }
-            last = waiting;
-            self.apps.update();
-        }
-        self.apps.update();
+        Capture { key, center, size, texture, faces, drawn: 0, read: None, levels: None, environment }
+    }
+
+    /// A capture's face cameras and targets let go.
+    fn end_capture(&mut self, c: Capture) {
         let world = self.apps.main.world_mut();
-        for (entity, handle) in faces {
+        for (entity, handle) in c.faces {
             world.despawn(entity);
             world.resource_mut::<ManualTextureViews>().remove(&handle);
         }
-        for (e, active) in idle {
-            if let Some(mut c) = world.get_mut::<Camera>(e) {
-                c.is_active = active;
-            }
-        }
-        // Read back, and each smaller level the mean of four texels of the one above.
-        let row = (size * 8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("reflection cube"),
-            size: u64::from(row) * u64::from(size) * 6,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size) } },
-            wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
-        );
-        let index = self.queue.submit([encoder.finish()]);
-        let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).map_err(|e| e.to_string())?;
-        let layers: Vec<Vec<[f32; 4]>> = {
-            let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
-            let s = size as usize;
-            (0..6)
-                .map(|layer| {
-                    (0..s)
-                        .flat_map(|y| {
-                            let at = (layer * s + y) * row as usize;
-                            bytemuck::cast_slice::<u8, [half::f16; 4]>(&data[at..at + s * 8]).iter().map(|p| p.map(|c| c.to_f32())).collect::<Vec<_>>()
-                        })
-                        .collect()
-                })
-                .collect()
-        };
-        buffer.unmap();
-        let levels = size.trailing_zeros() + 1;
-        let mut bytes: Vec<u8> = Vec::new();
-        for mut level in layers {
-            let mut side = size as usize;
-            loop {
-                bytes.extend(level.iter().flat_map(|p| p.map(half::f16::from_f32)).flat_map(|c| c.to_le_bytes()));
-                if side == 1 {
-                    break;
-                }
-                let half_side = side / 2;
-                level = (0..half_side * half_side)
-                    .map(|i| {
-                        let (x, y) = (2 * (i % half_side), 2 * (i / half_side));
-                        let [a, b, c, d] = [level[y * side + x], level[y * side + x + 1], level[(y + 1) * side + x], level[(y + 1) * side + x + 1]];
-                        std::array::from_fn(|k| (a[k] + b[k] + c[k] + d[k]) / 4.0)
-                    })
-                    .collect();
-                side = half_side;
-            }
-        }
+    }
+
+    /// The cube `bytes` (its levels, `cube_levels`) placed as a light probe over its cell; its entity.
+    fn place_probe(&mut self, c: Capture, bytes: Vec<u8>, r: crate::look::Reflections) -> Entity {
+        let (size, center, environment) = (c.size, c.center, c.environment.clone());
+        self.end_capture(c);
         let mut image = Image::default();
         image.data = Some(bytes);
         image.texture_descriptor.size = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 };
-        image.texture_descriptor.mip_level_count = levels;
+        image.texture_descriptor.mip_level_count = size.trailing_zeros() + 1;
         image.texture_descriptor.format = crate::output::LIGHT;
         image.texture_descriptor.dimension = wgpu::TextureDimension::D2;
         image.texture_view_descriptor = Some(wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() });
@@ -1739,7 +1772,7 @@ impl Engine {
             }
         };
         let s = r.spacing.max(1.0);
-        let probe = world
+        world
             .spawn((
                 LightProbe { falloff: bevy::math::Vec3::splat(0.2) },
                 // What a street reflects is mostly beyond the cell (buildings, the far road): seen as if far away, not
@@ -1749,9 +1782,104 @@ impl Engine {
                 // The cell, overlapping its neighbors as much as it fades out toward them.
                 Transform::from_translation(bevy::math::Vec3::from_array(center.to_array())).with_scale(bevy::math::Vec3::splat(s * 1.25)),
             ))
-            .id();
-        Ok(probe)
+            .id()
     }
+
+    /// A cube drawn at once, every face in the same update (the other cameras idle meanwhile), read back and placed:
+    /// for the first frame. Its probe's entity.
+    fn capture_probe(&mut self, center: glam::Vec3, r: crate::look::Reflections) -> Result<Entity, String> {
+        let c = self.begin_capture((0, 0, 0), center, r);
+        let world = self.apps.main.world_mut();
+        let mut idle: Vec<(Entity, bool)> = Vec::new();
+        for e in self.cameras.iter().copied().chain(self.depth.as_ref().map(|d| d.camera)) {
+            if let Some(mut camera) = world.get_mut::<Camera>(e) {
+                idle.push((e, camera.is_active));
+                camera.is_active = false;
+            }
+        }
+        for (e, _) in &c.faces {
+            if let Some(mut camera) = world.get_mut::<Camera>(*e) {
+                camera.is_active = true;
+            }
+        }
+        // Drawn once every pipeline the faces need is made (they are queued by the first draw), or no more are coming.
+        self.apps.update();
+        let mut last = usize::MAX;
+        for _ in 0..MAX_REDRAWS {
+            let waiting = self.waiting_count();
+            if waiting == 0 || waiting == last {
+                break;
+            }
+            last = waiting;
+            self.apps.update();
+        }
+        self.apps.update();
+        let world = self.apps.main.world_mut();
+        for (e, active) in idle {
+            if let Some(mut camera) = world.get_mut::<Camera>(e) {
+                camera.is_active = active;
+            }
+        }
+        let (buffer, row) = read_cube(&self.device, &self.queue, &c.texture, c.size);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|e| e.to_string())?;
+        let data = slice.get_mapped_range().map_err(|e| e.to_string())?.to_vec();
+        buffer.unmap();
+        let bytes = cube_levels(&data, row, c.size);
+        Ok(self.place_probe(c, bytes, r))
+    }
+}
+
+/// A cube's six faces copied into a buffer to read (submitted, not waited on), and its row's bytes.
+fn read_cube(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, size: u32) -> (wgpu::Buffer, u32) {
+    let row = (size * 8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("reflection cube"),
+        size: u64::from(row) * u64::from(size) * 6,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size) } },
+        wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+    );
+    queue.submit([encoder.finish()]);
+    (buffer, row)
+}
+
+/// A cube's faces as read back (`read_cube`), each with its smaller levels (a box filter: the rougher a surface the
+/// smaller the level it reads), face after face as Bevy's image data has them.
+fn cube_levels(data: &[u8], row: u32, size: u32) -> Vec<u8> {
+    let s = size as usize;
+    let mut bytes: Vec<u8> = Vec::new();
+    for layer in 0..6 {
+        let mut level: Vec<[f32; 4]> = (0..s)
+            .flat_map(|y| {
+                let at = (layer * s + y) * row as usize;
+                bytemuck::cast_slice::<u8, [half::f16; 4]>(&data[at..at + s * 8]).iter().map(|p| p.map(|c| c.to_f32())).collect::<Vec<_>>()
+            })
+            .collect();
+        let mut side = s;
+        loop {
+            bytes.extend(level.iter().flat_map(|p| p.map(half::f16::from_f32)).flat_map(|c| c.to_le_bytes()));
+            if side == 1 {
+                break;
+            }
+            let half_side = side / 2;
+            level = (0..half_side * half_side)
+                .map(|i| {
+                    let (x, y) = (2 * (i % half_side), 2 * (i / half_side));
+                    let [a, b, c, d] = [level[y * side + x], level[y * side + x + 1], level[(y + 1) * side + x], level[(y + 1) * side + x + 1]];
+                    std::array::from_fn(|k| (a[k] + b[k] + c[k] + d[k]) / 4.0)
+                })
+                .collect();
+            side = half_side;
+        }
+    }
+    bytes
 }
 
 fn locked(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {

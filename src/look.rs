@@ -213,8 +213,8 @@ impl Default for Focus {
 
 /// Reflections of the stage (`Look::reflections`): a cube of what is all round drawn at the middle of each square
 /// cell of the ground around a camera, at the camera's height, which the shiny surfaces in that cell reflect. Drawn
-/// once, as a camera first comes near (a few cameras' worth of drawing then); the moving bodies are in it as they
-/// were then, and the splats are not.
+/// once, ahead of a camera coming near: those next to the cameras before the first frame, the rest a face a frame
+/// alongside the frames (`ahead`). The moving bodies are in a cube as they were when it was drawn; splats are not.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Reflections {
@@ -222,13 +222,17 @@ pub struct Reflections {
     pub spacing: f32,
     /// Texels on a side of a cube's face.
     pub size: u32,
-    /// The most cubes kept (the farthest from every camera go first); each takes ~11 MB at 512.
+    /// The most cubes kept (the farthest from every camera go first, and never fewer than the cameras want); each
+    /// takes ~4 MB at 256.
     pub most: usize,
+    /// How many cells out from a camera's own its cubes are drawn ahead of it, a face a frame alongside its frames
+    /// (as games time-slice live reflection probes), so a cell's cube is there before the camera is: no frame waits.
+    pub ahead: u32,
 }
 
 impl Default for Reflections {
     fn default() -> Self {
-        Reflections { spacing: 12.0, size: 256, most: 27 }
+        Reflections { spacing: 12.0, size: 256, most: 60, ahead: 2 }
     }
 }
 

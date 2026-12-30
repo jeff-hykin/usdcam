@@ -113,3 +113,23 @@ fn a_mirror_shows_the_stage_behind_the_camera_with_reflections_on() {
     assert!(on[0] > 80 && on[0] > 3 * on[1].max(on[2]), "with reflections {on:?}");
     assert!(off[0] < on[0] / 2, "without {off:?}, with {on:?}");
 }
+
+#[test]
+fn reflections_are_drawn_ahead_of_a_camera_a_face_a_frame() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mirror.usda");
+    let look = Look { reflections: Some(usdcam::look::Reflections::default()), ..Look::default() };
+    let stage = Stage::open(path, &look, &Default::default()).unwrap();
+    let lens = Lens::from_fovy(320, 240, 40.0);
+    let mut camera = Camera::new(&stage, lens, look).unwrap();
+    // Two cells (24 m) off to the side first: only its own and the next cells' cubes are drawn before its first frame,
+    // the ball's cell's a face a frame after.
+    let away = Pose::look_at([-24.0, -4.0, 1.0], [-24.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+    for _ in 0..200 {
+        camera.render(&away).unwrap();
+    }
+    // Then at the ball: its first frame mirrors the red wall behind the camera already.
+    let image = camera.render(&Pose::look_at([0.0, -4.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0])).unwrap();
+    let i = ((120 * image.width + 160) * 3) as usize;
+    let middle = [image.data[i], image.data[i + 1], image.data[i + 2]].map(u16::from);
+    assert!(middle[0] > 80 && middle[0] > 3 * middle[1].max(middle[2]), "{middle:?}");
+}
