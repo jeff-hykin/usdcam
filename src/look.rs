@@ -205,12 +205,14 @@ pub struct Bake {
     /// A bake needing more pages than the GPU's atlas holds (16) keeps its density, its pages streamed in near the
     /// cameras (`page_stream`), for maps far larger than a street; off: the density lowered until it fits.
     pub stream_pages: bool,
+    /// Streamed, how many pages are lit at once (each 256 MB at 4096 on a side until written).
+    pub pages_at_once: u32,
 }
 
 impl Default for Bake {
     fn default() -> Self {
         let d = crate::bake::Settings::default();
-        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None, stream_pages: false }
+        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None, stream_pages: false, pages_at_once: d.pages_at_once }
     }
 }
 

@@ -63,6 +63,14 @@ pub struct Settings {
     /// lights those per pixel (normal maps, live shadows near the camera), the rest are in its baked light.
     #[serde(default = "default_slot_lamps")]
     pub slot_lamps: u32,
+    /// Streamed (`stream_pages`), how many pages are lit at once (each held until written: 16 bytes a texel, 256 MB
+    /// at 4096 on a side), while those before are written. Left out of a bake's key (it changes no texel).
+    #[serde(default = "default_pages_at_once", skip_serializing)]
+    pub pages_at_once: u32,
+}
+
+fn default_pages_at_once() -> u32 {
+    4
 }
 
 fn default_slot_lamps() -> u32 {
@@ -74,7 +82,7 @@ pub const MAX_SLOTS: usize = 4;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, stream_pages: false, slot_lamps: MAX_SLOTS as u32 }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, stream_pages: false, slot_lamps: MAX_SLOTS as u32, pages_at_once: default_pages_at_once() }
     }
 }
 
@@ -398,7 +406,7 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
 }
 
 /// A page handed over as soon as it is lit: its number, its light, its slots and the ground its instances cover.
-pub type PageSink<'a> = &'a mut dyn FnMut(u32, Vec<[half::f16; 4]>, Vec<[u8; 2 * MAX_SLOTS]>, [f32; 4]);
+pub type PageSink<'a> = &'a mut (dyn FnMut(u32, Vec<[half::f16; 4]>, Vec<[u8; 2 * MAX_SLOTS]>, [f32; 4]) + Send);
 
 /// `bake`, with `sink` each page lit on its own and handed over (the returned bake then holds no pages or slots), so
 /// a map of hundreds of pages never holds more than one.
@@ -803,17 +811,33 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
         m.into_inner().unwrap_or_else(|p| p.into_inner())
     }
     let (pages_out, slots_out): (Vec<Vec<[half::f16; 4]>>, Vec<Vec<[u8; 2 * MAX_SLOTS]>>) = match sink.as_mut() {
-        // A page at a time, its instances in parallel, handed over and let go.
+        // `pages_at_once` pages lit together, their instances in parallel, while the ones before are handed over.
         Some(sink) => {
             let mut members: Vec<Vec<usize>> = vec![Vec::new(); pages as usize];
             for (i, &(pg, _, _)) in placed.iter().enumerate() {
                 members[pg as usize].push(i);
             }
-            for (pg, members) in members.into_iter().enumerate() {
-                let (texels, slots) = new_page();
-                members.par_iter().for_each(|&i| fill(i, &texels, &slots));
-                sink(pg as u32, unlock(texels), unlock(slots), page_bounds[pg]);
-                log(&format!("lit page {} of {pages}", pg + 1));
+            let at_once = settings.pages_at_once.max(1) as usize;
+            let light_pages = |first: usize| -> Vec<(PageTexels, PageSlots)> {
+                let data: Vec<(PageTexels, PageSlots)> = (first..(first + at_once).min(pages as usize)).map(|_| new_page()).collect();
+                let all: Vec<(usize, usize)> = (0..data.len()).flat_map(|k| members[first + k].iter().map(move |&i| (k, i))).collect();
+                all.par_iter().for_each(|&(k, i)| fill(i, &data[k].0, &data[k].1));
+                data
+            };
+            let mut hand_over = |first: usize, lit: Vec<(PageTexels, PageSlots)>| {
+                for (k, (texels, slots)) in lit.into_iter().enumerate() {
+                    sink((first + k) as u32, unlock(texels), unlock(slots), page_bounds[first + k]);
+                }
+            };
+            let mut done: Option<(usize, Vec<(PageTexels, PageSlots)>)> = None;
+            for first in (0..pages as usize).step_by(at_once) {
+                let before = done.take();
+                let (lit, ()) = rayon::join(|| light_pages(first), || if let Some((at, lit)) = before { hand_over(at, lit) });
+                done = Some((first, lit));
+                log(&format!("lit pages to {} of {pages}", (first + at_once).min(pages as usize)));
+            }
+            if let Some((at, lit)) = done {
+                hand_over(at, lit);
             }
             (Vec::new(), Vec::new())
         }
