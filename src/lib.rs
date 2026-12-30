@@ -224,7 +224,7 @@ impl<'s> Camera<'s> {
         lens: &Lens,
         look: &Look,
     ) -> (Option<std::sync::Arc<lens::Remap>>, render::Options) {
-        let remap = lens.distorted().then(|| std::sync::Arc::new(lens::Remap::new(lens)));
+        let remap = lens.distorted().then(|| std::sync::Arc::new(lens::Remap::with_face_scale(lens, look.fisheye_face_scale)));
         let drawn = remap.as_ref().map_or(lens.pinhole, |r| r.source);
         let mut options = look.options(&stage.scene, drawn, &stage.style);
         options.remap = remap.clone();

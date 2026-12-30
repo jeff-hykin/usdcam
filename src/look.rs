@@ -87,6 +87,10 @@ pub struct Look {
     /// The stage itself in shiny surfaces (car paint, windows, wet ground), from probes captured around the cameras
     /// as they go (None: they reflect the sky alone).
     pub reflections: Option<Reflections>,
+    /// A fisheye too wide for one pinhole is drawn as cube faces at this times its focal length: a face has the
+    /// lens's detail at its middle and up to twice it across at its edges, so below 1 it draws fewer pixels (0.8: 36%
+    /// fewer) for a little less detail at the faces' middles.
+    pub fisheye_face_scale: f32,
     /// How the light bake (`bake`, with the stage's `dimos:look:bake`) is made: more rays and bounces bake smoother,
     /// fuller light and take longer.
     pub bake: Bake,
@@ -114,6 +118,7 @@ impl Default for Look {
             indirect_drawing: false,
             focus: None,
             reflections: None,
+            fisheye_face_scale: 1.0,
             bake: Bake::default(),
         }
     }

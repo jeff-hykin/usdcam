@@ -250,12 +250,19 @@ const FOLD_REACH: f64 = 0.25;
 
 impl Remap {
     pub fn new(lens: &Lens) -> Remap {
+        Remap::with_face_scale(lens, 1.0)
+    }
+
+    /// `new`, a wide fisheye's cube faces drawn at `scale` times the lens's focal length (`Look::fisheye_face_scale`):
+    /// a face has the lens's detail at its middle and twice it across at its edges, so below 1 it draws fewer pixels
+    /// (0.8: 36% fewer) for a little less detail at the faces' middles.
+    pub fn with_face_scale(lens: &Lens, scale: f32) -> Remap {
         if lens.model == DistortionModel::Fisheye {
             let p = &lens.pinhole;
             let corners = [(0.0, 0.0), (f64::from(p.width), 0.0), (0.0, f64::from(p.height)), (f64::from(p.width), f64::from(p.height))];
             let widest = corners.iter().map(|&(u, v)| lens.ray(u, v)[2].clamp(-1.0, 1.0).acos()).fold(0.0, f64::max);
             if widest > WIDEST_PINHOLE {
-                return Remap::faces(lens);
+                return Remap::faces_turned(lens, glam::Mat3::IDENTITY, scale.clamp(0.1, 4.0));
             }
         }
         let p = lens.pinhole;
@@ -306,10 +313,12 @@ impl Remap {
 
     /// `new` for a wide fisheye: each pixel's ray to the cube face it leaves through, each face that any pixel sees
     /// cropped to their bounds (a pixel of margin around), the faces packed in rows into one atlas.
-    fn faces(lens: &Lens) -> Remap {
+    /// `faces` with the cube turned by `turn` (in the camera's frame) before its faces are fitted to the lens, and
+    /// drawn at `scale` times its focal length.
+    fn faces_turned(lens: &Lens, turn: glam::Mat3, scale: f32) -> Remap {
         let p = lens.pinhole;
         let (w, h) = (p.width as usize, p.height as usize);
-        let (fx, fy) = (f64::from(p.fx), f64::from(p.fy));
+        let (fx, fy) = (f64::from(p.fx * scale), f64::from(p.fy * scale));
         // The faces' axes in the camera's frame: front, right, left, down, up, back.
         let v = |x: f32, y: f32, z: f32| glam::Vec3::new(x, y, z);
         let rotations = [
@@ -319,7 +328,8 @@ impl Remap {
             glam::Mat3::from_cols(v(1., 0., 0.), v(0., 0., -1.), v(0., 1., 0.)),
             glam::Mat3::from_cols(v(1., 0., 0.), v(0., 0., 1.), v(0., -1., 0.)),
             glam::Mat3::from_cols(v(-1., 0., 0.), v(0., 1., 0.), v(0., 0., -1.)),
-        ];
+        ]
+        .map(|r| turn * r);
         // Each pixel's ray, and the face it leaves the cube through.
         let rays: Vec<glam::DVec3> = (0..h).flat_map(|v| (0..w).map(move |u| (u, v))).map(|(u, v)| glam::DVec3::from_array(lens.ray(u as f64, v as f64))).collect();
         let facing = |k: usize, d: glam::DVec3| rotations[k].z_axis.as_dvec3().dot(d);
@@ -373,7 +383,7 @@ impl Remap {
             placed[k] = Some((faces.len(), x, y, x0, y0));
             faces.push(Face {
                 rotation: rotations[k],
-                pinhole: Pinhole { width: cw, height: ch, fx: p.fx, fy: p.fy, cx: (fx - x0) as f32, cy: (fy - y0) as f32 },
+                pinhole: Pinhole { width: cw, height: ch, fx: fx as f32, fy: fy as f32, cx: (fx - x0) as f32, cy: (fy - y0) as f32 },
                 origin: (x, y),
             });
             x += cw;
@@ -498,6 +508,20 @@ mod fisheye_tests {
                 let Some(face) = face else { panic!("({u}, {v}) in no face") };
                 let d = glam::DVec3::from_array(lens.ray((i % 1920) as f64, (i / 1920) as f64));
                 assert!(face.rotation.z_axis.as_dvec3().dot(d) > FOLD_REACH, "pixel {i} drawn by a face looking away");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn turned_cubes_for_the_m20() {
+        let front = Lens { pinhole: Pinhole { width: 1920, height: 1080, fx: 727.1022, fy: 753.5697, cx: 809.5423, cy: 579.826 }, distortion: vec![-0.07256116, 0.0112633, 0.0, 0.0], model: DistortionModel::Fisheye };
+        for yaw in (-50..=50).step_by(5) {
+            for pitch in [-15, 0, 15] {
+                let turn = glam::Mat3::from_rotation_y((yaw as f32).to_radians()) * glam::Mat3::from_rotation_x((pitch as f32).to_radians());
+                let r = Remap::faces_turned(&front, turn, 1.0);
+                let pixels: u32 = r.faces.iter().map(|f| f.pinhole.width * f.pinhole.height).sum();
+                println!("yaw {yaw:4} pitch {pitch:4}: {} views, {:.2} M pixels", r.faces.len(), pixels as f64 / 1e6);
             }
         }
     }

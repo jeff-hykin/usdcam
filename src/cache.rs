@@ -310,7 +310,7 @@ pub(crate) fn evict(dir: &Path, keep: &Path) {
     };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages" || x == "cube"))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))

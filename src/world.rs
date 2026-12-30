@@ -59,6 +59,8 @@ pub(crate) struct Built {
     pub lamps: Vec<Lamp>,
     /// Whether still geometry's light is baked (its occlusion with it).
     pub baked: bool,
+    /// The bake's key (`bake::key`: all its light was made from), what the reflections kept on disk are kept under.
+    pub bake_key: Option<u64>,
     /// The still geometry casting the kept lamp shadows, and their picture (`still_shadow`).
     pub still: Option<(crate::still_shadow::StillCasters, Handle<Image>)>,
     /// Images too large to hand Bevy whole (the bake's): made empty, their texels written in pieces once on the GPU.
@@ -1014,6 +1016,7 @@ pub(crate) fn build(
     // The look's bake: still geometry's light from the lamps and the sky, as the live lights below would give it.
     // A streamed bake's pages ready to upload, on disk (`page_stream::PagesWriter`).
     let mut pages_file: Option<std::path::PathBuf> = None;
+    let mut bake_key: Option<u64> = None;
     let mut baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
         let started = std::time::Instant::now();
         let texture = crate::sky::SkyTexture::open(scene);
@@ -1049,6 +1052,7 @@ pub(crate) fn build(
         let moon = scene.sun.as_ref().filter(|s| s.shadows && options.grade.night.moon_shadows == 3).map(|s| (s.direction.normalize_or(glam::Vec3::NEG_Z), s.irradiance));
         let light = crate::bake::Light { lamps, sky: &sky, moon };
         let key = crate::bake::key(scene, &still, &light, &settings);
+        bake_key = Some(key);
         // Streamed, a bake whose pages are on disk already is read without them (a large map's are gigabytes).
         let baked = if settings.stream_pages {
             let file = crate::cache::streamed_pages(key).unwrap_or_else(|| std::env::temp_dir().join(format!("usdcam-{key:016x}-{}.pages", std::process::id())));
@@ -1705,7 +1709,7 @@ pub(crate) fn build(
         }
         cells
     });
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream, geometry, cells, pages: page_streamer }
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), bake_key, still, uploads, staged, stream, geometry, cells, pages: page_streamer }
 }
 
 #[cfg(test)]

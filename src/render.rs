@@ -580,6 +580,12 @@ pub(crate) struct Engine {
     /// The cells wanted next (nearest a camera first), and the cube being drawn.
     probe_queue: Vec<((i32, i32, i32), glam::Vec3)>,
     capture: Option<Capture>,
+    /// What the cubes kept on disk are kept under (the bake's key and how they are drawn; None: not kept), and the
+    /// cells' cubes being read back from there.
+    probe_key: Option<u64>,
+    probe_reads: Vec<((i32, i32, i32), glam::Vec3, std::sync::mpsc::Receiver<Option<Vec<u8>>>)>,
+    /// Cells whose kept cube could not be read (drawn instead).
+    probe_misses: std::collections::HashSet<(i32, i32, i32)>,
 }
 
 /// A cell's reflections: the light probe Bevy's shiny surfaces in it read.
@@ -713,7 +719,8 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), probe_queue: Vec::new(), capture: None };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default() };
+        engine.probe_key = options.reflections.and_then(|r| probe_key(&engine.built, &r, options));
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -1553,6 +1560,39 @@ struct Capture {
     environment: Option<EnvironmentMapLight>,
 }
 
+/// The key the reflection cubes are kept on disk under: the bake's (all the still light was made from), and what
+/// else the cubes are drawn with. None without a bake (nothing says the stage is the same next time).
+fn probe_key(built: &crate::world::Built, r: &crate::look::Reflections, options: &Options) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let bake = built.bake_key?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (env!("CARGO_PKG_VERSION"), CUBE_FORMAT, bake, r.size.max(4).next_power_of_two(), r.spacing.to_bits(), format!("{:?}", options.grade), options.lamps, options.near.to_bits()).hash(&mut h);
+    Some(h.finish())
+}
+
+/// The format of a cube kept on disk (`cube_levels`'s bytes), in its key.
+const CUBE_FORMAT: u32 = 1;
+
+/// Where a cell's cube is kept (`probe_key`), None when cubes are not kept.
+fn cube_file(key: Option<u64>, cell: (i32, i32, i32), center: glam::Vec3) -> Option<std::path::PathBuf> {
+    let dir = crate::cache::directory()?;
+    Some(dir.join(format!("{:016x}-{}_{}_{}_{}.cube", key?, cell.0, cell.1, cell.2, (center.z * 4.0).round() as i32)))
+}
+
+/// A cube of `size`'s bytes with all its levels (`cube_levels`).
+fn cube_bytes(size: u32) -> usize {
+    let mut side = size as usize;
+    let mut texels = 0;
+    loop {
+        texels += side * side;
+        if side == 1 {
+            break;
+        }
+        side /= 2;
+    }
+    texels * 6 * 8
+}
+
 impl Engine {
     /// The cells around the cameras in `views` (`look::Reflections::ahead` cells out) still without a cube, nearest a
     /// camera first. Before any cube is drawn, those next to the cameras are drawn at once (the first frame has them);
@@ -1584,8 +1624,16 @@ impl Engine {
         if self.probes.is_empty() && self.capture.is_none() {
             let started = std::time::Instant::now();
             let first = cells(1);
+            let mut read = 0;
             for &(key, center, _) in &first {
-                match self.capture_probe(center, r) {
+                let size = r.size.max(4).next_power_of_two();
+                if let Some(bytes) = cube_file(self.probe_key, key, center).and_then(|f| std::fs::read(f).ok()).filter(|b| b.len() == cube_bytes(size)) {
+                    let entity = self.place_cube(center, size, bytes, None, r);
+                    self.probes.insert(key, Probe { entity, center });
+                    read += 1;
+                    continue;
+                }
+                match self.capture_probe(key, center, r) {
                     Ok(entity) => {
                         self.probes.insert(key, Probe { entity, center });
                     }
@@ -1596,12 +1644,51 @@ impl Engine {
                     }
                 }
             }
-            tracing::info!(cubes = first.len(), seconds = started.elapsed().as_secs_f64(), "reflections drawn for the first frame");
+            tracing::info!(drawn = first.len() - read, read_from_disk = read, seconds = started.elapsed().as_secs_f64(), "reflections for the first frame");
         }
+        // The cubes read back from disk, placed as they arrive; one not there (or not whole) is drawn instead.
+        let size = r.size.max(4).next_power_of_two();
+        let mut missing = Vec::new();
+        let mut i = 0;
+        while i < self.probe_reads.len() {
+            match self.probe_reads[i].2.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => i += 1,
+                done => {
+                    let (key, center, _) = self.probe_reads.swap_remove(i);
+                    match done.ok().flatten() {
+                        Some(bytes) => {
+                            let entity = self.place_cube(center, size, bytes, None, r);
+                            self.probes.insert(key, Probe { entity, center });
+                            tracing::debug!(?key, "a reflection cube read from disk");
+                        }
+                        None => missing.push(key),
+                    }
+                }
+            }
+        }
+        self.probe_misses.extend(missing);
         let drawing = self.capture.as_ref().map(|c| c.key);
-        let mut wanted: Vec<((i32, i32, i32), glam::Vec3, f32)> = cells(r.ahead.max(1) as i32).into_iter().filter(|w| !self.probes.contains_key(&w.0) && Some(w.0) != drawing).collect();
+        let mut wanted: Vec<((i32, i32, i32), glam::Vec3, f32)> = cells(r.ahead.max(1) as i32)
+            .into_iter()
+            .filter(|w| !self.probes.contains_key(&w.0) && Some(w.0) != drawing && !self.probe_reads.iter().any(|p| p.0 == w.0))
+            .collect();
         wanted.sort_by(|a, b| a.2.total_cmp(&b.2));
-        self.probe_queue = wanted.into_iter().map(|w| (w.0, w.1)).collect();
+        // Each cell's cube read from disk when it is kept there (on a worker thread), else drawn.
+        let mut queue = Vec::new();
+        for (key, center, _) in wanted {
+            match cube_file(self.probe_key, key, center).filter(|f| !self.probe_misses.contains(&key) && f.exists()) {
+                Some(file) => {
+                    let (send, receive) = std::sync::mpsc::channel();
+                    let want = cube_bytes(size);
+                    std::thread::spawn(move || {
+                        let _ = send.send(std::fs::read(file).ok().filter(|b| b.len() == want));
+                    });
+                    self.probe_reads.push((key, center, receive));
+                }
+                None => queue.push((key, center)),
+            }
+        }
+        self.probe_queue = queue;
         // The farthest from every camera go past the most kept (never one the cameras want now).
         let most = r.most.max((2 * r.ahead.max(1) as usize + 1).pow(2) * eyes.len().max(1));
         while self.probes.len() > most {
@@ -1662,9 +1749,12 @@ impl Engine {
             };
             buffer.unmap();
             let (row, size) = (*row, c.size);
+            let file = cube_file(self.probe_key, c.key, c.center);
             let (send, receive) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = send.send(cube_levels(&data, row, size));
+                let levels = cube_levels(&data, row, size);
+                keep_cube(file, &levels);
+                let _ = send.send(levels);
             });
             c.read = None;
             c.levels = Some(receive);
@@ -1749,10 +1839,17 @@ impl Engine {
         }
     }
 
-    /// The cube `bytes` (its levels, `cube_levels`) placed as a light probe over its cell; its entity.
+    /// A capture's cube `bytes` (its levels, `cube_levels`) placed as a light probe over its cell; its entity.
     fn place_probe(&mut self, c: Capture, bytes: Vec<u8>, r: crate::look::Reflections) -> Entity {
         let (size, center, environment) = (c.size, c.center, c.environment.clone());
         self.end_capture(c);
+        self.place_cube(center, size, bytes, environment, r)
+    }
+
+    /// A cube of `size` (its levels' `bytes`) placed as a light probe over the cell around `center`, its diffuse
+    /// `environment`'s (None: the cameras' now); its entity.
+    fn place_cube(&mut self, center: glam::Vec3, size: u32, bytes: Vec<u8>, environment: Option<EnvironmentMapLight>, r: crate::look::Reflections) -> Entity {
+        let environment = environment.or_else(|| self.cameras.first().and_then(|&e| self.apps.main.world().get::<EnvironmentMapLight>(e).cloned()));
         let mut image = Image::default();
         image.data = Some(bytes);
         image.texture_descriptor.size = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 };
@@ -1787,8 +1884,8 @@ impl Engine {
 
     /// A cube drawn at once, every face in the same update (the other cameras idle meanwhile), read back and placed:
     /// for the first frame. Its probe's entity.
-    fn capture_probe(&mut self, center: glam::Vec3, r: crate::look::Reflections) -> Result<Entity, String> {
-        let c = self.begin_capture((0, 0, 0), center, r);
+    fn capture_probe(&mut self, key: (i32, i32, i32), center: glam::Vec3, r: crate::look::Reflections) -> Result<Entity, String> {
+        let c = self.begin_capture(key, center, r);
         let world = self.apps.main.world_mut();
         let mut idle: Vec<(Entity, bool)> = Vec::new();
         for e in self.cameras.iter().copied().chain(self.depth.as_ref().map(|d| d.camera)) {
@@ -1827,7 +1924,17 @@ impl Engine {
         let data = slice.get_mapped_range().map_err(|e| e.to_string())?.to_vec();
         buffer.unmap();
         let bytes = cube_levels(&data, row, c.size);
+        keep_cube(cube_file(self.probe_key, c.key, c.center), &bytes);
         Ok(self.place_probe(c, bytes, r))
+    }
+}
+
+/// A cube's levels written to `file` (via a file beside it, so a reader never sees half of one).
+fn keep_cube(file: Option<std::path::PathBuf>, levels: &[u8]) {
+    let Some(file) = file else { return };
+    let part = file.with_extension(format!("cube.{}", std::process::id()));
+    if std::fs::write(&part, levels).and_then(|_| std::fs::rename(&part, &file)).is_err() {
+        let _ = std::fs::remove_file(&part);
     }
 }
 
