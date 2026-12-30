@@ -240,6 +240,14 @@ const FACE_MARGIN: f64 = 8.0;
 /// pinhole would grow past `MAX_GROWTH` and leave its edge black.
 const WIDEST_PINHOLE: f64 = 1.22;
 
+/// A cube face showing less than this share of a fisheye's pixels is not drawn: its pixels go to the next face over,
+/// which reaches past its 90° square to them. A view costs Bevy ~1.3 ms of CPU a frame whatever its size, and the
+/// M20's down face showed 138 of 230,400 pixels.
+const FOLDED_FACE_SHARE: f64 = 0.03;
+
+/// How far off a face's axis (its forward component, ~75°) it takes a folded face's pixels.
+const FOLD_REACH: f64 = 0.25;
+
 impl Remap {
     pub fn new(lens: &Lens) -> Remap {
         if lens.model == DistortionModel::Fisheye {
@@ -312,14 +320,30 @@ impl Remap {
             glam::Mat3::from_cols(v(1., 0., 0.), v(0., 0., 1.), v(0., -1., 0.)),
             glam::Mat3::from_cols(v(-1., 0., 0.), v(0., 1., 0.), v(0., 0., -1.)),
         ];
+        // Each pixel's ray, and the face it leaves the cube through.
+        let rays: Vec<glam::DVec3> = (0..h).flat_map(|v| (0..w).map(move |u| (u, v))).map(|(u, v)| glam::DVec3::from_array(lens.ray(u as f64, v as f64))).collect();
+        let facing = |k: usize, d: glam::DVec3| rotations[k].z_axis.as_dvec3().dot(d);
+        let nearest = |d: glam::DVec3, among: &[bool; 6]| (0..6).filter(|&k| among[k]).max_by(|&a, &b| facing(a, d).total_cmp(&facing(b, d)));
+        let mut count = [0usize; 6];
+        for &d in &rays {
+            if let Some(k) = nearest(d, &[true; 6]) {
+                count[k] += 1;
+            }
+        }
+        // The faces drawn: those showing enough of the image, and any whose pixels no other reaches.
+        let mut drawn = count.map(|n| n as f64 >= FOLDED_FACE_SHARE * (w * h) as f64);
+        for k in 0..6 {
+            if count[k] > 0 && !drawn[k] {
+                let reached = rays.iter().filter(|&&d| nearest(d, &[true; 6]) == Some(k)).all(|&d| nearest(d, &drawn).is_some_and(|j| facing(j, d) > FOLD_REACH));
+                drawn[k] = !reached;
+            }
+        }
         // Each pixel's face and its point in that face's whole 90° square (the square's center at (fx, fy)).
         let mut hits: Vec<(usize, f64, f64)> = Vec::with_capacity(w * h);
         let mut bounds = [[f64::MAX, f64::MAX, f64::MIN, f64::MIN]; 6];
-        for v in 0..h {
-            for u in 0..w {
-                let d = lens.ray(u as f64, v as f64);
-                let d = glam::DVec3::from_array(d);
-                let k = (0..6).max_by(|&a, &b| rotations[a].z_axis.as_dvec3().dot(d).total_cmp(&rotations[b].z_axis.as_dvec3().dot(d))).unwrap_or(0);
+        for &d in &rays {
+            {
+                let k = nearest(d, &drawn).unwrap_or(0);
                 let local = rotations[k].as_dmat3().transpose() * d;
                 let (x, y) = (fx + fx * local.x / local.z, fy + fy * local.y / local.z);
                 let b = &mut bounds[k];
@@ -455,5 +479,26 @@ mod fisheye_tests {
         assert_eq!(DistortionModel::from_ros("equidistant"), DistortionModel::Fisheye);
         let parsed: Lens = serde_json::from_str(r#"{"width":8,"height":6,"fx":3,"fy":3,"cx":4,"cy":3,"distortion":[0.1],"model":"equidistant"}"#).unwrap();
         assert_eq!(parsed.model, DistortionModel::Fisheye);
+    }
+
+    #[test]
+    fn the_m20s_fisheyes_draw_no_sliver_faces() {
+        // Its front and rear lenses (data/camera_calib): their down and up faces showed a few hundred pixels each.
+        let front = Lens { pinhole: Pinhole { width: 1920, height: 1080, fx: 727.1022, fy: 753.5697, cx: 809.5423, cy: 579.826 }, distortion: vec![-0.07256116, 0.0112633, 0.0, 0.0], model: DistortionModel::Fisheye };
+        let rear = Lens { pinhole: Pinhole { width: 1920, height: 1080, fx: 707.4196, fy: 708.0744, cx: 929.4776, cy: 576.2349 }, distortion: vec![0.04156769, -0.01627777, 0.0, 0.0], model: DistortionModel::Fisheye };
+        for lens in [front, rear] {
+            let remap = Remap::new(&lens);
+            assert_eq!(remap.faces.len(), 3, "{:?}", remap.faces.iter().map(|f| (f.pinhole.width, f.pinhole.height)).collect::<Vec<_>>());
+            // Every pixel still inside the face it is drawn by, and that face looking its way.
+            for (&[u, v], i) in remap.at.iter().zip(0..) {
+                let face = remap.faces.iter().find(|f| {
+                    let (x, y) = (u - f.origin.0 as f32, v - f.origin.1 as f32);
+                    x >= 0.0 && y >= 0.0 && x <= f.pinhole.width as f32 - 1.0 && y <= f.pinhole.height as f32 - 1.0
+                });
+                let Some(face) = face else { panic!("({u}, {v}) in no face") };
+                let d = glam::DVec3::from_array(lens.ray((i % 1920) as f64, (i / 1920) as f64));
+                assert!(face.rotation.z_axis.as_dvec3().dot(d) > FOLD_REACH, "pixel {i} drawn by a face looking away");
+            }
+        }
     }
 }
