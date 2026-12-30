@@ -201,8 +201,9 @@ pub struct Camera<'s> {
     look: Look,
     renderer: render::Renderer,
     probe: Option<probe::Probe>,
-    /// A large map's cells its probes draw with the stage's base (`partition`), and the count of changes they are as of.
-    probe_cells: (Option<u64>, Vec<std::sync::Arc<Scene>>),
+    /// A large map's cells its probes draw with the stage's base (`partition`), by cell, and the count of changes they
+    /// are as of.
+    probe_cells: (Option<u64>, Vec<(usize, std::sync::Arc<Scene>)>),
     /// A wide fisheye's probes, a face each (`lens::Remap::faces`).
     face_probes: Vec<probe::Probe>,
     /// The ideal pinhole drawn and how it maps to a distorted lens's pixels (the GPU resamples color; depth is resampled here).
@@ -445,11 +446,20 @@ impl<'s> Camera<'s> {
     }
 
     pub fn render_depth(&mut self, pose: &Pose) -> Result<Depth, String> {
-        // A large map's cells in range of the pose joined first; the probes made again when they changed.
+        // A large map's cells in range of the pose joined first; those that left taken out of the probes and those
+        // that joined added (on the probes' own devices).
         if let Some((changes, cells)) = self.renderer.cells_near(pose.eye) {
             if self.probe_cells.0 != Some(changes) {
-                self.probe = None;
-                self.face_probes.clear();
+                let gone: Vec<usize> = self.probe_cells.1.iter().map(|c| c.0).filter(|i| !cells.iter().any(|c| c.0 == *i)).collect();
+                let came: Vec<&(usize, std::sync::Arc<Scene>)> = cells.iter().filter(|c| !self.probe_cells.1.iter().any(|o| o.0 == c.0)).collect();
+                for probe in self.probe.iter_mut().chain(self.face_probes.iter_mut()) {
+                    for &i in &gone {
+                        probe.remove(i as u64 + 1);
+                    }
+                    for (i, scene) in &came {
+                        probe.add(*i as u64 + 1, scene);
+                    }
+                }
                 self.probe_cells = (Some(changes), cells);
             }
         }
@@ -460,8 +470,7 @@ impl<'s> Camera<'s> {
             Some(probe) => probe,
             None => {
                 let drawn = self.remap.as_ref().map_or(self.lens.pinhole, |r| r.source);
-                self.probe
-                    .insert(probe::Probe::of_scenes(&self.probe_scenes(), drawn, self.look.near)?)
+                self.probe.insert(self.new_probe(drawn)?)
             }
         };
         let (mut meters, bodies, mut objects) = probe.render(pose.eye, pose.optical)?;
@@ -491,9 +500,19 @@ impl<'s> Camera<'s> {
 }
 
 impl Camera<'_> {
-    /// What the probes draw: the stage, and a large map's cells in the world.
-    fn probe_scenes(&self) -> Vec<&Scene> {
-        std::iter::once(&self.stage.scene).chain(self.probe_cells.1.iter().map(|s| &**s)).collect()
+    /// A probe of `lens` drawing the stage (key 0) and a large map's cells in the world (each its cell's index + 1).
+    fn new_probe(&self, lens: lens::Pinhole) -> Result<probe::Probe, String> {
+        let mut probe = probe::Probe::new(&self.stage.scene, lens, self.look.near)?;
+        for (i, scene) in &self.probe_cells.1 {
+            probe.add(*i as u64 + 1, scene);
+        }
+        Ok(probe)
+    }
+
+    /// The probe drawing segmentation and depth (made on the first `render_depth`; a wide fisheye's are its faces').
+    #[cfg(test)]
+    pub(crate) fn depth_probe(&self) -> Option<&probe::Probe> {
+        self.probe.as_ref().or(self.face_probes.first())
     }
 
     /// `render_depth` for a wide fisheye: each face's depth (and splats'), turned to distance along each pixel's ray,
@@ -503,8 +522,7 @@ impl Camera<'_> {
         let (aw, ah) = (remap.source.width as usize, remap.source.height as usize);
         let (mut meters, mut bodies, mut objects) = (vec![0.0f32; aw * ah], vec![0u32; aw * ah], vec![0u32; aw * ah]);
         if self.face_probes.len() != remap.faces.len() {
-            let scenes = self.probe_scenes();
-            self.face_probes = remap.faces.iter().map(|f| probe::Probe::of_scenes(&scenes, f.pinhole, self.look.near)).collect::<Result<_, _>>()?;
+            self.face_probes = remap.faces.iter().map(|f| self.new_probe(f.pinhole)).collect::<Result<_, _>>()?;
         }
         for (face, probe) in remap.faces.iter().zip(&mut self.face_probes) {
             let optical = pose.optical * face.rotation;

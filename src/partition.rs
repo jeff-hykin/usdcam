@@ -106,6 +106,8 @@ pub(crate) struct Partition {
     settled: bool,
     /// Counts each change of the cells in the world.
     generation: u64,
+    /// The bounds of the cells that joined or left the world since `take_changed`.
+    changed: Vec<(glam::Vec3, glam::Vec3)>,
 }
 
 /// Cell `info`'s scene made ready to join the world, None when its file cannot be read.
@@ -136,7 +138,7 @@ impl Partition {
             tracing::error!(%error, "no thread to read a large map's cells: they are read on the drawing thread");
         }
         let states = index.cells.iter().map(|_| State::Away).collect();
-        Partition { index, context, states, ready: Vec::new(), queue, worker: started.is_ok(), got, settled: false, generation: 0 }
+        Partition { index, context, states, ready: Vec::new(), queue, worker: started.is_ok(), got, settled: false, generation: 0, changed: Vec::new() }
     }
 
     /// Cell `i` made ready (waiting to join the world), or missing.
@@ -187,6 +189,7 @@ impl Partition {
                 State::Loaded(_) if !kept => {
                     built.remove_cell(world, i);
                     self.generation += 1;
+                    self.changed.push(self.index.cells[i].bounds);
                     self.states[i] = State::Away;
                 }
                 State::Loading | State::Ready if !wanted => self.states[i] = State::Away,
@@ -247,6 +250,7 @@ impl Partition {
             staged.extend(built.add_cell(world, i, prepared));
             self.states[i] = State::Loaded(scene);
             self.generation += 1;
+            self.changed.push(self.index.cells[i].bounds);
             spent += bytes;
             if !wait && spent >= budget {
                 break;
@@ -282,18 +286,24 @@ impl Partition {
         (asked.cells.iter().rev().map(|(i, _)| key(i)).collect(), asked.taken.iter().map(key).collect())
     }
 
+    /// The bounds of the cells that joined or left the world since the last call.
+    pub fn take_changed(&mut self) -> Vec<(glam::Vec3, glam::Vec3)> {
+        std::mem::take(&mut self.changed)
+    }
+
     /// Whether a view has been judged.
     pub fn settled(&self) -> bool {
         self.settled
     }
 
-    /// The count of changes to the cells in the world, and the scenes of those in it.
-    pub fn loaded(&self) -> (u64, Vec<Arc<Scene>>) {
+    /// The count of changes to the cells in the world, and the scenes of those in it by cell.
+    pub fn loaded(&self) -> (u64, Vec<(usize, Arc<Scene>)>) {
         let scenes = self
             .states
             .iter()
-            .filter_map(|s| match s {
-                State::Loaded(scene) => Some(Arc::clone(scene)),
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                State::Loaded(scene) => Some((i, Arc::clone(scene))),
                 _ => None,
             })
             .collect();
@@ -516,6 +526,73 @@ mod tests {
         }
         assert!(loaded(&camera).is_empty());
         assert_eq!((camera.renderer.counts(), camera.renderer.grid_cells()), base);
+    }
+
+    #[test]
+    fn a_cell_joining_near_a_reflection_cube_has_it_drawn_again_and_no_other() {
+        private_cache();
+        let reflections = crate::look::Reflections { spacing: 40.0, size: 16, ahead: 1, recapture_distance: 30.0, ..Default::default() };
+        let look = Look { reflections: Some(reflections), ..streamed(4.0, 1.25, 16.0) };
+        let stage = Stage::open(WORLD, &look, &Default::default()).unwrap();
+        let index = stage.partition.clone().unwrap();
+        let mut camera = Camera::new(&stage, Lens::from_fovy(64, 48, 60.0), look).unwrap();
+        // The first frame draws the cubes around the camera at once, with the cells in range.
+        camera.render(&over(3.0, 5.0)).unwrap();
+        let (cubes, stale, drawn, _) = camera.renderer.cubes();
+        assert_eq!((cubes.len(), stale.len(), drawn), (9, 0, 9));
+        // In the same cube's cell, a cell joins: the cubes near it are out of date, the rest not.
+        let before = loaded(&camera);
+        camera.render(&over(12.0, 5.0)).unwrap();
+        camera.renderer.finish_asked_cells();
+        camera.render(&over(12.0, 5.0)).unwrap();
+        let joined: Vec<&crate::cache::CellInfo> = index.cells.iter().filter(|c| loaded(&camera).contains(&c.key) && !before.contains(&c.key)).collect();
+        assert!(!joined.is_empty());
+        let center = |k: &(i32, i32, i32)| glam::Vec2::new((k.0 as f32 + 0.5) * 40.0, (k.1 as f32 + 0.5) * 40.0);
+        let near: BTreeSet<(i32, i32, i32)> = cubes.iter().filter(|k| joined.iter().any(|c| center(k).clamp(c.bounds.0.truncate(), c.bounds.1.truncate()).distance(center(k)) <= 30.0)).copied().collect();
+        assert!(!near.is_empty() && near.len() < cubes.len(), "{near:?}");
+        let (_, stale, _, _) = camera.renderer.cubes();
+        // The cube being drawn again is still among them (no frame is without one).
+        assert_eq!(stale, near);
+        // Frames go on until each is drawn again (a face a frame, read back off the frame): those and no other.
+        for _ in 0..2000 {
+            let (_, stale, _, busy) = camera.renderer.cubes();
+            if stale.is_empty() && !busy {
+                break;
+            }
+            camera.render(&over(12.0, 5.0)).unwrap();
+        }
+        let (after, stale, drawn, busy) = camera.renderer.cubes();
+        assert!(stale.is_empty() && !busy);
+        assert_eq!(after, cubes);
+        assert_eq!(drawn, 9 + near.len() as u64);
+    }
+
+    #[test]
+    fn segmentation_adds_and_removes_cells_on_its_own_device() {
+        private_cache();
+        let look = streamed(6.0, 1.25, 16.0);
+        let stage = Stage::open(WORLD, &look, &Default::default()).unwrap();
+        let index = stage.partition.clone().unwrap();
+        let lens = Lens::from_fovy(64, 48, 60.0);
+        let mut camera = Camera::new(&stage, lens.clone(), look.clone()).unwrap();
+        let first = Pose::look_at([3.0, 5.0, 3.0], [6.0, 5.0, 0.0], [0.0, 0.0, 1.0]);
+        let second = Pose::look_at([30.0, 25.0, 3.0], [36.0, 35.0, 0.0], [0.0, 0.0, 1.0]);
+        camera.render_depth(&first).unwrap();
+        let id = camera.depth_probe().unwrap().id();
+        let depth = camera.render_depth(&second).unwrap();
+        let probe = camera.depth_probe().unwrap();
+        assert_eq!(probe.id(), id, "the same probe, on the same device");
+        let keys: BTreeSet<u64> = probe.keys().into_iter().collect();
+        let expected: BTreeSet<u64> = std::iter::once(0).chain(index.cells.iter().enumerate().filter(|(_, c)| loaded(&camera).contains(&c.key)).map(|(i, _)| i as u64 + 1)).collect();
+        assert_eq!(keys, expected);
+        assert!(keys.len() > 1);
+        // As a camera that saw only the second pose draws it.
+        let stage_again = Stage::open(WORLD, &look, &Default::default()).unwrap();
+        let mut fresh = Camera::new(&stage_again, lens, look).unwrap();
+        let again = fresh.render_depth(&second).unwrap();
+        assert_eq!(depth.meters, again.meters);
+        assert_eq!(depth.objects, again.objects);
+        assert!(depth.objects.iter().any(|&o| o != 0));
     }
 
     /// A copy of the fixture whose first two cells each hold a sign painted with one texture.

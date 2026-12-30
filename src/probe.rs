@@ -91,6 +91,70 @@ struct PlacedDraw {
     instances: std::ops::Range<u32>,
 }
 
+/// One scene's geometry on the probe's device: its parts, the ids they are drawn with, and its shared meshes at
+/// their placements.
+struct Group {
+    draws: Vec<Draw>,
+    ids_bind: wgpu::BindGroup,
+    placed_draws: Vec<PlacedDraw>,
+    placed_buffer: Option<wgpu::Buffer>,
+}
+
+impl Group {
+    /// `scene`'s parts drawn opaque (parts with no opacity left out, as the camera leaves them out) and its shared
+    /// meshes at their most detailed placements, each placement its own body's id.
+    fn of(device: &wgpu::Device, ids_layout: &wgpu::BindGroupLayout, scene: &Scene) -> Group {
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(16);
+        let shown: Vec<&crate::scene::Part> = scene.parts.iter().filter(|p| !p.vertices.is_empty() && scene.materials.get(p.material).is_none_or(|m| m.opacity > 0.0)).collect();
+        let mut ids = vec![0u8; align as usize * shown.len().max(1)];
+        let mut draws = Vec::new();
+        for (index, part) in shown.iter().enumerate() {
+            let id = part.body.map_or(0.0, |b| b as f32 + 1.0);
+            let at = index * align as usize;
+            ids[at..at + 4].copy_from_slice(&id.to_le_bytes());
+            // Each vertex's object, from the gprims the part's vertices came from, in order.
+            let objects = part.prims.iter().flat_map(|(prim, count)| std::iter::repeat_n(scene.semantics.object(prim) as f32, *count as usize)).chain(std::iter::repeat(0.0));
+            let positions: Vec<[f32; 4]> = part.vertices.iter().zip(objects).map(|(v, o): (&Vertex, f32)| [v.position[0], v.position[1], v.position[2], o]).collect();
+            draws.push(Draw {
+                buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("probe part"), contents: bytemuck::cast_slice(&positions), usage: wgpu::BufferUsages::VERTEX }),
+                count: positions.len() as u32,
+                offset: (index * align as usize) as u32,
+            });
+        }
+        let mut instances = Vec::new();
+        let mut placed_draws = Vec::new();
+        let mut by_mesh: Vec<Vec<PlacedInstance>> = vec![Vec::new(); scene.meshes.len()];
+        for p in &scene.placements {
+            let opaque = scene.materials.get(p.material).is_none_or(|m| m.opacity > 0.0);
+            if !opaque || p.lod.is_some_and(|(_, level)| level != 0) {
+                continue;
+            }
+            by_mesh[p.mesh].push(PlacedInstance { model: p.transform.to_cols_array_2d(), id: p.body.map_or(0.0, |b| b as f32 + 1.0), object: scene.semantics.object(&p.prim) as f32 });
+        }
+        for (mesh, placed) in scene.meshes.iter().zip(by_mesh) {
+            if placed.is_empty() || mesh.vertices.is_empty() {
+                continue;
+            }
+            let first = instances.len() as u32;
+            instances.extend(placed);
+            let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v: &Vertex| v.position).collect();
+            placed_draws.push(PlacedDraw {
+                buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("probe mesh"), contents: bytemuck::cast_slice(&positions), usage: wgpu::BufferUsages::VERTEX }),
+                count: positions.len() as u32,
+                instances: first..instances.len() as u32,
+            });
+        }
+        let placed_buffer = (!instances.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("probe placements"), contents: bytemuck::cast_slice(&instances), usage: wgpu::BufferUsages::VERTEX }));
+        let ids_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("probe ids"), contents: &ids, usage: wgpu::BufferUsages::UNIFORM });
+        let ids_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("probe ids"),
+            layout: ids_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ids_buffer, offset: 0, size: wgpu::BufferSize::new(16) }) }],
+        });
+        Group { draws, ids_bind, placed_draws, placed_buffer }
+    }
+}
+
 /// Per pixel the depth along the optical axis (m, 0 = nothing) and its part's body + 1 (0 = the world's own or nothing).
 pub struct Probe {
     device: wgpu::Device,
@@ -101,18 +165,22 @@ pub struct Probe {
     near: f32,
     frame_buffer: wgpu::Buffer,
     frame_bind: wgpu::BindGroup,
-    ids_bind: wgpu::BindGroup,
+    ids_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    draws: Vec<Draw>,
     placed_pipeline: wgpu::RenderPipeline,
-    placed_draws: Vec<PlacedDraw>,
-    placed_buffer: wgpu::Buffer,
+    /// Each scene drawn (`add`) by its key, on the one device.
+    groups: Vec<(u64, Group)>,
     out: wgpu::Texture,
     out_view: wgpu::TextureView,
     depth: wgpu::TextureView,
     readback: wgpu::Buffer,
     row: u32,
+    /// Which probe this is of those made (each makes its own device).
+    id: usize,
 }
+
+/// Probes made so far.
+static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Probe {
     /// Every part of `scene` drawn opaque (parts with no opacity left out, as the camera leaves them out).
@@ -149,84 +217,6 @@ impl Probe {
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
-        let align = device.limits().min_uniform_buffer_offset_alignment.max(16);
-        let shown: Vec<(&Scene, &crate::scene::Part)> = scenes
-            .iter()
-            .flat_map(|scene| scene.parts.iter().map(move |p| (*scene, p)))
-            .filter(|(scene, p)| {
-                !p.vertices.is_empty()
-                    && scene
-                        .materials
-                        .get(p.material)
-                        .is_none_or(|m| m.opacity > 0.0)
-            })
-            .collect();
-        let mut ids = vec![0u8; align as usize * shown.len().max(1)];
-        let mut draws = Vec::new();
-        for (index, (scene, part)) in shown.iter().enumerate() {
-            let id = part.body.map_or(0.0, |b| b as f32 + 1.0);
-            let at = index * align as usize;
-            ids[at..at + 4].copy_from_slice(&id.to_le_bytes());
-            // Each vertex's object, from the gprims the part's vertices came from, in order.
-            let objects = part.prims.iter().flat_map(|(prim, count)| std::iter::repeat_n(scene.semantics.object(prim) as f32, *count as usize)).chain(std::iter::repeat(0.0));
-            let positions: Vec<[f32; 4]> = part.vertices.iter().zip(objects).map(|(v, o): (&Vertex, f32)| [v.position[0], v.position[1], v.position[2], o]).collect();
-            draws.push(Draw {
-                buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("probe part"),
-                    contents: bytemuck::cast_slice(&positions),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-                count: positions.len() as u32,
-                offset: (index * align as usize) as u32,
-            });
-        }
-        // Each shared mesh at its most detailed placements, each placement its own body's id.
-        let mut instances = Vec::new();
-        let mut placed_draws = Vec::new();
-        for scene in scenes {
-            let mut by_mesh: Vec<Vec<PlacedInstance>> = vec![Vec::new(); scene.meshes.len()];
-            for p in &scene.placements {
-                let opaque = scene.materials.get(p.material).is_none_or(|m| m.opacity > 0.0);
-                if !opaque || p.lod.is_some_and(|(_, level)| level != 0) {
-                    continue;
-                }
-                by_mesh[p.mesh].push(PlacedInstance {
-                    model: p.transform.to_cols_array_2d(),
-                    id: p.body.map_or(0.0, |b| b as f32 + 1.0),
-                    object: scene.semantics.object(&p.prim) as f32,
-                });
-            }
-            for (mesh, placed) in scene.meshes.iter().zip(by_mesh) {
-                if placed.is_empty() || mesh.vertices.is_empty() {
-                    continue;
-                }
-                let first = instances.len() as u32;
-                instances.extend(placed);
-                let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v: &Vertex| v.position).collect();
-                placed_draws.push(PlacedDraw {
-                    buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("probe mesh"),
-                        contents: bytemuck::cast_slice(&positions),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-                    count: positions.len() as u32,
-                    instances: first..instances.len() as u32,
-                });
-            }
-        }
-        if instances.is_empty() {
-            instances.push(bytemuck::Zeroable::zeroed());
-        }
-        let placed_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("probe placements"),
-            contents: bytemuck::cast_slice(&instances),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let ids_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("probe ids"),
-            contents: &ids,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("probe frame"),
             size: std::mem::size_of::<FrameUniform>() as u64,
@@ -257,18 +247,6 @@ impl Probe {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: frame_buffer.as_entire_binding(),
-            }],
-        });
-        let ids_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("probe ids"),
-            layout: &ids_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &ids_buffer,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(16),
-                }),
             }],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -365,6 +343,7 @@ impl Probe {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let groups = scenes.iter().enumerate().map(|(k, scene)| (k as u64, Group::of(&device, &ids_layout, scene))).collect();
         Ok(Probe {
             device,
             queue,
@@ -374,18 +353,41 @@ impl Probe {
             near,
             frame_buffer,
             frame_bind,
-            ids_bind,
+            ids_layout,
             pipeline,
-            draws,
             placed_pipeline,
-            placed_draws,
-            placed_buffer,
+            groups,
+            id: PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             out,
             out_view,
             depth,
             readback,
             row,
         })
+    }
+
+    /// `scene` drawn too, as `key` (the scenes `of_scenes` was made with are keys 0 on), on the same device.
+    pub fn add(&mut self, key: u64, scene: &Scene) {
+        self.remove(key);
+        let group = Group::of(&self.device, &self.ids_layout, scene);
+        self.groups.push((key, group));
+    }
+
+    /// The scene drawn as `key` no longer drawn (its buffers freed). Whether it was there.
+    pub fn remove(&mut self, key: u64) -> bool {
+        let before = self.groups.len();
+        self.groups.retain(|(k, _)| *k != key);
+        self.groups.len() != before
+    }
+
+    /// The keys of the scenes drawn, in the order they were added.
+    pub fn keys(&self) -> Vec<u64> {
+        self.groups.iter().map(|(k, _)| *k).collect()
+    }
+
+    /// Which probe this is of those made in this process: one kept and changed keeps its number.
+    pub fn id(&self) -> usize {
+        self.id
     }
 
     /// Depth, body and object (`Semantics`) per pixel (rows top down) from `eye` with optical axes `optical` (x
@@ -430,20 +432,22 @@ impl Probe {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.frame_bind, &[]);
-            for draw in &self.draws {
-                pass.set_bind_group(1, &self.ids_bind, &[draw.offset]);
-                pass.set_vertex_buffer(0, draw.buffer.slice(..));
-                pass.draw(0..draw.count, 0..1);
-            }
-            if !self.placed_draws.is_empty() {
-                pass.set_pipeline(&self.placed_pipeline);
-                pass.set_bind_group(1, &self.ids_bind, &[0]);
-                pass.set_vertex_buffer(1, self.placed_buffer.slice(..));
-                for draw in &self.placed_draws {
+            for (_, group) in &self.groups {
+                pass.set_pipeline(&self.pipeline);
+                for draw in &group.draws {
+                    pass.set_bind_group(1, &group.ids_bind, &[draw.offset]);
                     pass.set_vertex_buffer(0, draw.buffer.slice(..));
-                    pass.draw(0..draw.count, draw.instances.clone());
+                    pass.draw(0..draw.count, 0..1);
+                }
+                if let Some(placed) = &group.placed_buffer {
+                    pass.set_pipeline(&self.placed_pipeline);
+                    pass.set_bind_group(1, &group.ids_bind, &[0]);
+                    pass.set_vertex_buffer(1, placed.slice(..));
+                    for draw in &group.placed_draws {
+                        pass.set_vertex_buffer(0, draw.buffer.slice(..));
+                        pass.draw(0..draw.count, draw.instances.clone());
+                    }
                 }
             }
         }

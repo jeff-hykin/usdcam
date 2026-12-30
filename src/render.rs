@@ -618,6 +618,11 @@ pub(crate) struct Engine {
     probe_reads: Vec<((i32, i32, i32), glam::Vec3, std::sync::mpsc::Receiver<Option<Vec<u8>>>)>,
     /// Cells whose kept cube could not be read (drawn instead).
     probe_misses: std::collections::HashSet<(i32, i32, i32)>,
+    /// Cells whose cube is out of date (a large map's cell near it joined or left the world): drawn again, the old one
+    /// reflected until the new one is placed.
+    stale_probes: std::collections::HashSet<(i32, i32, i32)>,
+    /// Cubes drawn (each face, read back and placed) since the engine was made.
+    cubes_drawn: u64,
     /// A large map's cells streamed in and out by where the cameras are (`crate::partition`), None for a stage read whole.
     partition: Option<crate::partition::Partition>,
     /// Each camera's own partition settings (by camera index): the cameras are the partition's streaming sources.
@@ -755,9 +760,10 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), partition: None, sources: Vec::new() };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new() };
         engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
-        engine.probe_key = options.reflections.and_then(|r| probe_key(&engine.built, &r, options));
+        // A large map's cubes reflect the cells in the world when they were drawn: not kept on disk.
+        engine.probe_key = options.reflections.filter(|_| options.partition.is_none()).and_then(|r| probe_key(&engine.built, &r, options));
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
         engine.stage(staged);
@@ -1204,10 +1210,12 @@ impl Engine {
         let first = wait || !partition.settled();
         let before = partition.loaded().0;
         let images = partition.update(self.apps.main.world_mut(), &mut self.built, sources, wait);
+        let changed = partition.take_changed();
         if partition.loaded().0 != before {
             self.memory_logged = false;
             self.memory_log_at = self.frames + 3;
         }
+        self.outdate_probes(&changed);
         if first {
             self.stage(images);
         } else {
@@ -1652,6 +1660,8 @@ struct Capture {
     levels: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     /// The cameras' environment light when it began (its diffuse is the probe's).
     environment: Option<EnvironmentMapLight>,
+    /// A large map's cell near it joined or left the world while it was drawn (`Engine::outdate_probes`).
+    outdated: bool,
 }
 
 /// Meters between the heights cubes are drawn at: a camera's cube is drawn at its own height, to this.
@@ -1771,9 +1781,18 @@ impl Engine {
         }
         self.probe_misses.extend(missing);
         let drawing = self.capture.as_ref().map(|c| c.key);
-        let mut wanted: Vec<((i32, i32, i32), glam::Vec3, f32)> = cells(r.ahead.max(1) as i32)
+        let around = cells(r.ahead.max(1) as i32);
+        // An out-of-date cube no camera wants now goes (drawn again when one comes back near).
+        let far: Vec<(i32, i32, i32)> = self.stale_probes.iter().filter(|k| !around.iter().any(|w| w.0 == **k)).copied().collect();
+        for key in far {
+            self.stale_probes.remove(&key);
+            if let Some(p) = self.probes.remove(&key) {
+                self.apps.main.world_mut().despawn(p.entity);
+            }
+        }
+        let mut wanted: Vec<((i32, i32, i32), glam::Vec3, f32)> = around
             .into_iter()
-            .filter(|w| !self.probes.contains_key(&w.0) && Some(w.0) != drawing && !self.probe_reads.iter().any(|p| p.0 == w.0))
+            .filter(|w| (!self.probes.contains_key(&w.0) || self.stale_probes.contains(&w.0)) && Some(w.0) != drawing && !self.probe_reads.iter().any(|p| p.0 == w.0))
             .collect();
         wanted.sort_by(|a, b| a.2.total_cmp(&b.2));
         // Each cell's cube read from disk when it is kept there (on a worker thread), else drawn.
@@ -1800,6 +1819,21 @@ impl Engine {
             if let Some(p) = self.probes.remove(&key) {
                 self.apps.main.world_mut().despawn(p.entity);
             }
+        }
+    }
+
+    /// The cubes within `Reflections::recapture_distance` of a large map's cells that joined or left the world
+    /// (`changed`, their bounds) marked to be drawn again, and the one being drawn as out of date when it is.
+    fn outdate_probes(&mut self, changed: &[(glam::Vec3, glam::Vec3)]) {
+        let Some(r) = self.reflections.filter(|r| r.recapture_distance > 0.0) else { return };
+        let near = |center: glam::Vec3| changed.iter().any(|(low, high)| center.truncate().clamp(low.truncate(), high.truncate()).distance(center.truncate()) <= r.recapture_distance);
+        for (key, p) in &self.probes {
+            if near(p.center) {
+                self.stale_probes.insert(*key);
+            }
+        }
+        if let Some(c) = self.capture.as_mut().filter(|c| near(c.center)) {
+            c.outdated = true;
         }
     }
 
@@ -1869,11 +1903,18 @@ impl Engine {
             _ => None,
         };
         let Some(c) = self.capture.take() else { return };
-        let (key, center) = (c.key, c.center);
+        let (key, center, outdated) = (c.key, c.center, c.outdated);
         match ready {
             Some(bytes) => {
                 let entity = self.place_probe(c, bytes, r);
-                self.probes.insert(key, Probe { entity, center });
+                self.cubes_drawn += 1;
+                // The cube it was drawn again for, replaced (reflected until now, so no frame went without one).
+                if let Some(old) = self.probes.insert(key, Probe { entity, center }) {
+                    self.apps.main.world_mut().despawn(old.entity);
+                }
+                if !outdated {
+                    self.stale_probes.remove(&key);
+                }
             }
             None => self.end_capture(c),
         }
@@ -1933,7 +1974,7 @@ impl Engine {
             }
             faces.push((face.id(), handle));
         }
-        Capture { key, center, size, texture, faces, drawn: 0, read: None, levels: None, environment }
+        Capture { key, center, size, texture, faces, drawn: 0, read: None, levels: None, environment, outdated: false }
     }
 
     /// A capture's face cameras and targets let go.
@@ -2086,6 +2127,7 @@ impl Engine {
         buffer.unmap();
         let bytes = cube_levels(&data, row, c.size);
         keep_cube(cube_file(self.probe_key, c.key, c.center), &bytes);
+        self.cubes_drawn += 1;
         Ok(self.place_probe(c, bytes, r))
     }
 }
@@ -2323,8 +2365,8 @@ impl Renderer {
     }
 
     /// A large map's cells in the world once every one in range of `eye` (and of the cameras last drawn) has joined
-    /// it: the count of changes to them, and their scenes. None for a stage read whole.
-    pub(crate) fn cells_near(&mut self, eye: Vec3) -> Option<(u64, Vec<Arc<Scene>>)> {
+    /// it: the count of changes to them, and their scenes by cell. None for a stage read whole.
+    pub(crate) fn cells_near(&mut self, eye: Vec3) -> Option<(u64, Vec<(usize, Arc<Scene>)>)> {
         let mut e = locked(&self.engine);
         e.partition.as_ref()?;
         let sources = e.sources_at(Some((self.cameras[0].0, glam::Vec3::from_array(eye.to_array()))));
@@ -2363,6 +2405,14 @@ impl Renderer {
     #[cfg(test)]
     pub(crate) fn grid_cells(&self) -> usize {
         locked(&self.engine).built.cells.as_ref().map_or(0, crate::cells::Cells::count)
+    }
+
+    /// The cells with a reflection cube, those out of date, the cubes drawn so far, and whether one is being drawn
+    /// or waits to be.
+    #[cfg(test)]
+    pub(crate) fn cubes(&self) -> (BTreeSet<(i32, i32, i32)>, BTreeSet<(i32, i32, i32)>, u64, bool) {
+        let e = locked(&self.engine);
+        (e.probes.keys().copied().collect(), e.stale_probes.iter().copied().collect(), e.cubes_drawn, e.capture.is_some() || !e.probe_queue.is_empty() || !e.probe_reads.is_empty())
     }
 
     /// Holds the partition's worker (it takes no cell) or lets it go on.

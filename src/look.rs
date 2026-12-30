@@ -248,11 +248,15 @@ pub struct Reflections {
     /// frame rate). Off: each camera reflects the cube nearest it, as cheap as reflecting the sky, and its reflections
     /// change as it enters a new cell.
     pub blend: bool,
+    /// A large map's cell (`Look::partition`) joining or leaving the world within this many meters (on the ground)
+    /// of a cube's center has the cube drawn again (time-sliced as any other), so what it reflects follows what is in
+    /// the world; 0: never.
+    pub recapture_distance: f32,
 }
 
 impl Default for Reflections {
     fn default() -> Self {
-        Reflections { spacing: 12.0, size: 256, most: 60, ahead: 2, blend: false }
+        Reflections { spacing: 12.0, size: 256, most: 60, ahead: 2, blend: false, recapture_distance: 36.0 }
     }
 }
 
