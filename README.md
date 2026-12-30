@@ -1,6 +1,6 @@
 # usdcam
 
-Render a USD stage from a camera pose, offscreen, with [wgpu](https://wgpu.rs) (Metal on macOS, Vulkan or GL on Linux, Mesa's lavapipe when there is no GPU). You get RGB, depth and per-pixel body ids, through a pinhole or an OpenCV-distorted lens. Use it to see what a scene looks like from one spot without running a simulator.
+Render a USD stage from a camera pose, offscreen, with [wgpu](https://wgpu.rs) (Metal on macOS, Vulkan or GL on Linux, Mesa's lavapipe when there is no GPU). You get RGB, depth and per-pixel body, object and class ids, through a pinhole or an OpenCV-distorted lens. Use it to see what a scene looks like from one spot without running a simulator.
 
 It reads USD with the pure-Rust [openusd](https://crates.io/crates/openusd) crate, so you don't need Pixar's USD, Python or a display.
 
@@ -45,6 +45,7 @@ let mut camera = Camera::new(&stage, Lens::from_fovy(640, 480, 60.0), Look::defa
 let pose = Pose::look_at([4.0, -4.0, 2.0], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0]);
 camera.render(&pose)?.save_png("out.png")?;      // Rgb { width, height, data: Vec<u8> }
 let depth = camera.render_depth(&pose)?;         // meters along the optical axis (a fisheye: along each ray), 0 = nothing
+let car = stage.scene.semantics.class_name(depth.classes[0]); // and each pixel's object and class (0 = none)
 # Ok::<(), String>(())
 ```
 
@@ -103,6 +104,8 @@ The log line `GPU memory of images and meshes` reports what images and meshes ta
 - **Lights** (UsdLux): `DistantLight` is the sun, and casts a shadow map. `DomeLight` / `DomeLight_1` give ambient light and the sky, with a latlong HDR texture and `poleAxis`. `RectLight`, `DiskLight` and `SphereLight` are point lamps, with `shaping:cone:angle` and `softness`; `dimos:look:lampShadows` selects how many cast shadows. All of them use intensity, exposure, color, `normalize` and diffuse. If the stage has no lights, a headlight lights it. `lampShadowRange` is now a compatibility no-op: full-range lamp shadows avoid the clamp's Metal rendering corruption but draw more geometry and can reduce frame rate.
 - **RenderSettings**: the camera's exposure (`exposure`, `exposure:time`, `exposure:iso`, `exposure:fStop`, `exposure:responsivity`). The tone map comes from `omni:rtx:post:tonemap:op` or `dimos:look:toneMap` (agx, neutral, filmic, linear, none). The look comes from `dimos:look:agxContrast`, `dimos:look:agxSaturation` and `dimos:look:vignette`. `dimos:look:sceneLamps` says whether lamps light the stage.
 - **Output**: 4x MSAA, AgX (Blender's "AgX Base sRGB") or Khronos PBR Neutral tone mapping to 8-bit sRGB, depth along the optical axis or, for a fisheye, along each ray (f32 meters, or a 16-bit millimeter PNG), and per-pixel body ids.
+- **Segmentation**: `Depth::objects` and `Depth::classes` give each pixel its object and class (0 for none), named by `Scene::semantics` (each object's prim path and class, each class's name). An object is the nearest prim above a gprim with a class label (UsdSemantics `token[] semantics:labels:class`, with `SemanticsLabelsAPI:class`; or Isaac Sim's older `semantic:Semantics`), else the nearest `kind = "component"` below the stage's top prim, else the outermost prim named as a thing and its number (`car_obj0272` is a `car`, `trash_can_12` a `trash_can`), else the gprim itself. The name rule is a guess; a label always wins.
+- **Reflections of the stage**: `Look::reflections` (`usdcam::look::Reflections`, off by default) draws a cube of the stage at the middle of each 12 m ground cell around a camera, at the camera's height, once, as the camera first comes near; shiny surfaces in the cell reflect it (blurred by roughness) instead of the sky alone. Reflections of things near a surface are slightly misplaced (seen from the cell's middle), the moving bodies are in a cube as they stood when it was drawn, and splats are not. On an RTX 5070 laptop it costs about 7% of the frame rate (1080p fisheye, 160 to 150 fps) and about 0.18 s each time a camera reaches a new cell.
 - **Lenses**: pinhole intrinsics (fx, fy, cx, cy) and OpenCV distortion (k1, k2, p1, p2, k3, k4, k5, k6), so `plumb_bob` and `rational_polynomial` both work, or OpenCV's fisheye model (`Lens::model`: `equidistant`, k1 to k4), read from a ROS CameraInfo's `distortion_model`. A distorted image is drawn as a larger pinhole image and resampled; a fisheye seeing past about 70° off its axis is drawn instead as views along a cube's faces around the camera (each cropped to what the lens sees), so it has no edge, past 180° too. The M20's 1920x1080 fisheyes (about 156° across) draw at about 59 fps a camera on an M5 Max.
 - **Depth of field**: `Look::focus` (`usdcam::look::Focus`: distance, f-stops, sensor height) blurs what is nearer or farther than the focus as a thin lens of the camera's focal length would, and `Camera::set_focus(meters)` moves the focus from the next frame.
 
@@ -120,7 +123,7 @@ The color is 3DGS's: 0.5 plus the harmonics, seen along the ray to the splat in 
 
 - `PointInstancer`, `BasisCurves`, `Points`, `Cone`, `NurbsPatch`, subdivision surfaces (drawn as their control mesh), `GeomSubset` materials, skinning (UsdSkel), and time samples (only the default time is drawn).
 - In UsdPreviewSurface: the specular workflow, opacityThreshold, displacement, a texture on opacity, and occlusion read from other than a texture's red channel. A material's textures share one `UsdTransform2d` (the first one found).
-- Light color temperature, `CylinderLight`, `PortalLight`, IES profiles, area-light shape (lamps are points), reflections of the stage itself (only the dome is reflected), global illumination and transparency sorting.
+- Light color temperature, `CylinderLight`, `PortalLight`, IES profiles, area-light shape (lamps are points), exact mirrors (reflections of the stage are from cubes per cell, see above), global illumination and transparency sorting.
 - `UsdGeomCamera` prims as the view. You give the camera pose yourself.
 - MDL, MaterialX and other non-preview materials (such a gprim gets its displayColor).
 
