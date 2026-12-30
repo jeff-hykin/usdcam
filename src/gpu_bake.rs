@@ -107,6 +107,8 @@ pub(crate) struct GpuBaker {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    /// Rays traced as they are (`probe`), for checking the GPU's hits against the CPU's.
+    #[cfg_attr(not(test), allow(dead_code))]
     probe: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     tlas: wgpu::Tlas,
@@ -441,6 +443,7 @@ impl GpuBaker {
     }
 
     /// Rays' first solid hits (origin, direction, length each): the distance and the placement met, None for none.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn probe(&self, rays: &[(glam::Vec3, glam::Vec3, f32)]) -> Result<Vec<Option<(f32, u32)>>, String> {
         let jobs: Vec<GpuJob> = rays
             .iter()
