@@ -872,17 +872,10 @@ impl Materials {
     }
 }
 
-/// Images, materials and meshes of `scene`, then an entity per part and placement (hidden bodies left out), and its lights.
-pub(crate) fn build(
-    world: &mut World,
-    scene: &Scene,
-    moving: &BTreeSet<usize>,
-    hidden: &BTreeSet<usize>,
-    options: &Options,
-) -> Built {
-    // Textures, decoded on every core.
+/// Every texture `materials` use, each once and in order, and each decoded (on every core), None where it does not decode.
+fn decode_textures(materials: &[crate::scene::Material]) -> (Vec<Wanted>, Vec<Option<(Image, Option<crate::stream::File>)>>) {
     let mut wanted: Vec<Wanted> = Vec::new();
-    for m in &scene.materials {
+    for m in materials {
         if let Some((f, raw)) = &m.texture {
             wanted.push(Wanted::Color { file: f.clone(), raw: *raw, wrap: m.texture_wrap });
         }
@@ -903,6 +896,373 @@ pub(crate) fn build(
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
+    (wanted, decoded)
+}
+
+/// A material as Bevy's, its textures from `images` (one that did not decode left off).
+fn standard_of(m: &crate::scene::Material, images: &HashMap<Wanted, Handle<Image>>, options: &Options) -> StandardMaterial {
+    let tex = m
+        .texture
+        .as_ref()
+        .and_then(|(f, raw)| images.get(&Wanted::Color { file: f.clone(), raw: *raw, wrap: m.texture_wrap }).cloned());
+    let s = if tex.is_some() { m.texture_scale } else { [1.0; 4] };
+    if tex.is_some() && m.texture_bias[..3].iter().any(|&b| b != 0.0) {
+        tracing::warn!(bias = ?m.texture_bias, "a diffuse texture's bias is not drawn");
+    }
+    let normal = m.normal_map.as_ref().and_then(|n| images.get(&Wanted::Normal { file: n.file.clone(), wrap: n.wrap }).cloned());
+    if let Some(n) = &m.normal_map {
+        if n.scale[..3] != [2.0; 3] || n.bias[..3] != [-1.0; 3] {
+            tracing::warn!(file = n.file, "a normal map read other than as 2 t - 1 is drawn as one");
+        }
+    }
+    let metal_rough_texture = metal_rough(m).and_then(|w| images.get(&w).cloned());
+    let emissive_texture = emission_texture(m).and_then(|w| images.get(&w).cloned());
+    let occlusion_texture = occlusion_texture(m).and_then(|w| images.get(&w).cloned());
+    StandardMaterial {
+        base_color: Color::linear_rgba(m.color[0] * s[0], m.color[1] * s[1], m.color[2] * s[2], m.opacity),
+        base_color_texture: tex,
+        normal_map_texture: normal.filter(|_| options.grade.normal_maps),
+        metallic_roughness_texture: metal_rough_texture,
+        clearcoat: m.clearcoat,
+        clearcoat_perceptual_roughness: m.clearcoat_roughness,
+        perceptual_roughness: m.roughness_map.as_ref().map_or(m.roughness, factor),
+        metallic: m.metallic_map.as_ref().map_or(m.metallic.unwrap_or(0.0), factor),
+        // usdcam 0.1's diffuse-only materials (no metallic input): Bevy's dielectric 4% reflectance stays.
+        // A texture's glow times its scale (UsdUVTexture's), else the constant's.
+        emissive: match &m.emission_map {
+            Some(e) if emissive_texture.is_some() => LinearRgba::rgb(e.scale[0], e.scale[1], e.scale[2]),
+            _ => LinearRgba::rgb(m.emission[0], m.emission[1], m.emission[2]),
+        },
+        emissive_texture,
+        occlusion_texture,
+        alpha_mode: match (m.opacity_from_texture, m.alpha_cutoff) {
+            (true, Some(cut)) => AlphaMode::Mask(cut),
+            (true, None) => AlphaMode::Blend,
+            _ if m.opacity < 1.0 => AlphaMode::Blend,
+            _ => AlphaMode::Opaque,
+        },
+        uv_transform: m.st_transform.map_or(Affine2::IDENTITY, uv_transform),
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    }
+}
+
+/// A large map's bake (`bake::Settings::stream_pages`): its layout as cached under `key`, else baked with each page
+/// written to `file` ready to upload as soon as it is lit, so the bake holds one page at most.
+fn bake_streamed(
+    scene: &Scene,
+    still: &dyn Fn(Option<usize>) -> bool,
+    light: &crate::bake::Light,
+    settings: &crate::bake::Settings,
+    key: u64,
+    file: &std::path::Path,
+) -> crate::bake::Baked {
+    crate::cache::baked_layout(key).unwrap_or_else(|| {
+        let bc6h = BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed) && settings.page_size % 4 == 0;
+        let keep = 2 * settings.slot_lamps as usize;
+        let mut writer = crate::page_stream::PagesWriter::create(file);
+        let mut sink = |_: u32, texels: Vec<[half::f16; 4]>, slots: Vec<[u8; 2 * crate::bake::MAX_SLOTS]>, bounds: [f32; 4]| {
+            let (light, grid, pool) = ready_page(texels, &slots, settings.page_size, bc6h, keep);
+            if let Err(error) = writer.as_mut().map_err(|e| std::io::Error::new(e.kind(), e.to_string())).and_then(|w| w.push(&light, &grid, &pool, bounds)) {
+                tracing::error!(%error, file = %file.display(), "a baked page could not be written to stream from");
+            }
+        };
+        let baked = crate::bake::bake_into(scene, still, light, settings, Some(&mut sink));
+        match writer.and_then(|w| w.finish()) {
+            Ok(()) => crate::cache::store_bake(key, &baked),
+            Err(error) => tracing::error!(%error, file = %file.display(), "the bake's pages could not be written to stream from"),
+        }
+        baked
+    })
+}
+
+/// What spawning a scene's geometry goes by: which bodies move or are hidden, the bake lighting still geometry, and
+/// which lights still geometry draws shadows for.
+struct Spawn<'a> {
+    scene: &'a Scene,
+    moving: &'a BTreeSet<usize>,
+    hidden: &'a BTreeSet<usize>,
+    options: &'a Options,
+    baked: Option<&'a crate::bake::Baked>,
+    /// Whether the stage's lamps light it.
+    lamps_on: bool,
+    /// Whether a spot lamp drawing a live shadow keeps its still geometry's shadow, drawn once (`still_shadow`).
+    keep_still: bool,
+    /// Whether any light still geometry could shadow draws a shadow.
+    still_casts: bool,
+    /// How far each lamp reaches (`lamp_reach`).
+    reaches: Vec<f32>,
+}
+
+impl Spawn<'_> {
+    fn drawn(&self, body: Option<usize>) -> bool {
+        body.is_none_or(|b| !self.hidden.contains(&b))
+    }
+
+    fn carried_by(&self, body: Option<usize>) -> Option<usize> {
+        body.filter(|b| self.moving.contains(b))
+    }
+
+    /// Whether lamp `i`'s shadow of still geometry is the one drawn once (`still_shadow`), not its live shadow's.
+    fn kept(&self, i: usize) -> bool {
+        self.keep_still && crate::still_shadow::StillCasters::keeps(&self.scene.lamps, i)
+    }
+
+    /// The bake's page size, texels (1 without a bake).
+    fn page_size(&self) -> f32 {
+        self.baked.map_or(1, |b| b.page_size) as f32
+    }
+
+    /// A layout's uv (in [0, 1]) as texels from the instance's corner (every instance of a mesh is as many texels).
+    fn in_texels(&self, uvs: &[[f32; 2]], slot: &crate::bake::Slot) -> Vec<[f32; 2]> {
+        let page_size = self.page_size();
+        let (w, h) = ((slot.rect[2] - slot.rect[0]) * page_size, (slot.rect[3] - slot.rect[1]) * page_size);
+        uvs.iter().map(|uv| [uv[0] * w, uv[1] * h]).collect()
+    }
+
+    /// Which lamps' shadows a still mesh casts (see `STILL_LAYER`): only when lamps cast shadows at all. Baked, it
+    /// casts them for the lamps nearest the camera, whose live shadow stands in for the bake's (a shadowmask).
+    fn still_layers(&self, positions: &mut dyn Iterator<Item = [f32; 3]>, transform: glam::Mat4) -> Option<RenderLayers> {
+        if !self.lamps_on || self.options.grade.night.lamp_shadows == 0 {
+            return None;
+        }
+        let mut layers = RenderLayers::layer(STILL_LAYER);
+        let (center, radius) = bounding_sphere(positions, transform);
+        // Baked, a lamp's live shadow reaches lampShadowRange from it (the bake's shadow beyond): only what lies
+        // within casts it.
+        let range = if self.baked.is_some() { self.options.grade.night.lamp_shadow_range } else { f32::INFINITY };
+        for (i, l) in self.scene.lamps.iter().enumerate() {
+            if self.reaches[i] > 0.0 && !self.kept(i) && lit_by(l, self.reaches[i], center, radius) && center.distance(l.position) - radius < range {
+                layers = layers.with(LAMP_LAYERS + i);
+            }
+        }
+        Some(layers)
+    }
+}
+
+/// What spawning a scene's geometry made, for what is built over it: the entities moving bodies carry, the still
+/// shadows' casters, and where each still mesh is drawn (for geometry streaming and the draw distance's cells).
+#[derive(Default)]
+struct Spawned {
+    carried: Vec<Carried>,
+    casters: Vec<crate::still_shadow::Caster>,
+    /// Each still mesh, its entities and a bounding sphere each.
+    still_meshes: HashMap<AssetId<Mesh>, (Handle<Mesh>, Vec<Entity>, Vec<(glam::Vec3, f32)>)>,
+    /// Each still entity and its bounding sphere.
+    still_spheres: Vec<(Entity, (glam::Vec3, f32))>,
+}
+
+/// A vertex's position and uv, as a still shadow's caster keeps them.
+fn caster_corners(vertices: &mut dyn Iterator<Item = &Vertex>) -> Vec<[f32; 5]> {
+    vertices.map(|v| [v.position[0], v.position[1], v.position[2], v.uv[0], v.uv[1]]).collect()
+}
+
+/// A baked instance's tag: its page and its texels' corner there (see `render::BAKED_TAG`); streamed (`page_stream`),
+/// its page's slot now (or lit live while out).
+fn tag(e: &mut EntityWorldMut, slot: &crate::bake::Slot, page_size: f32, streamer: Option<&mut crate::page_stream::PageStreamer>) {
+    let (x, y) = ((slot.rect[0] * page_size).round() as u32, (slot.rect[1] * page_size).round() as u32);
+    let exponent = (i32::from(slot.scale_exponent) + 4).clamp(0, 7) as u32;
+    let rest = x << 4 | y << 16 | exponent << 28;
+    match streamer {
+        Some(streamer) => {
+            streamer.pages[slot.page as usize].instances.push((e.id(), rest));
+            e.insert(bevy::mesh::MeshTag::new(streamer.tag(slot.page as usize, rest)));
+        }
+        None => {
+            e.insert(bevy::mesh::MeshTag::new(crate::render::BAKED_TAG | slot.page | rest));
+        }
+    }
+}
+
+/// A level of detail per group of `scene` (`Scene::lods`), its levels' entities still to come.
+fn lod_groups(scene: &Scene) -> Vec<Lod> {
+    scene
+        .lods
+        .iter()
+        .map(|g| Lod { center: g.center, radius: g.radius, levels: g.levels, body: g.body, level: None, entities: Vec::new(), cell: None })
+        .collect()
+}
+
+/// Spawns `spawn.scene`'s parts (hidden bodies' left out), each once: a lightmapped part as its baked tiles, and the
+/// rest of it lit live. A part with a level of detail joins its group in `lods` (the scene's own groups), hidden
+/// until its level is chosen.
+fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut streamer: Option<&mut crate::page_stream::PageStreamer>, lods: &mut [Lod], spawned: &mut Spawned) {
+    let scene = spawn.scene;
+    let mut part_meshes = Vec::new();
+    {
+        let mut assets = world.resource_mut::<Assets<Mesh>>();
+        for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| spawn.drawn(p.body) && !p.vertices.is_empty()) {
+            let m = &scene.materials[part.material];
+            if m.opacity <= 0.0 {
+                continue;
+            }
+            let tiles = spawn.baked.map_or(&[][..], |b| &b.parts[i][..]);
+            // Per triangle: whether its gprim casts no shadow (`Scene::shadowless`).
+            let shadowless: Vec<bool> = part.prims.iter().flat_map(|(path, n)| std::iter::repeat_n(scene.shadowless.contains(path), *n as usize / 3)).collect();
+            let casts = |mut triangles: &mut dyn Iterator<Item = usize>| Iterator::any(&mut triangles, |t| !shadowless.get(t).copied().unwrap_or(false));
+            let mut covered = vec![false; part.vertices.len() / 3];
+            for tile in tiles {
+                let soup: Vec<Vertex> = tile.triangles.iter().flat_map(|&t| part.vertices[3 * t as usize..3 * t as usize + 3].iter().copied()).collect();
+                for &t in &tile.triangles {
+                    covered[t as usize] = true;
+                }
+                let mesh = mesh_of(&soup, m.normal_map.is_some(), m.vertex_color, Some(&spawn.in_texels(&tile.uvs, &tile.slot)));
+                let corners: Vec<[f32; 3]> = soup.iter().map(|v| v.position).collect();
+                let tile_casts = casts(&mut tile.triangles.iter().map(|&t| t as usize));
+                if spawn.keep_still && tile_casts && spawn.carried_by(part.body).is_none() {
+                    let (center, radius) = bounding_sphere(corners_of(&soup), glam::Mat4::IDENTITY);
+                    spawned.casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))) });
+                }
+                part_meshes.push((assets.add(mesh), part.material, part.body, false, corners, Some(tile.slot), tile_casts, part.lod));
+            }
+            let rest: Vec<Vertex> = part.vertices.chunks_exact(3).zip(&covered).filter(|(_, c)| !**c).flat_map(|(t, _)| t.iter().copied()).collect();
+            if !rest.is_empty() {
+                let mesh = mesh_of(&rest, m.normal_map.is_some(), m.vertex_color, None);
+                let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
+                let corners: Vec<[f32; 3]> = rest.iter().map(|v| v.position).collect();
+                let rest_casts = casts(&mut covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t));
+                if spawn.keep_still && rest_casts && spawn.carried_by(part.body).is_none() {
+                    let (center, radius) = bounding_sphere(corners_of(&rest), glam::Mat4::IDENTITY);
+                    spawned.casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut rest.iter()))) });
+                }
+                part_meshes.push((assets.add(mesh), part.material, part.body, ao, corners, None, rest_casts, part.lod));
+            }
+        }
+    }
+    let mut part_lods: Vec<((u32, u8), Entity)> = Vec::new();
+    for (mesh, material, body, ao, corners, slot, casts, lod) in part_meshes {
+        let handle = materials.get(world, material, ao, spawn.carried_by(body).is_none());
+        let still_sphere = spawn.carried_by(body).is_none().then(|| bounding_sphere(corners.iter().copied(), glam::Mat4::IDENTITY));
+        let mesh_handle = mesh.clone();
+        let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
+        if let Some(sphere) = still_sphere {
+            let entry = spawned.still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
+            entry.1.push(e.id());
+            entry.2.push(sphere);
+            spawned.still_spheres.push((e.id(), sphere));
+        }
+        handle.insert(&mut e);
+        if let Some(lod) = lod {
+            // Shown once its level is chosen (on the first frame).
+            e.insert(Visibility::Hidden);
+            part_lods.push((lod, e.id()));
+        }
+        if let Some(b) = spawn.carried_by(body) {
+            spawned.carried.push(Carried { body: b, entity: e.id(), local: Mat4::IDENTITY });
+        } else {
+            // Sized by its own triangles (a baked tile's ~32 m), not its whole part's, which can span the street.
+            if let Some(layers) = spawn.still_layers(&mut corners.into_iter(), glam::Mat4::IDENTITY) {
+                e.insert(layers);
+            }
+            if !spawn.still_casts || !casts {
+                // Nothing it would shadow draws a shadow, or it casts none: not a caster, and culled to the cameras on
+                // the GPU (Bevy's GPU preprocessing), instead of tested on the CPU against every view each frame.
+                e.insert((NotShadowCaster, NoCpuCulling));
+            }
+            if let Some(slot) = &slot {
+                tag(&mut e, slot, spawn.page_size(), streamer.as_deref_mut());
+            }
+        }
+    }
+    for ((group, level), entity) in part_lods {
+        if let Some(g) = lods.get_mut(group as usize) {
+            let at = usize::from(level);
+            if g.entities.len() <= at {
+                g.entities.resize(at + 1, Vec::new());
+            }
+            g.entities[at].push(entity);
+        }
+    }
+}
+
+/// Spawns `spawn.scene`'s shared meshes once each (lit live, and lightmapped when a still instance of one is baked),
+/// and an entity per placement (hidden bodies' left out; Bevy batches them). A placement with a level of detail
+/// joins its group in `lods` (the scene's own groups), hidden until its level is chosen.
+fn spawn_placements(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut streamer: Option<&mut crate::page_stream::PageStreamer>, lods: &mut [Lod], spawned: &mut Spawned) {
+    let scene = spawn.scene;
+    // Each shared mesh as Bevy's: lit live, and (when a still instance of it is baked) lightmapped.
+    let (shared, shared_lit): (Vec<(Handle<Mesh>, bool)>, Vec<Option<Handle<Mesh>>>) = {
+        let (mut tangents, mut colors) = (vec![false; scene.meshes.len()], vec![false; scene.meshes.len()]);
+        for p in &scene.placements {
+            tangents[p.mesh] |= scene.materials[p.material].normal_map.is_some();
+            colors[p.mesh] |= scene.materials[p.material].vertex_color;
+        }
+        let mut assets = world.resource_mut::<Assets<Mesh>>();
+        (0..scene.meshes.len())
+            .map(|i| {
+                let m = &scene.meshes[i];
+                let mesh = mesh_of(&m.vertices, tangents[i], colors[i], None);
+                let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
+                let lit = spawn.baked.and_then(|b| Some((b.mesh_uvs[i].as_deref()?, b.mesh_texels[i]?))).map(|(uvs, [w, h])| {
+                    let texels: Vec<[f32; 2]> = uvs.iter().map(|uv| [uv[0] * w, uv[1] * h]).collect();
+                    assets.add(mesh_of(&m.vertices, tangents[i], colors[i], Some(&texels)))
+                });
+                ((assets.add(mesh), ao), lit)
+            })
+            .unzip()
+    };
+    for (index, p) in scene.placements.iter().enumerate().filter(|(_, p)| spawn.drawn(p.body) && scene.materials[p.material].opacity > 0.0) {
+        let local = mat4(p.transform);
+        let slot = spawn.baked.and_then(|b| b.placements[index].as_ref()).filter(|_| spawn.carried_by(p.body).is_none());
+        let (mesh, ao) = match (slot, &shared_lit[p.mesh]) {
+            (Some(_), Some(lit)) => (lit.clone(), false),
+            _ => shared[p.mesh].clone(),
+        };
+        let handle = materials.get(world, p.material, ao, spawn.carried_by(p.body).is_none());
+        let still_sphere = spawn.carried_by(p.body).is_none().then(|| bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform));
+        let mesh_handle = mesh.clone();
+        let mut e = world.spawn((Mesh3d(mesh), Transform::from_matrix(local)));
+        if let Some(sphere) = still_sphere {
+            let entry = spawned.still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
+            entry.1.push(e.id());
+            entry.2.push(sphere);
+            spawned.still_spheres.push((e.id(), sphere));
+        }
+        handle.insert(&mut e);
+        if let Some(b) = spawn.carried_by(p.body) {
+            spawned.carried.push(Carried { body: b, entity: e.id(), local });
+        } else {
+            if let Some(layers) = spawn.still_layers(&mut scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform) {
+                e.insert(layers);
+            }
+            // Its finest level only (as the bake): a coarser one is hidden while that one is drawn.
+            if spawn.keep_still && !scene.shadowless.contains(&p.prim) && p.lod.is_none_or(|(_, level)| level == 0) {
+                let (center, radius) = bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform);
+                spawned.casters.push(crate::still_shadow::Caster { material: p.material, center, radius, corners: crate::still_shadow::Corners::Placed { mesh: p.mesh, transform: p.transform } });
+            }
+            if !spawn.still_casts || scene.shadowless.contains(&p.prim) {
+                // Nothing it would shadow draws a shadow, or it casts none: not a caster, and culled to the cameras on
+                // the GPU (Bevy's GPU preprocessing), instead of tested on the CPU against every view each frame.
+                e.insert((NotShadowCaster, NoCpuCulling));
+            }
+            if let (Some(slot), Some(_)) = (slot, &shared_lit[p.mesh]) {
+                tag(&mut e, slot, spawn.page_size(), streamer.as_deref_mut());
+            }
+        }
+        if let Some((group, level)) = p.lod {
+            if let Some(g) = lods.get_mut(group as usize) {
+                let at = usize::from(level);
+                if g.entities.len() <= at {
+                    g.entities.resize(at + 1, Vec::new());
+                }
+                g.entities[at].push(e.id());
+                // Shown once its level is chosen (on the first frame).
+                e.insert(Visibility::Hidden);
+            }
+        }
+    }
+}
+
+/// Images, materials and meshes of `scene`, then an entity per part and placement (hidden bodies left out), and its lights.
+pub(crate) fn build(
+    world: &mut World,
+    scene: &Scene,
+    moving: &BTreeSet<usize>,
+    hidden: &BTreeSet<usize>,
+    options: &Options,
+) -> Built {
+    let (wanted, decoded) = decode_textures(&scene.materials);
     // Handed to Bevy a batch at a time before the first frame (`render::Engine::stage`), not all at once: each goes up
     // from a staging copy as large as itself.
     // Streamed (`stream`), a texture goes up at its coarsest level and the first frame reads the levels it sees.
@@ -932,58 +1292,7 @@ pub(crate) fn build(
     }
 
     // Materials.
-    let standards: Vec<StandardMaterial> = scene
-        .materials
-        .iter()
-        .map(|m| {
-            let tex = m
-                .texture
-                .as_ref()
-                .and_then(|(f, raw)| images.get(&Wanted::Color { file: f.clone(), raw: *raw, wrap: m.texture_wrap }).cloned());
-            let s = if tex.is_some() { m.texture_scale } else { [1.0; 4] };
-            if tex.is_some() && m.texture_bias[..3].iter().any(|&b| b != 0.0) {
-                tracing::warn!(bias = ?m.texture_bias, "a diffuse texture's bias is not drawn");
-            }
-            let normal = m.normal_map.as_ref().and_then(|n| images.get(&Wanted::Normal { file: n.file.clone(), wrap: n.wrap }).cloned());
-            if let Some(n) = &m.normal_map {
-                if n.scale[..3] != [2.0; 3] || n.bias[..3] != [-1.0; 3] {
-                    tracing::warn!(file = n.file, "a normal map read other than as 2 t - 1 is drawn as one");
-                }
-            }
-            let metal_rough_texture = metal_rough(m).and_then(|w| images.get(&w).cloned());
-            let emissive_texture = emission_texture(m).and_then(|w| images.get(&w).cloned());
-            let occlusion_texture = occlusion_texture(m).and_then(|w| images.get(&w).cloned());
-            let standard = StandardMaterial {
-                base_color: Color::linear_rgba(m.color[0] * s[0], m.color[1] * s[1], m.color[2] * s[2], m.opacity),
-                base_color_texture: tex,
-                normal_map_texture: normal.filter(|_| options.grade.normal_maps),
-                metallic_roughness_texture: metal_rough_texture,
-                clearcoat: m.clearcoat,
-                clearcoat_perceptual_roughness: m.clearcoat_roughness,
-                perceptual_roughness: m.roughness_map.as_ref().map_or(m.roughness, factor),
-                metallic: m.metallic_map.as_ref().map_or(m.metallic.unwrap_or(0.0), factor),
-                // usdcam 0.1's diffuse-only materials (no metallic input): Bevy's dielectric 4% reflectance stays.
-                // A texture's glow times its scale (UsdUVTexture's), else the constant's.
-                emissive: match &m.emission_map {
-                    Some(e) if emissive_texture.is_some() => LinearRgba::rgb(e.scale[0], e.scale[1], e.scale[2]),
-                    _ => LinearRgba::rgb(m.emission[0], m.emission[1], m.emission[2]),
-                },
-                emissive_texture,
-                occlusion_texture,
-                alpha_mode: match (m.opacity_from_texture, m.alpha_cutoff) {
-                    (true, Some(cut)) => AlphaMode::Mask(cut),
-                    (true, None) => AlphaMode::Blend,
-                    _ if m.opacity < 1.0 => AlphaMode::Blend,
-                    _ => AlphaMode::Opaque,
-                },
-                uv_transform: m.st_transform.map_or(Affine2::IDENTITY, uv_transform),
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            };
-            standard
-        })
-        .collect();
+    let standards: Vec<StandardMaterial> = scene.materials.iter().map(|m| standard_of(m, &images, options)).collect();
     // Each streamed texture's materials, and where those are drawn.
     let stream = (!streamed.is_empty()).then(|| {
         let wants = |m: &crate::scene::Material| -> Vec<Wanted> {
@@ -1008,7 +1317,6 @@ pub(crate) fn build(
     let mut materials = Materials { standards, contact: options.grade.occlusion.contact, contact_near: options.contact_near, made: HashMap::new(), lightmap: None };
     let drawn = |body: Option<usize>| body.is_none_or(|b| !hidden.contains(&b));
     let carried_by = |body: Option<usize>| body.filter(|b| moving.contains(b));
-    let mut carried = Vec::new();
 
     let lamps_on = options.lamps && !scene.lamps.is_empty();
     let lit_by_stage = scene.sun.is_some() || scene.dome.is_some() || lamps_on;
@@ -1058,24 +1366,7 @@ pub(crate) fn build(
         let baked = if settings.stream_pages {
             let file = crate::cache::streamed_pages(key).unwrap_or_else(|| std::env::temp_dir().join(format!("usdcam-{key:016x}-{}.pages", std::process::id())));
             pages_file = Some(file.clone());
-            // Each page goes to disk ready to upload as soon as it is lit, so the bake holds one page at most.
-            crate::cache::baked_layout(key).unwrap_or_else(|| {
-                let bc6h = BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed) && settings.page_size % 4 == 0;
-                let keep = 2 * settings.slot_lamps as usize;
-                let mut writer = crate::page_stream::PagesWriter::create(&file);
-                let mut sink = |_: u32, texels: Vec<[half::f16; 4]>, slots: Vec<[u8; 2 * crate::bake::MAX_SLOTS]>, bounds: [f32; 4]| {
-                    let (light, grid, pool) = ready_page(texels, &slots, settings.page_size, bc6h, keep);
-                    if let Err(error) = writer.as_mut().map_err(|e| std::io::Error::new(e.kind(), e.to_string())).and_then(|w| w.push(&light, &grid, &pool, bounds)) {
-                        tracing::error!(%error, file = %file.display(), "a baked page could not be written to stream from");
-                    }
-                };
-                let baked = crate::bake::bake_into(scene, &still, &light, &settings, Some(&mut sink));
-                match writer.and_then(|w| w.finish()) {
-                    Ok(()) => crate::cache::store_bake(key, &baked),
-                    Err(error) => tracing::error!(%error, file = %file.display(), "the bake's pages could not be written to stream from"),
-                }
-                baked
-            })
+            bake_streamed(scene, &still, &light, &settings, key, &file)
         } else {
             crate::cache::baked(key, || crate::bake::bake(scene, &still, &light, &settings))
         };
@@ -1303,221 +1594,16 @@ pub(crate) fn build(
     if let Some(l) = materials.lightmap.as_mut() {
         l.still = still_image.clone();
     }
-    let kept = |i: usize| keep_still && crate::still_shadow::StillCasters::keeps(&scene.lamps, i);
-    let mut casters: Vec<crate::still_shadow::Caster> = Vec::new();
-    let caster_corners = |vertices: &mut dyn Iterator<Item = &Vertex>| -> Vec<[f32; 5]> { vertices.map(|v| [v.position[0], v.position[1], v.position[2], v.uv[0], v.uv[1]]).collect() };
-    // A baked instance's tag: its page and its texels' corner there (see `render::BAKED_TAG`).
-    let page_size = baked.as_ref().map_or(1, |b| b.page_size) as f32;
-    // Its tag but for the page bits; streamed (`page_stream`), its page's slot now (or lit live while out).
-    let rest = |slot: &crate::bake::Slot| {
-        let (x, y) = ((slot.rect[0] * page_size).round() as u32, (slot.rect[1] * page_size).round() as u32);
-        let exponent = (i32::from(slot.scale_exponent) + 4).clamp(0, 7) as u32;
-        x << 4 | y << 16 | exponent << 28
-    };
-    let mut tag = |e: &mut EntityWorldMut, slot: &crate::bake::Slot| match page_streamer.as_mut() {
-        Some(streamer) => {
-            streamer.pages[slot.page as usize].instances.push((e.id(), rest(slot)));
-            e.insert(bevy::mesh::MeshTag::new(streamer.tag(slot.page as usize, rest(slot))));
-        }
-        None => {
-            e.insert(bevy::mesh::MeshTag::new(crate::render::BAKED_TAG | slot.page | rest(slot)));
-        }
-    };
-    // A layout's uv (in [0, 1]) as texels from the instance's corner (every instance of a mesh is as many texels).
-    let in_texels = |uvs: &[[f32; 2]], slot: &crate::bake::Slot| -> Vec<[f32; 2]> {
-        let (w, h) = ((slot.rect[2] - slot.rect[0]) * page_size, (slot.rect[3] - slot.rect[1]) * page_size);
-        uvs.iter().map(|uv| [uv[0] * w, uv[1] * h]).collect()
-    };
-
-    // Geometry: baked parts once each (a lightmapped part as its baked tiles, and the rest of it lit live); shared
-    // meshes once, an entity per placement (Bevy batches them).
-    let mut part_meshes = Vec::new();
-    {
-        let mut assets = world.resource_mut::<Assets<Mesh>>();
-        for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| drawn(p.body) && !p.vertices.is_empty()) {
-            let m = &scene.materials[part.material];
-            if m.opacity <= 0.0 {
-                continue;
-            }
-            let tiles = baked.as_ref().map_or(&[][..], |b| &b.parts[i][..]);
-            // Per triangle: whether its gprim casts no shadow (`Scene::shadowless`).
-            let shadowless: Vec<bool> = part.prims.iter().flat_map(|(path, n)| std::iter::repeat_n(scene.shadowless.contains(path), *n as usize / 3)).collect();
-            let casts = |mut triangles: &mut dyn Iterator<Item = usize>| Iterator::any(&mut triangles, |t| !shadowless.get(t).copied().unwrap_or(false));
-            let mut covered = vec![false; part.vertices.len() / 3];
-            for tile in tiles {
-                let soup: Vec<Vertex> = tile.triangles.iter().flat_map(|&t| part.vertices[3 * t as usize..3 * t as usize + 3].iter().copied()).collect();
-                for &t in &tile.triangles {
-                    covered[t as usize] = true;
-                }
-                let mesh = mesh_of(&soup, m.normal_map.is_some(), m.vertex_color, Some(&in_texels(&tile.uvs, &tile.slot)));
-                let corners: Vec<[f32; 3]> = soup.iter().map(|v| v.position).collect();
-                let tile_casts = casts(&mut tile.triangles.iter().map(|&t| t as usize));
-                if keep_still && tile_casts && carried_by(part.body).is_none() {
-                    let (center, radius) = bounding_sphere(corners_of(&soup), glam::Mat4::IDENTITY);
-                    casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))) });
-                }
-                part_meshes.push((assets.add(mesh), part.material, part.body, false, corners, Some(tile.slot), tile_casts, part.lod));
-            }
-            let rest: Vec<Vertex> = part.vertices.chunks_exact(3).zip(&covered).filter(|(_, c)| !**c).flat_map(|(t, _)| t.iter().copied()).collect();
-            if !rest.is_empty() {
-                let mesh = mesh_of(&rest, m.normal_map.is_some(), m.vertex_color, None);
-                let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
-                let corners: Vec<[f32; 3]> = rest.iter().map(|v| v.position).collect();
-                let rest_casts = casts(&mut covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t));
-                if keep_still && rest_casts && carried_by(part.body).is_none() {
-                    let (center, radius) = bounding_sphere(corners_of(&rest), glam::Mat4::IDENTITY);
-                    casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut rest.iter()))) });
-                }
-                part_meshes.push((assets.add(mesh), part.material, part.body, ao, corners, None, rest_casts, part.lod));
-            }
-        }
-    }
-    // Each shared mesh as Bevy's: lit live, and (when a still instance of it is baked) lightmapped.
-    let (shared, shared_lit): (Vec<(Handle<Mesh>, bool)>, Vec<Option<Handle<Mesh>>>) = {
-        let (mut tangents, mut colors) = (vec![false; scene.meshes.len()], vec![false; scene.meshes.len()]);
-        for p in &scene.placements {
-            tangents[p.mesh] |= scene.materials[p.material].normal_map.is_some();
-            colors[p.mesh] |= scene.materials[p.material].vertex_color;
-        }
-        let mut assets = world.resource_mut::<Assets<Mesh>>();
-        (0..scene.meshes.len())
-            .map(|i| {
-                let m = &scene.meshes[i];
-                let mesh = mesh_of(&m.vertices, tangents[i], colors[i], None);
-                let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
-                let lit = baked.as_ref().and_then(|b| Some((b.mesh_uvs[i].as_deref()?, b.mesh_texels[i]?))).map(|(uvs, [w, h])| {
-                    let texels: Vec<[f32; 2]> = uvs.iter().map(|uv| [uv[0] * w, uv[1] * h]).collect();
-                    assets.add(mesh_of(&m.vertices, tangents[i], colors[i], Some(&texels)))
-                });
-                ((assets.add(mesh), ao), lit)
-            })
-            .unzip()
-    };
-    // Which lamps' shadows a still mesh casts (see `STILL_LAYER`): only when lamps cast shadows at all. Baked, it
-    // casts them for the lamps nearest the camera, whose live shadow stands in for the bake's (a shadowmask).
     let reaches: Vec<f32> = scene.lamps.iter().map(|l| lamp_reach(l.intensity.max_element())).collect();
-    let still_layers = |positions: &mut dyn Iterator<Item = [f32; 3]>, transform: glam::Mat4| -> Option<RenderLayers> {
-        if !lamps_on || options.grade.night.lamp_shadows == 0 {
-            return None;
-        }
-        let mut layers = RenderLayers::layer(STILL_LAYER);
-        let (center, radius) = bounding_sphere(positions, transform);
-        // Baked, a lamp's live shadow reaches lampShadowRange from it (the bake's shadow beyond): only what lies
-        // within casts it.
-        let range = if baked.is_some() { options.grade.night.lamp_shadow_range } else { f32::INFINITY };
-        for (i, l) in scene.lamps.iter().enumerate() {
-            if reaches[i] > 0.0 && !kept(i) && lit_by(l, reaches[i], center, radius) && center.distance(l.position) - radius < range {
-                layers = layers.with(LAMP_LAYERS + i);
-            }
-        }
-        Some(layers)
-    };
     // A still mesh casts no shadow at all when no light it could shadow draws one (no shadowed sun, shadowless lamps):
     // Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
     let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows)) || (lamps_on && options.grade.night.lamp_shadows > 0);
-    let mut part_lods: Vec<((u32, u8), Entity)> = Vec::new();
-    // Where each still mesh is drawn, for geometry streaming (`geometry_stream`): a sphere a placement.
-    let mut still_meshes: HashMap<AssetId<Mesh>, (Handle<Mesh>, Vec<Entity>, Vec<(glam::Vec3, f32)>)> = HashMap::new();
-    // Each still entity and its bounding sphere, for the draw distance's cells (`cells`).
-    let mut still_spheres: Vec<(Entity, (glam::Vec3, f32))> = Vec::new();
-    for (mesh, material, body, ao, corners, slot, casts, lod) in part_meshes {
-        let handle = materials.get(world, material, ao, carried_by(body).is_none());
-        let still_sphere = carried_by(body).is_none().then(|| bounding_sphere(corners.iter().copied(), glam::Mat4::IDENTITY));
-        let mesh_handle = mesh.clone();
-        let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
-        if let Some(sphere) = still_sphere {
-            let entry = still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
-            entry.1.push(e.id());
-            entry.2.push(sphere);
-            still_spheres.push((e.id(), sphere));
-        }
-        handle.insert(&mut e);
-        if let Some(lod) = lod {
-            // Shown once its level is chosen (on the first frame).
-            e.insert(Visibility::Hidden);
-            part_lods.push((lod, e.id()));
-        }
-        if let Some(b) = carried_by(body) {
-            carried.push(Carried { body: b, entity: e.id(), local: Mat4::IDENTITY });
-        } else {
-            // Sized by its own triangles (a baked tile's ~32 m), not its whole part's, which can span the street.
-            if let Some(layers) = still_layers(&mut corners.into_iter(), glam::Mat4::IDENTITY) {
-                e.insert(layers);
-            }
-            if !still_casts || !casts {
-                // Nothing it would shadow draws a shadow, or it casts none: not a caster, and culled to the cameras on
-                // the GPU (Bevy's GPU preprocessing), instead of tested on the CPU against every view each frame.
-                e.insert((NotShadowCaster, NoCpuCulling));
-            }
-            if let Some(slot) = &slot {
-                tag(&mut e, slot);
-            }
-        }
-    }
-    let mut lods: Vec<Lod> = scene
-        .lods
-        .iter()
-        .map(|g| Lod { center: g.center, radius: g.radius, levels: g.levels, body: g.body, level: None, entities: Vec::new(), cell: None })
-        .collect();
-    for ((group, level), entity) in part_lods {
-        if let Some(g) = lods.get_mut(group as usize) {
-            let at = usize::from(level);
-            if g.entities.len() <= at {
-                g.entities.resize(at + 1, Vec::new());
-            }
-            g.entities[at].push(entity);
-        }
-    }
-    for (index, p) in scene.placements.iter().enumerate().filter(|(_, p)| drawn(p.body) && scene.materials[p.material].opacity > 0.0) {
-        let local = mat4(p.transform);
-        let slot = baked.as_ref().and_then(|b| b.placements[index].as_ref()).filter(|_| carried_by(p.body).is_none());
-        let (mesh, ao) = match (slot, &shared_lit[p.mesh]) {
-            (Some(_), Some(lit)) => (lit.clone(), false),
-            _ => shared[p.mesh].clone(),
-        };
-        let handle = materials.get(world, p.material, ao, carried_by(p.body).is_none());
-        let still_sphere = carried_by(p.body).is_none().then(|| bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform));
-        let mesh_handle = mesh.clone();
-        let mut e = world.spawn((Mesh3d(mesh), Transform::from_matrix(local)));
-        if let Some(sphere) = still_sphere {
-            let entry = still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
-            entry.1.push(e.id());
-            entry.2.push(sphere);
-            still_spheres.push((e.id(), sphere));
-        }
-        handle.insert(&mut e);
-        if let Some(b) = carried_by(p.body) {
-            carried.push(Carried { body: b, entity: e.id(), local });
-        } else {
-            if let Some(layers) = still_layers(&mut scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform) {
-                e.insert(layers);
-            }
-            // Its finest level only (as the bake): a coarser one is hidden while that one is drawn.
-            if keep_still && !scene.shadowless.contains(&p.prim) && p.lod.is_none_or(|(_, level)| level == 0) {
-                let (center, radius) = bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform);
-                casters.push(crate::still_shadow::Caster { material: p.material, center, radius, corners: crate::still_shadow::Corners::Placed { mesh: p.mesh, transform: p.transform } });
-            }
-            if !still_casts || scene.shadowless.contains(&p.prim) {
-                // Nothing it would shadow draws a shadow, or it casts none: not a caster, and culled to the cameras on
-                // the GPU (Bevy's GPU preprocessing), instead of tested on the CPU against every view each frame.
-                e.insert((NotShadowCaster, NoCpuCulling));
-            }
-            if let (Some(slot), Some(_)) = (slot, &shared_lit[p.mesh]) {
-                tag(&mut e, slot);
-            }
-        }
-        if let Some((group, level)) = p.lod {
-            if let Some(g) = lods.get_mut(group as usize) {
-                let at = usize::from(level);
-                if g.entities.len() <= at {
-                    g.entities.resize(at + 1, Vec::new());
-                }
-                g.entities[at].push(e.id());
-                // Shown once its level is chosen (on the first frame).
-                e.insert(Visibility::Hidden);
-            }
-        }
-    }
+    let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps_on, keep_still, still_casts, reaches };
+    let mut spawned = Spawned::default();
+    let mut lods = lod_groups(scene);
+    spawn_parts(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned);
+    spawn_placements(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned);
+    let Spawned { carried, casters, still_meshes, still_spheres } = spawned;
 
     // Lights.
     let pi = std::f32::consts::PI;
