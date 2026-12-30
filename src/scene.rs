@@ -1797,7 +1797,7 @@ pub fn load_with_layers(
     sun_strength: f32,
     style: &Style,
 ) -> Result<(Scene, Vec<String>), String> {
-    let (scene, layers, _) = load_portion(path, Portion::Whole, body_of, textures, sun_strength, style)?;
+    let (scene, layers, _, _) = load_portion(path, Portion::Whole, None, body_of, textures, sun_strength, style)?;
     Ok((scene, layers))
 }
 
@@ -1831,23 +1831,29 @@ pub(crate) fn regions(path: &str) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-/// `load_with_layers` of a `portion` of the stage, and the exposure its lights were scaled by (a region has no
-/// RenderSettings of its own: `Scene::merge` scales its lights by the base's).
+/// The layers a large map's portions are read through: stages on one share each layer, read once (each region
+/// references the same model and street layers), while one of them is held (`load_portion` hands its stage back).
+pub(crate) fn shared_layers() -> sdf::LayerRegistry {
+    sdf::LayerRegistry::new(Box::new(Memo { inner: ar::DefaultResolver::new(), identifiers: RefCell::default(), resolved: RefCell::default() }))
+}
+
+/// `load_with_layers` of a `portion` of the stage (through `layers`, shared with other portions, when given), the
+/// exposure its lights were scaled by (a region has no RenderSettings of its own: `Merged::add` scales its lights by
+/// the base's), and the stage itself (held, it keeps its layers read for the next portion).
 pub(crate) fn load_portion(
     path: &str,
     portion: Portion,
+    layers: Option<&sdf::LayerRegistry>,
     body_of: &BodyOf,
     textures: bool,
     sun_strength: f32,
     style: &Style,
-) -> Result<(Scene, Vec<String>, f32), String> {
-    let builder = usd::Stage::builder()
-        .schema_registry(openusd_schemas::schema_registry())
-        .resolver(Memo {
-            inner: ar::DefaultResolver::new(),
-            identifiers: RefCell::default(),
-            resolved: RefCell::default(),
-        });
+) -> Result<(Scene, Vec<String>, f32, usd::Stage), String> {
+    let builder = usd::Stage::builder().schema_registry(openusd_schemas::schema_registry());
+    let builder = match layers {
+        Some(layers) => builder.registry(layers.clone()),
+        None => builder.resolver(Memo { inner: ar::DefaultResolver::new(), identifiers: RefCell::default(), resolved: RefCell::default() }),
+    };
     let builder = match portion {
         Portion::Whole => builder,
         Portion::Base => builder.load(usd::InitialLoadSet::LoadNone),
@@ -2313,6 +2319,7 @@ pub(crate) fn load_portion(
         },
         layers,
         exposure,
+        stage,
     ))
 }
 

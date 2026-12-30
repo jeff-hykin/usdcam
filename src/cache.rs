@@ -343,14 +343,17 @@ pub fn load(
         // A large map: its base (all but its payloads), then each region alone, each region cached on its own, so a
         // changed region is all that is read again, and no more than one region is composed at a time.
         let started = std::time::Instant::now();
-        let (base, mut layers, exposure) = scene::load_portion(path, scene::Portion::Base, body_of, textures, sun_strength, style)?;
+        let shared = scene::shared_layers();
+        let (base, mut layers, exposure, mut held) = scene::load_portion(path, scene::Portion::Base, Some(&shared), body_of, textures, sun_strength, style)?;
         let mut merged = scene::Merged::new(base, exposure);
         for region in &regions {
             let region_file = file_for(path, textures, sun_strength, style, bodies_key, region);
             let (scene, region_layers, exposure) = match region_file.as_deref().and_then(read_with_exposure) {
                 Some(cached) => cached,
                 None => {
-                    let (scene, region_layers, exposure) = scene::load_portion(path, scene::Portion::Region(region), body_of, textures, sun_strength, style)?;
+                    let (scene, region_layers, exposure, stage) = scene::load_portion(path, scene::Portion::Region(region), Some(&shared), body_of, textures, sun_strength, style)?;
+                    // Held until the next region's is: the layers they share stay read.
+                    held = stage;
                     if let Some(file) = &region_file {
                         if let Err(error) = write_with_exposure(file, &scene, &region_layers, exposure) {
                             tracing::warn!(%error, %region, "a loaded region was not cached");
@@ -362,6 +365,7 @@ pub fn load(
             layers.extend(region_layers);
             merged.add(scene, exposure);
         }
+        drop(held);
         layers.sort();
         layers.dedup();
         tracing::info!(regions = regions.len(), seconds = started.elapsed().as_secs_f64(), "loaded a large map by its regions");
