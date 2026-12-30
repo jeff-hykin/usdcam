@@ -219,6 +219,10 @@ pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, 
         bytes(bytemuck::cast_slice(&(light.sky)(Vec3::new(r * phi.cos(), r * phi.sin(), z)).to_array()));
     }
     bytes(&serde_json::to_vec(settings).unwrap_or_default());
+    // Streamed pages' own layout version: a change to how they are packed leaves the other bakes be.
+    if settings.stream_pages {
+        bytes(&STREAMED_VERSION.to_le_bytes());
+    }
     h.finish()
 }
 
@@ -233,6 +237,9 @@ fn is_two_bounces(bounces: &u32) -> bool {
 fn is_false(value: &bool) -> bool {
     !*value
 }
+
+/// Changes whenever streamed pages (`Settings::stream_pages`) would be packed otherwise.
+const STREAMED_VERSION: u32 = 2;
 
 /// Changes whenever this module's bake would differ for the same inputs.
 const VERSION: u32 = 17;
@@ -496,10 +503,11 @@ pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light,
         }
     }
     // Pages, filled in rows, tallest first; streamed (`Settings::stream_pages`), an area at a time first, so a page
-    // holds one place: areas a page's worth of surface across at this density.
+    // holds one place: areas a quarter of a page's flat ground across at this density (a street's walls, kerbs and
+    // props hold several times its ground's surface, so a page's worth of ground fills many pages).
     let page = settings.page_size;
     let mut order: Vec<usize> = (0..instances.len()).collect();
-    let area = page as f32 / (density_scale * settings.texels_per_meter).max(1e-6);
+    let area = page as f32 / (density_scale * settings.texels_per_meter).max(1e-6) / 4.0;
     let centers: Vec<Vec3> = instances.iter().map(|(_, _, inst)| crate::world::bounding_sphere(inst.vertices.iter().map(|v| v.position), inst.transform).0).collect();
     let area_of = |i: usize| if settings.stream_pages { ((centers[i].x / area).floor() as i32, (centers[i].y / area).floor() as i32) } else { (0, 0) };
     order.sort_by_key(|&i| (area_of(i), std::cmp::Reverse(instances[i].2.texels.1)));
