@@ -2,7 +2,7 @@
 //! Per pose, `<n>_rgb.png`, `<n>_depth.png` (meters along the optical axis, near bright to far dark, nothing black) and
 //! `<n>_bodies.png` (which body each pixel shows, a color a body, nothing black). LENS: the lens as JSON
 //! (`{"width":1920,...,"model":"equidistant"}`), else a 1280x720 pinhole 60° tall. DEPTH_FAR: the depth shown darkest,
-//! meters (30).
+//! meters (30). LOOK: any of the look's fields as JSON, the rest their defaults.
 
 use std::io::BufRead;
 
@@ -29,7 +29,10 @@ fn main() -> Result<(), String> {
         Err(_) => Lens::from_fovy(1280, 720, 60.0),
     };
     let far: f32 = std::env::var("DEPTH_FAR").ok().and_then(|v| v.parse().ok()).unwrap_or(30.0);
-    let look = Look::default();
+    let look: Look = match std::env::var("LOOK") {
+        Ok(json) => serde_json::from_str(&json).map_err(|e| format!("LOOK: {e}"))?,
+        Err(_) => Look::default(),
+    };
     let stage = Stage::open(stage, &look, &Default::default())?;
     let mut camera = Camera::new(&stage, lens.clone(), look)?;
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
