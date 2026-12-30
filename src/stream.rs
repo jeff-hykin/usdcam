@@ -101,11 +101,12 @@ pub(crate) struct Streamed {
     pub materials: Vec<usize>,
 }
 
-/// What a texture's level is judged by: each one's file and materials, each material's uses, and the budget.
+/// What a texture's level is judged by: each one's file (None once let go) and materials, each material's uses (the
+/// stage's, or a large map's cell's), and the budget.
 struct Plan {
-    files: Vec<File>,
+    files: Vec<Option<File>>,
     materials: Vec<Vec<usize>>,
-    uses: HashMap<usize, Vec<Use>>,
+    uses: HashMap<usize, Vec<(Option<usize>, Use)>>,
     /// GPU bytes the textures may take (`look::Memory::texture_budget_megabytes`), the nearest kept first; None: whatever is seen.
     budget: Option<usize>,
 }
@@ -129,9 +130,10 @@ impl Plan {
             .iter()
             .zip(&self.materials)
             .map(|(file, materials)| {
+                let Some(file) = file else { return 0 };
                 let side = file.width.max(file.height) as f32;
                 let mut finest = file.coarsest();
-                for u in materials.iter().filter_map(|m| self.uses.get(m)).flatten() {
+                for (_, u) in materials.iter().filter_map(|m| self.uses.get(m)).flatten() {
                     let center = match u.body.and_then(|b| view.poses.get(&b)) {
                         Some(pose) => pose.transform_point3(u.center),
                         None => u.center,
@@ -145,11 +147,12 @@ impl Plan {
             })
             .collect();
         if let Some(budget) = self.budget {
-            let mut total: usize = self.files.iter().zip(&wanted).map(|(f, &l)| f.bytes_from(l)).sum();
+            let files: Vec<(usize, &File)> = self.files.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_ref()?))).collect();
+            let mut total: usize = files.iter().map(|&(i, f)| f.bytes_from(wanted[i])).sum();
             while total > budget {
                 // The largest at its level gives a level up.
-                let Some(i) = (0..self.files.len()).filter(|&i| wanted[i] < self.files[i].coarsest()).max_by_key(|&i| self.files[i].level_bytes(wanted[i])) else { break };
-                total -= self.files[i].level_bytes(wanted[i]);
+                let Some(&(i, file)) = files.iter().filter(|&&(i, f)| wanted[i] < f.coarsest()).max_by_key(|&&(i, f)| f.level_bytes(wanted[i])) else { break };
+                total -= file.level_bytes(wanted[i]);
                 wanted[i] += 1;
             }
         }
@@ -171,12 +174,13 @@ pub(crate) struct Streamer {
     handles: Vec<Handle<Image>>,
     /// Each texture's Bevy materials, pointed at its image when it is replaced (`set_materials`).
     users: Vec<Vec<crate::render::MaterialHandle>>,
-    plan: Arc<Plan>,
+    plan: Arc<Mutex<Plan>>,
     /// Each texture's finest level read (on the GPU once handed to Bevy).
     resident: Arc<Mutex<Vec<u32>>>,
     ask: mpsc::Sender<(View, usize)>,
     got: mpsc::Receiver<Read>,
     busy: bool,
+    replaced: Vec<(AssetId<Image>, Handle<Image>)>,
 }
 
 impl Streamer {
@@ -190,7 +194,9 @@ impl Streamer {
             materials.push(t.materials);
         }
         let resident = Arc::new(Mutex::new(files.iter().map(File::coarsest).collect::<Vec<u32>>()));
-        let plan = Arc::new(Plan { files, materials, uses, budget });
+        let files = files.into_iter().map(Some).collect();
+        let uses = uses.into_iter().map(|(m, u)| (m, u.into_iter().map(|u| (None, u)).collect())).collect();
+        let plan = Arc::new(Mutex::new(Plan { files, materials, uses, budget }));
         let (ask, asked) = mpsc::channel::<(View, usize)>();
         let (give, got) = mpsc::channel();
         let (thread_plan, thread_resident) = (Arc::clone(&plan), Arc::clone(&resident));
@@ -198,7 +204,8 @@ impl Streamer {
             .name("usdcam textures".into())
             .spawn(move || {
                 for (view, batch) in asked {
-                    let wanted = thread_plan.wanted(&view);
+                    // Judged under the lock, read after it: a large map's cells add and let go of textures meanwhile.
+                    let Ok((wanted, files)) = thread_plan.lock().map(|plan| (plan.wanted(&view), plan.files.clone())) else { return };
                     // Finer at once; coarser (freeing memory) only once two levels coarser are
                     // wanted, so a texture at the edge of a level does not swap back and forth. The most blurred first
                     // (most levels short), so the camera nearing one surface does not wait on the rest.
@@ -216,8 +223,9 @@ impl Streamer {
                     // the fewer updates they are spread over the less drawing pays for it.
                     let (mut levels, mut bytes) = (Vec::new(), 0);
                     for (i, level) in jobs {
-                        tracing::debug!(file = %thread_plan.files[i].path.display(), from = now[i], to = level, "texture level");
-                        let Some(image) = thread_plan.files[i].read(level) else { continue };
+                        let Some(file) = &files[i] else { continue };
+                        tracing::debug!(file = %file.path.display(), from = now[i], to = level, "texture level");
+                        let Some(image) = file.read(level) else { continue };
                         if let Ok(mut r) = thread_resident.lock() {
                             r[i] = level;
                         }
@@ -239,13 +247,88 @@ impl Streamer {
                 }
             })
             .expect("a thread to read textures");
-        Streamer { users: vec![Vec::new(); handles.len()], handles, plan, resident, ask, got, busy: false }
+        Streamer { users: vec![Vec::new(); handles.len()], handles, plan, resident, ask, got, busy: false, replaced: Vec::new() }
     }
 
     /// The Bevy materials made of each scene material (index), once all are made.
     pub fn set_materials(&mut self, made: &[(usize, crate::render::MaterialHandle)]) {
-        for (users, materials) in self.users.iter_mut().zip(&self.plan.materials) {
+        let Ok(plan) = self.plan.lock() else { return };
+        for (users, materials) in self.users.iter_mut().zip(&plan.materials) {
             *users = made.iter().filter(|(m, _)| materials.contains(m)).map(|(_, h)| h.clone()).collect();
+        }
+    }
+
+    /// Takes in a texture (a large map's cell's) at its coarsest level; its index.
+    pub fn add(&mut self, texture: Streamed) -> usize {
+        // Resident first: the reading thread indexes it by what the plan holds.
+        if let Ok(mut resident) = self.resident.lock() {
+            resident.push(texture.file.coarsest());
+        }
+        self.handles.push(texture.handle);
+        self.users.push(Vec::new());
+        if let Ok(mut plan) = self.plan.lock() {
+            plan.files.push(Some(texture.file));
+            plan.materials.push(texture.materials);
+        }
+        self.handles.len() - 1
+    }
+
+    /// Lets texture `i` go: its image, its file and its materials (its index is never taken again).
+    pub fn retire(&mut self, i: usize) {
+        self.handles[i] = Handle::default();
+        self.users[i].clear();
+        if let Ok(mut plan) = self.plan.lock() {
+            plan.files[i] = None;
+            plan.materials[i].clear();
+        }
+    }
+
+    /// Texture `i`'s image now, None once it is let go.
+    pub fn handle(&self, i: usize) -> Option<Handle<Image>> {
+        self.handles.get(i).filter(|h| h.is_strong()).cloned()
+    }
+
+    /// Material `m` reads texture `i` (or no longer does).
+    pub fn add_material(&mut self, i: usize, m: usize) {
+        if let Ok(mut plan) = self.plan.lock() {
+            plan.materials[i].push(m);
+        }
+    }
+
+    pub fn remove_material(&mut self, i: usize, m: usize) {
+        if let Ok(mut plan) = self.plan.lock() {
+            plan.materials[i].retain(|&k| k != m);
+        }
+    }
+
+    /// A Bevy material reading texture `i`, pointed at each image it is replaced by.
+    pub fn add_user(&mut self, i: usize, material: crate::render::MaterialHandle) {
+        self.users[i].push(material);
+    }
+
+    /// Bevy materials let go, no longer pointed at new images.
+    pub fn forget_users(&mut self, gone: &[bevy::asset::UntypedAssetId]) {
+        for users in &mut self.users {
+            users.retain(|m| !gone.contains(&m.id()));
+        }
+    }
+
+    /// Where a large map's cell `cell` draws each material (by the world's index), judged with the stage's own.
+    pub fn add_uses(&mut self, cell: usize, uses: HashMap<usize, Vec<Use>>) {
+        if let Ok(mut plan) = self.plan.lock() {
+            for (m, u) in uses {
+                plan.uses.entry(m).or_default().extend(u.into_iter().map(|u| (Some(cell), u)));
+            }
+        }
+    }
+
+    /// Cell `cell`'s uses let go (`add_uses`).
+    pub fn retire_uses(&mut self, cell: usize) {
+        if let Ok(mut plan) = self.plan.lock() {
+            plan.uses.retain(|_, u| {
+                u.retain(|(c, _)| *c != Some(cell));
+                !u.is_empty()
+            });
         }
     }
 
@@ -256,13 +339,18 @@ impl Streamer {
         loop {
             match self.got.try_recv() {
                 Ok(Read::Levels(levels)) => {
+                    // A texture let go since it was read is dropped.
                     for (i, image) in levels {
+                        if !self.handles[i].is_strong() {
+                            continue;
+                        }
                         // Under a new handle, its materials pointed at it (`MaterialHandle::retexture`); the old one let go.
                         let new = world.resource_mut::<Assets<Image>>().add(image);
                         let old = std::mem::replace(&mut self.handles[i], new.clone());
                         for m in &self.users[i] {
                             m.retexture(world, old.id(), &new);
                         }
+                        self.replaced.push((old.id(), new));
                     }
                     break;
                 }
@@ -279,15 +367,15 @@ impl Streamer {
     /// handle `world` reserves (`adopt` points its materials at it once it is staged: a material already bound to the
     /// coarsest level, as non-bindless ones are by then, never sees an image replaced under the same handle).
     pub fn settle(&mut self, world: &World, eyes: &[glam::Vec3], focal: f32, near: f32, poses: &HashMap<usize, glam::Mat4>) -> Vec<(usize, Handle<Image>, Image)> {
-        let wanted = self.plan.wanted(&View { eyes: eyes.to_vec(), focal, near, poses: poses.clone() });
+        let Ok((wanted, files)) = self.plan.lock().map(|plan| (plan.wanted(&View { eyes: eyes.to_vec(), focal, near, poses: poses.clone() }), plan.files.clone())) else { return Vec::new() };
         let Ok(mut resident) = self.resident.lock() else { return Vec::new() };
-        let jobs: Vec<(usize, u32)> = wanted.into_iter().enumerate().filter(|&(i, l)| l != resident[i]).collect();
+        let jobs: Vec<(usize, u32)> = wanted.into_iter().enumerate().filter(|&(i, l)| files[i].is_some() && l != resident[i]).collect();
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let files = &self.plan.files;
+        let files = &files;
         let read: Vec<(usize, u32, Option<Image>)> = std::thread::scope(|s| {
             let handles: Vec<_> = jobs
                 .chunks(jobs.len().div_ceil(threads).max(1))
-                .map(|chunk| s.spawn(move || chunk.iter().map(|&(i, l)| (i, l, files[i].read(l))).collect::<Vec<_>>()))
+                .map(|chunk| s.spawn(move || chunk.iter().map(|&(i, l)| (i, l, files[i].as_ref().and_then(|f| f.read(l)))).collect::<Vec<_>>()))
                 .collect();
             handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
@@ -308,16 +396,24 @@ impl Streamer {
         for m in &self.users[i] {
             m.retexture(world, old.id(), &new);
         }
+        self.replaced.push((old.id(), new));
+    }
+
+    /// The images replaced since the last call, and what replaced each (for materials made later from the same
+    /// textures: `world::Live`).
+    pub fn take_replaced(&mut self) -> Vec<(AssetId<Image>, Handle<Image>)> {
+        std::mem::take(&mut self.replaced)
     }
 
     /// GPU bytes of the textures at full size.
     pub fn full_bytes(&self) -> usize {
-        self.plan.files.iter().map(|f| f.bytes_from(0)).sum()
+        self.plan.lock().map_or(0, |plan| plan.files.iter().flatten().map(|f| f.bytes_from(0)).sum())
     }
 
     /// GPU bytes of the textures read.
     pub fn resident_bytes(&self) -> usize {
-        self.resident.lock().map_or(0, |r| self.plan.files.iter().zip(r.iter()).map(|(f, &l)| f.bytes_from(l)).sum())
+        let Ok(plan) = self.plan.lock() else { return 0 };
+        self.resident.lock().map_or(0, |r| plan.files.iter().zip(r.iter()).filter_map(|(f, &l)| Some(f.as_ref()?.bytes_from(l))).sum())
     }
 }
 

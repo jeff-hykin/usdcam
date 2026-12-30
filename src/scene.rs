@@ -2777,11 +2777,11 @@ pub fn split_grid(scene: Scene, size: f32) -> (Scene, Vec<(GridKey, Scene)>) {
     (Scene { sun, dome, lamps, splats, ..base }, cells)
 }
 
-fn material_key(m: &Material) -> String {
+pub(crate) fn material_key(m: &Material) -> String {
     serde_json::to_string(m).unwrap_or_default()
 }
 
-fn vertices_key(m: &Mesh) -> u64 {
+pub(crate) fn vertices_key(m: &Mesh) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytemuck::cast_slice::<Vertex, u8>(&m.vertices).hash(&mut h);

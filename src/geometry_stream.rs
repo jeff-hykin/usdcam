@@ -93,6 +93,26 @@ impl GeometryStreamer {
         dropped + loaded > 0
     }
 
+    /// Takes in a large map's cell's meshes, each away until an update finds it near.
+    pub fn add(&mut self, world: &mut World, mut meshes: Vec<Streamed>) {
+        for m in &mut meshes {
+            for &e in &m.entities {
+                if let Ok(mut entity) = world.get_entity_mut(e) {
+                    entity.remove::<Mesh3d>();
+                }
+            }
+            m.handle = None;
+        }
+        self.pending |= !meshes.is_empty();
+        self.meshes.extend(meshes);
+    }
+
+    /// Lets go of the meshes drawn by `entities` (a cell taken away).
+    pub fn remove(&mut self, entities: &[Entity]) {
+        let gone: std::collections::HashSet<Entity> = entities.iter().copied().collect();
+        self.meshes.retain(|m| !m.entities.iter().any(|e| gone.contains(e)));
+    }
+
     pub fn resident(&self) -> usize {
         self.meshes.iter().filter(|m| m.handle.is_some()).count()
     }

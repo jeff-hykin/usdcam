@@ -42,6 +42,7 @@ mod sky;
 mod stream;
 mod cells;
 mod page_stream;
+mod partition;
 mod occluders;
 mod gpu_bake;
 mod depth_out;
@@ -51,7 +52,7 @@ pub mod splat;
 mod world;
 
 pub use lens::{DistortionModel, Lens, Pinhole};
-pub use look::{Bake, Headlight, Look, Memory, ToneMap};
+pub use look::{Bake, Headlight, Look, Memory, Partition, ToneMap};
 pub use lut::Agx;
 pub use render::Format;
 pub use scene::{Scene, Style};
@@ -61,22 +62,55 @@ use glam::{Mat3, Mat4, Vec3};
 
 /// A loaded stage: its drawn gprims, materials, lights and RenderSettings, ready to draw from any number of cameras.
 pub struct Stage {
+    /// What is drawn; of a large map streamed by its cells (`partition`), its base, with all its lamps, objects and
+    /// classes, and its bounds the whole map's.
     pub scene: Scene,
     pub style: Style,
+    /// A large map streamed by its cells (`Look::partition`): where they are on disk; None for a stage read whole.
+    pub partition: Option<std::sync::Arc<cache::RegionIndex>>,
 }
+
+/// A map of at least this many regions (payloads) streams by its cells without `Look::partition` set.
+const MANY_REGIONS: usize = 256;
 
 impl Stage {
     /// Compose and read the stage at `path` (its sublayers, references, payloads and variants; a 3DGS .ply is a stage of its splats alone), as `look` (textures, sun strength) and `style` draw it; from the cache (see `cache`) when no layer changed since.
     pub fn open(path: impl AsRef<Path>, look: &Look, style: &Style) -> Result<Stage, String> {
         let path = path.as_ref().to_string_lossy().into_owned();
         if [".ply", ".splat"].iter().any(|e| path.to_ascii_lowercase().ends_with(e)) {
-            return Ok(Stage { scene: Scene::of_splats(&path)?, style: style.clone() });
+            return Ok(Stage { scene: Scene::of_splats(&path)?, style: style.clone(), partition: None });
+        }
+        let many = || scene::regions(&path).is_ok_and(|r| r.len() >= MANY_REGIONS);
+        if look.partition.is_some() || many() {
+            let settings = look.partition.unwrap_or_default();
+            match cache::cook(&path, &|_| None, "", look.textures, look.sun_strength, style, settings.grid_cell) {
+                // Not by default for a baked map: a cell has no bake of its own yet, so it would be drawn lit live.
+                Ok(index) => match cache::cooked(&index.base) {
+                    Some(base) if look.partition.is_some() || !base.grade.bake => return Ok(Stage::of_cells(base, index, style)),
+                    Some(_) => {}
+                    None => tracing::warn!(file = %index.base.display(), "a cooked map's base could not be read: the map is read whole"),
+                },
+                Err(error) => tracing::warn!(%error, "a large map is read whole (it streams by its cells only from the cache)"),
+            }
         }
         let scene = cache::load(&path, &|_| None, "", look.textures, look.sun_strength, style)?;
         Ok(Stage {
             scene,
             style: style.clone(),
+            partition: None,
         })
+    }
+
+    /// A cooked map (`cache::cook`) as its base, which every view draws with the map's lamps, objects, classes and
+    /// bounds, its cells joining it near the cameras.
+    fn of_cells(mut base: Scene, index: cache::RegionIndex, style: &Style) -> Stage {
+        base.lamps = index.lamps.clone();
+        base.semantics.objects = index.semantics.objects.clone();
+        base.semantics.classes = index.semantics.classes.clone();
+        for cell in &index.cells {
+            base.bounds = (base.bounds.0.min(cell.bounds.0), base.bounds.1.max(cell.bounds.1));
+        }
+        Stage { scene: base, style: style.clone(), partition: Some(std::sync::Arc::new(index)) }
     }
 }
 
@@ -167,6 +201,8 @@ pub struct Camera<'s> {
     look: Look,
     renderer: render::Renderer,
     probe: Option<probe::Probe>,
+    /// A large map's cells its probes draw with the stage's base (`partition`), and the count of changes they are as of.
+    probe_cells: (Option<u64>, Vec<std::sync::Arc<Scene>>),
     /// A wide fisheye's probes, a face each (`lens::Remap::faces`).
     face_probes: Vec<probe::Probe>,
     /// The ideal pinhole drawn and how it maps to a distorted lens's pixels (the GPU resamples color; depth is resampled here).
@@ -329,6 +365,7 @@ impl<'s> Camera<'s> {
             look,
             renderer,
             probe: None,
+            probe_cells: (None, Vec::new()),
             face_probes: Vec::new(),
             labels: Labels::default(),
             remap,
@@ -345,6 +382,7 @@ impl<'s> Camera<'s> {
         let drawn = remap.as_ref().map_or(lens.pinhole, |r| r.source);
         let mut options = look.options(&stage.scene, drawn, &stage.style);
         options.remap = remap.clone();
+        options.partition = stage.partition.clone().map(|index| (look.partition.unwrap_or_default(), index));
         (remap, options)
     }
 
@@ -358,6 +396,7 @@ impl<'s> Camera<'s> {
             look,
             renderer,
             probe: None,
+            probe_cells: (None, Vec::new()),
             face_probes: Vec::new(),
             labels: Labels::default(),
             remap,
@@ -400,7 +439,20 @@ impl<'s> Camera<'s> {
         self.renderer.set_focus(meters);
     }
 
+    /// Which of a large map's cells are in the world now (`cache::CellInfo::key`); empty for a stage read whole.
+    pub fn loaded_cells(&self) -> Vec<String> {
+        self.renderer.loaded_cells()
+    }
+
     pub fn render_depth(&mut self, pose: &Pose) -> Result<Depth, String> {
+        // A large map's cells in range of the pose joined first; the probes made again when they changed.
+        if let Some((changes, cells)) = self.renderer.cells_near(pose.eye) {
+            if self.probe_cells.0 != Some(changes) {
+                self.probe = None;
+                self.face_probes.clear();
+                self.probe_cells = (Some(changes), cells);
+            }
+        }
         if self.remap.as_ref().is_some_and(|r| !r.faces.is_empty()) {
             return self.render_depth_faces(pose);
         }
@@ -409,7 +461,7 @@ impl<'s> Camera<'s> {
             None => {
                 let drawn = self.remap.as_ref().map_or(self.lens.pinhole, |r| r.source);
                 self.probe
-                    .insert(probe::Probe::new(&self.stage.scene, drawn, self.look.near)?)
+                    .insert(probe::Probe::of_scenes(&self.probe_scenes(), drawn, self.look.near)?)
             }
         };
         let (mut meters, bodies, mut objects) = probe.render(pose.eye, pose.optical)?;
@@ -439,6 +491,11 @@ impl<'s> Camera<'s> {
 }
 
 impl Camera<'_> {
+    /// What the probes draw: the stage, and a large map's cells in the world.
+    fn probe_scenes(&self) -> Vec<&Scene> {
+        std::iter::once(&self.stage.scene).chain(self.probe_cells.1.iter().map(|s| &**s)).collect()
+    }
+
     /// `render_depth` for a wide fisheye: each face's depth (and splats'), turned to distance along each pixel's ray,
     /// into the atlas, then through the lens.
     fn render_depth_faces(&mut self, pose: &Pose) -> Result<Depth, String> {
@@ -446,7 +503,8 @@ impl Camera<'_> {
         let (aw, ah) = (remap.source.width as usize, remap.source.height as usize);
         let (mut meters, mut bodies, mut objects) = (vec![0.0f32; aw * ah], vec![0u32; aw * ah], vec![0u32; aw * ah]);
         if self.face_probes.len() != remap.faces.len() {
-            self.face_probes = remap.faces.iter().map(|f| probe::Probe::new(&self.stage.scene, f.pinhole, self.look.near)).collect::<Result<_, _>>()?;
+            let scenes = self.probe_scenes();
+            self.face_probes = remap.faces.iter().map(|f| probe::Probe::of_scenes(&scenes, f.pinhole, self.look.near)).collect::<Result<_, _>>()?;
         }
         for (face, probe) in remap.faces.iter().zip(&mut self.face_probes) {
             let optical = pose.optical * face.rotation;

@@ -99,6 +99,10 @@ pub struct Look {
     /// How the light bake (`bake`, with the stage's `dimos:look:bake`) is made: more rays and bounces bake smoother,
     /// fuller light and take longer.
     pub bake: Bake,
+    /// World-partition streaming of a large map (`Partition`): set, the stage is cooked into cells on disk and only
+    /// those near the cameras are held. None: a stage of many regions streams with the defaults unless it bakes its
+    /// light (a cell has no bake of its own yet); any other is read whole.
+    pub partition: Option<Partition>,
 }
 
 impl Default for Look {
@@ -126,6 +130,7 @@ impl Default for Look {
             fisheye_face_scale: 0.8,
             contact_near: 0.3,
             bake: Bake::default(),
+            partition: None,
         }
     }
 }
@@ -251,6 +256,29 @@ impl Default for Reflections {
     }
 }
 
+/// World-partition streaming (`Look::partition`, `crate::partition`), as Unreal's World Partition draws a world
+/// larger than memory: the map kept on disk as cells (`cache::cook`), and the cameras the sources a cell is in the
+/// world near. Meters, and megabytes. Missing fields take their defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Partition {
+    /// A cell joins the world once a camera is within this of its bounds (on the ground).
+    pub loading_range: f32,
+    /// It leaves once every camera is farther than the loading range times this (a camera at the edge does not make
+    /// it come and go).
+    pub unload_factor: f32,
+    /// About this much of cells (their meshes and textures) joins the world a frame, the nearest first.
+    pub budget_megabytes_per_frame: f32,
+    /// A stage without payloads is cut into square cells this long on a side.
+    pub grid_cell: f32,
+}
+
+impl Default for Partition {
+    fn default() -> Self {
+        Partition { loading_range: 256.0, unload_factor: 1.25, budget_megabytes_per_frame: 16.0, grid_cell: 128.0 }
+    }
+}
+
 /// How the light bake is made (`Look::bake`, `crate::bake::Settings`). Missing fields take their defaults.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -335,6 +363,7 @@ impl Look {
             focus: self.focus,
             reflections: self.reflections,
             contact_near: self.contact_near.max(0.0),
+            partition: None,
         }
     }
 }

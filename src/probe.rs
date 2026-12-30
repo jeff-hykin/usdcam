@@ -121,6 +121,16 @@ impl Probe {
         lens: Pinhole,
         near: f32,
     ) -> Result<Probe, String> {
+        Probe::of_scenes(&[scene], lens, near)
+    }
+
+    /// `new` of several scenes drawn together: a large map's base and the cells loaded (each naming its own gprims'
+    /// objects by the map's ids).
+    pub fn of_scenes(
+        scenes: &[&Scene],
+        lens: Pinhole,
+        near: f32,
+    ) -> Result<Probe, String> {
         let (width, height) = (lens.width, lens.height);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
@@ -140,10 +150,10 @@ impl Probe {
         }))
         .map_err(|e| e.to_string())?;
         let align = device.limits().min_uniform_buffer_offset_alignment.max(16);
-        let shown: Vec<_> = scene
-            .parts
+        let shown: Vec<(&Scene, &crate::scene::Part)> = scenes
             .iter()
-            .filter(|p| {
+            .flat_map(|scene| scene.parts.iter().map(move |p| (*scene, p)))
+            .filter(|(scene, p)| {
                 !p.vertices.is_empty()
                     && scene
                         .materials
@@ -153,7 +163,7 @@ impl Probe {
             .collect();
         let mut ids = vec![0u8; align as usize * shown.len().max(1)];
         let mut draws = Vec::new();
-        for (index, part) in shown.iter().enumerate() {
+        for (index, (scene, part)) in shown.iter().enumerate() {
             let id = part.body.map_or(0.0, |b| b as f32 + 1.0);
             let at = index * align as usize;
             ids[at..at + 4].copy_from_slice(&id.to_le_bytes());
@@ -171,36 +181,38 @@ impl Probe {
             });
         }
         // Each shared mesh at its most detailed placements, each placement its own body's id.
-        let mut by_mesh: Vec<Vec<PlacedInstance>> = vec![Vec::new(); scene.meshes.len()];
-        for p in &scene.placements {
-            let opaque = scene.materials.get(p.material).is_none_or(|m| m.opacity > 0.0);
-            if !opaque || p.lod.is_some_and(|(_, level)| level != 0) {
-                continue;
-            }
-            by_mesh[p.mesh].push(PlacedInstance {
-                model: p.transform.to_cols_array_2d(),
-                id: p.body.map_or(0.0, |b| b as f32 + 1.0),
-                object: scene.semantics.object(&p.prim) as f32,
-            });
-        }
         let mut instances = Vec::new();
         let mut placed_draws = Vec::new();
-        for (mesh, placed) in scene.meshes.iter().zip(by_mesh) {
-            if placed.is_empty() || mesh.vertices.is_empty() {
-                continue;
+        for scene in scenes {
+            let mut by_mesh: Vec<Vec<PlacedInstance>> = vec![Vec::new(); scene.meshes.len()];
+            for p in &scene.placements {
+                let opaque = scene.materials.get(p.material).is_none_or(|m| m.opacity > 0.0);
+                if !opaque || p.lod.is_some_and(|(_, level)| level != 0) {
+                    continue;
+                }
+                by_mesh[p.mesh].push(PlacedInstance {
+                    model: p.transform.to_cols_array_2d(),
+                    id: p.body.map_or(0.0, |b| b as f32 + 1.0),
+                    object: scene.semantics.object(&p.prim) as f32,
+                });
             }
-            let first = instances.len() as u32;
-            instances.extend(placed);
-            let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v: &Vertex| v.position).collect();
-            placed_draws.push(PlacedDraw {
-                buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("probe mesh"),
-                    contents: bytemuck::cast_slice(&positions),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-                count: positions.len() as u32,
-                instances: first..instances.len() as u32,
-            });
+            for (mesh, placed) in scene.meshes.iter().zip(by_mesh) {
+                if placed.is_empty() || mesh.vertices.is_empty() {
+                    continue;
+                }
+                let first = instances.len() as u32;
+                instances.extend(placed);
+                let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v: &Vertex| v.position).collect();
+                placed_draws.push(PlacedDraw {
+                    buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("probe mesh"),
+                        contents: bytemuck::cast_slice(&positions),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+                    count: positions.len() as u32,
+                    instances: first..instances.len() as u32,
+                });
+            }
         }
         if instances.is_empty() {
             instances.push(bytemuck::Zeroable::zeroed());

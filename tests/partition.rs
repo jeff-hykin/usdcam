@@ -220,3 +220,65 @@ fn a_region_far_larger_than_the_rest_is_drawn_with_the_base_and_a_cells_lamp_is_
     assert!(base.lamps.is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Looking over the whole grid from above one corner: every cell, the road and their shadows.
+fn overlook() -> usdcam::Pose {
+    usdcam::Pose::look_at([-12.0, -12.0, 25.0], [20.0, 20.0, 0.0], [0.0, 0.0, 1.0])
+}
+
+fn streaming(loading_range: f32) -> usdcam::Look {
+    usdcam::Look { partition: Some(usdcam::look::Partition { loading_range, ..Default::default() }), ..usdcam::Look::default() }
+}
+
+#[test]
+fn every_cell_in_range_draws_as_the_whole_map_does() {
+    private_cache();
+    let whole = usdcam::Stage::open(WORLD, &usdcam::Look::default(), &Style::default()).unwrap();
+    assert!(whole.partition.is_none(), "16 regions are read whole by default");
+    let look = streaming(1000.0);
+    let streamed = usdcam::Stage::open(WORLD, &look, &Style::default()).unwrap();
+    assert!(streamed.partition.is_some());
+    assert_eq!(streamed.scene.bounds, whole.scene.bounds);
+    let lens = usdcam::Lens::from_fovy(160, 120, 60.0);
+    let mut merged = usdcam::Camera::new(&whole, lens.clone(), usdcam::Look::default()).unwrap();
+    let mut cells = usdcam::Camera::new(&streamed, lens, look).unwrap();
+    let (a, b) = (merged.render(&overlook()).unwrap(), cells.render(&overlook()).unwrap());
+    assert_eq!(cells.loaded_cells().len(), 16);
+    let differing = a.data.chunks(3).zip(b.data.chunks(3)).filter(|(p, q)| p != q).count();
+    assert_eq!(differing, 0, "pixels differing from the whole map's");
+    // Depth, and each pixel's object and class, as the whole map's.
+    let (a, b) = (merged.render_depth(&overlook()).unwrap(), cells.render_depth(&overlook()).unwrap());
+    assert_eq!(a.meters, b.meters);
+    assert_eq!(a.objects, b.objects);
+    assert_eq!(a.classes, b.classes);
+    let seen: std::collections::BTreeSet<u32> = b.objects.iter().copied().filter(|&o| o != 0).collect();
+    assert!(seen.len() > 16, "{} objects seen", seen.len());
+}
+
+#[test]
+fn a_depth_image_waits_for_the_cells_in_range_of_its_pose() {
+    private_cache();
+    let look = streaming(4.0);
+    let stage = usdcam::Stage::open(WORLD, &look, &Style::default()).unwrap();
+    let index = stage.partition.clone().unwrap();
+    let mut camera = usdcam::Camera::new(&stage, usdcam::Lens::from_fovy(64, 48, 60.0), look).unwrap();
+    let pose = usdcam::Pose::look_at([25.0, 15.0, 3.0], [26.0, 15.0, 0.0], [0.0, 0.0, 1.0]);
+    let depth = camera.render_depth(&pose).unwrap();
+    let near: std::collections::BTreeSet<String> = index
+        .cells
+        .iter()
+        .filter(|c| {
+            let at = usdcam::glam::Vec2::new(25.0, 15.0);
+            at.clamp(c.bounds.0.truncate(), c.bounds.1.truncate()).distance(at) <= 4.0
+        })
+        .map(|c| c.key.clone())
+        .collect();
+    assert!(!near.is_empty());
+    assert_eq!(camera.loaded_cells().into_iter().collect::<std::collections::BTreeSet<_>>(), near);
+    // Its objects are those of the base and the cells near.
+    let s = &stage.scene.semantics;
+    for &object in depth.objects.iter().filter(|&&o| o != 0) {
+        let prim = s.prim(object).unwrap();
+        assert!(prim == "/World/Road" || near.iter().any(|k| prim.starts_with(k.as_str())), "{prim}");
+    }
+}

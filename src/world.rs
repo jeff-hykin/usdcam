@@ -75,6 +75,8 @@ pub(crate) struct Built {
     pub cells: Option<crate::cells::Cells>,
     /// The bake's pages streamed into the atlas (`page_stream`), None when they all fit.
     pub pages: Option<crate::page_stream::PageStreamer>,
+    /// What a large map's cells are added to the world with and taken away by (`add_cell`, `remove_cell`).
+    pub live: Live,
 }
 
 /// An image made empty whose texels are written in pieces (`render::Engine::upload`): Bevy uploads each image from one
@@ -899,6 +901,17 @@ fn decode_textures(materials: &[crate::scene::Material]) -> (Vec<Wanted>, Vec<Op
     (wanted, decoded)
 }
 
+/// Every texture `m` reads.
+fn wants(m: &crate::scene::Material) -> Vec<Wanted> {
+    let mut out: Vec<Wanted> = Vec::new();
+    out.extend(m.texture.as_ref().map(|(f, raw)| Wanted::Color { file: f.clone(), raw: *raw, wrap: m.texture_wrap }));
+    out.extend(m.normal_map.as_ref().map(|n| Wanted::Normal { file: n.file.clone(), wrap: n.wrap }));
+    out.extend(metal_rough(m));
+    out.extend(emission_texture(m));
+    out.extend(occlusion_texture(m));
+    out
+}
+
 /// A material as Bevy's, its textures from `images` (one that did not decode left off).
 fn standard_of(m: &crate::scene::Material, images: &HashMap<Wanted, Handle<Image>>, options: &Options) -> StandardMaterial {
     let tex = m
@@ -985,8 +998,12 @@ struct Spawn<'a> {
     hidden: &'a BTreeSet<usize>,
     options: &'a Options,
     baked: Option<&'a crate::bake::Baked>,
+    /// The lamps lighting it (a large map's cells are lit by the map's, its index's).
+    lamps: &'a [crate::scene::Lamp],
     /// Whether the stage's lamps light it.
     lamps_on: bool,
+    /// Each material's index among the world's (a cell's materials shared with the base and other cells), None: its own.
+    material_at: Option<&'a [usize]>,
     /// Whether a spot lamp drawing a live shadow keeps its still geometry's shadow, drawn once (`still_shadow`).
     keep_still: bool,
     /// Whether any light still geometry could shadow draws a shadow.
@@ -1006,7 +1023,12 @@ impl Spawn<'_> {
 
     /// Whether lamp `i`'s shadow of still geometry is the one drawn once (`still_shadow`), not its live shadow's.
     fn kept(&self, i: usize) -> bool {
-        self.keep_still && crate::still_shadow::StillCasters::keeps(&self.scene.lamps, i)
+        self.keep_still && crate::still_shadow::StillCasters::keeps(self.lamps, i)
+    }
+
+    /// Material `m` of its scene among the world's.
+    fn material(&self, m: usize) -> usize {
+        self.material_at.map_or(m, |at| at[m])
     }
 
     /// The bake's page size, texels (1 without a bake).
@@ -1032,7 +1054,7 @@ impl Spawn<'_> {
         // Baked, a lamp's live shadow reaches lampShadowRange from it (the bake's shadow beyond): only what lies
         // within casts it.
         let range = if self.baked.is_some() { self.options.grade.night.lamp_shadow_range } else { f32::INFINITY };
-        for (i, l) in self.scene.lamps.iter().enumerate() {
+        for (i, l) in self.lamps.iter().enumerate() {
             if self.reaches[i] > 0.0 && !self.kept(i) && lit_by(l, self.reaches[i], center, radius) && center.distance(l.position) - radius < range {
                 layers = layers.with(LAMP_LAYERS + i);
             }
@@ -1051,6 +1073,8 @@ struct Spawned {
     still_meshes: HashMap<AssetId<Mesh>, (Handle<Mesh>, Vec<Entity>, Vec<(glam::Vec3, f32)>)>,
     /// Each still entity and its bounding sphere.
     still_spheres: Vec<(Entity, (glam::Vec3, f32))>,
+    /// Every entity spawned.
+    entities: Vec<Entity>,
 }
 
 /// A vertex's position and uv, as a still shadow's caster keeps them.
@@ -1084,58 +1108,78 @@ fn lod_groups(scene: &Scene) -> Vec<Lod> {
         .collect()
 }
 
-/// Spawns `spawn.scene`'s parts (hidden bodies' left out), each once: a lightmapped part as its baked tiles, and the
-/// rest of it lit live. A part with a level of detail joins its group in `lods` (the scene's own groups), hidden
-/// until its level is chosen.
-fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut streamer: Option<&mut crate::page_stream::PageStreamer>, lods: &mut [Lod], spawned: &mut Spawned) {
+/// A part's mesh as `spawn_parts` draws it, made before it is spawned (off the drawing thread for a streamed cell).
+pub(crate) struct PartMesh {
+    mesh: Mesh,
+    /// Its scene's material.
+    material: usize,
+    body: Option<usize>,
+    ao: bool,
+    corners: Vec<[f32; 3]>,
+    slot: Option<crate::bake::Slot>,
+    casts: bool,
+    lod: Option<(u32, u8)>,
+}
+
+/// `spawn.scene`'s parts as meshes (hidden bodies' left out), each once: a lightmapped part as its baked tiles, and
+/// the rest of it lit live; the still shadows' casters they make into `casters`.
+fn part_meshes(spawn: &Spawn, casters: &mut Vec<crate::still_shadow::Caster>) -> Vec<PartMesh> {
     let scene = spawn.scene;
     let mut part_meshes = Vec::new();
-    {
-        let mut assets = world.resource_mut::<Assets<Mesh>>();
-        for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| spawn.drawn(p.body) && !p.vertices.is_empty()) {
-            let m = &scene.materials[part.material];
-            if m.opacity <= 0.0 {
-                continue;
+    for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| spawn.drawn(p.body) && !p.vertices.is_empty()) {
+        let m = &scene.materials[part.material];
+        if m.opacity <= 0.0 {
+            continue;
+        }
+        let tiles = spawn.baked.map_or(&[][..], |b| &b.parts[i][..]);
+        // Per triangle: whether its gprim casts no shadow (`Scene::shadowless`).
+        let shadowless: Vec<bool> = part.prims.iter().flat_map(|(path, n)| std::iter::repeat_n(scene.shadowless.contains(path), *n as usize / 3)).collect();
+        let casts = |mut triangles: &mut dyn Iterator<Item = usize>| Iterator::any(&mut triangles, |t| !shadowless.get(t).copied().unwrap_or(false));
+        let mut covered = vec![false; part.vertices.len() / 3];
+        for tile in tiles {
+            let soup: Vec<Vertex> = tile.triangles.iter().flat_map(|&t| part.vertices[3 * t as usize..3 * t as usize + 3].iter().copied()).collect();
+            for &t in &tile.triangles {
+                covered[t as usize] = true;
             }
-            let tiles = spawn.baked.map_or(&[][..], |b| &b.parts[i][..]);
-            // Per triangle: whether its gprim casts no shadow (`Scene::shadowless`).
-            let shadowless: Vec<bool> = part.prims.iter().flat_map(|(path, n)| std::iter::repeat_n(scene.shadowless.contains(path), *n as usize / 3)).collect();
-            let casts = |mut triangles: &mut dyn Iterator<Item = usize>| Iterator::any(&mut triangles, |t| !shadowless.get(t).copied().unwrap_or(false));
-            let mut covered = vec![false; part.vertices.len() / 3];
-            for tile in tiles {
-                let soup: Vec<Vertex> = tile.triangles.iter().flat_map(|&t| part.vertices[3 * t as usize..3 * t as usize + 3].iter().copied()).collect();
-                for &t in &tile.triangles {
-                    covered[t as usize] = true;
-                }
-                let mesh = mesh_of(&soup, m.normal_map.is_some(), m.vertex_color, Some(&spawn.in_texels(&tile.uvs, &tile.slot)));
-                let corners: Vec<[f32; 3]> = soup.iter().map(|v| v.position).collect();
-                let tile_casts = casts(&mut tile.triangles.iter().map(|&t| t as usize));
-                if spawn.keep_still && tile_casts && spawn.carried_by(part.body).is_none() {
-                    let (center, radius) = bounding_sphere(corners_of(&soup), glam::Mat4::IDENTITY);
-                    spawned.casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))) });
-                }
-                part_meshes.push((assets.add(mesh), part.material, part.body, false, corners, Some(tile.slot), tile_casts, part.lod));
+            let mesh = mesh_of(&soup, m.normal_map.is_some(), m.vertex_color, Some(&spawn.in_texels(&tile.uvs, &tile.slot)));
+            let corners: Vec<[f32; 3]> = soup.iter().map(|v| v.position).collect();
+            let tile_casts = casts(&mut tile.triangles.iter().map(|&t| t as usize));
+            if spawn.keep_still && tile_casts && spawn.carried_by(part.body).is_none() {
+                let (center, radius) = bounding_sphere(corners_of(&soup), glam::Mat4::IDENTITY);
+                casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))) });
             }
-            let rest: Vec<Vertex> = part.vertices.chunks_exact(3).zip(&covered).filter(|(_, c)| !**c).flat_map(|(t, _)| t.iter().copied()).collect();
-            if !rest.is_empty() {
-                let mesh = mesh_of(&rest, m.normal_map.is_some(), m.vertex_color, None);
-                let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
-                let corners: Vec<[f32; 3]> = rest.iter().map(|v| v.position).collect();
-                let rest_casts = casts(&mut covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t));
-                if spawn.keep_still && rest_casts && spawn.carried_by(part.body).is_none() {
-                    let (center, radius) = bounding_sphere(corners_of(&rest), glam::Mat4::IDENTITY);
-                    spawned.casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut rest.iter()))) });
-                }
-                part_meshes.push((assets.add(mesh), part.material, part.body, ao, corners, None, rest_casts, part.lod));
+            part_meshes.push(PartMesh { mesh, material: part.material, body: part.body, ao: false, corners, slot: Some(tile.slot), casts: tile_casts, lod: part.lod });
+        }
+        let rest: Vec<Vertex> = part.vertices.chunks_exact(3).zip(&covered).filter(|(_, c)| !**c).flat_map(|(t, _)| t.iter().copied()).collect();
+        if !rest.is_empty() {
+            let mesh = mesh_of(&rest, m.normal_map.is_some(), m.vertex_color, None);
+            let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
+            let corners: Vec<[f32; 3]> = rest.iter().map(|v| v.position).collect();
+            let rest_casts = casts(&mut covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t));
+            if spawn.keep_still && rest_casts && spawn.carried_by(part.body).is_none() {
+                let (center, radius) = bounding_sphere(corners_of(&rest), glam::Mat4::IDENTITY);
+                casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut rest.iter()))) });
             }
+            part_meshes.push(PartMesh { mesh, material: part.material, body: part.body, ao, corners, slot: None, casts: rest_casts, lod: part.lod });
         }
     }
+    part_meshes
+}
+
+/// Spawns a scene's part meshes (`part_meshes`). A part with a level of detail joins its group in `lods` (the scene's
+/// own groups), hidden until its level is chosen.
+fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut streamer: Option<&mut crate::page_stream::PageStreamer>, lods: &mut [Lod], spawned: &mut Spawned, mut meshes: Vec<PartMesh>) {
+    // Every mesh handed to Bevy first, then an entity each.
+    let handles: Vec<Handle<Mesh>> = {
+        let mut assets = world.resource_mut::<Assets<Mesh>>();
+        meshes.iter_mut().map(|m| assets.add(std::mem::replace(&mut m.mesh, Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)))).collect()
+    };
     let mut part_lods: Vec<((u32, u8), Entity)> = Vec::new();
-    for (mesh, material, body, ao, corners, slot, casts, lod) in part_meshes {
-        let handle = materials.get(world, material, ao, spawn.carried_by(body).is_none());
+    for (mesh_handle, PartMesh { material, body, ao, corners, slot, casts, lod, .. }) in handles.into_iter().zip(meshes) {
+        let handle = materials.get(world, spawn.material(material), ao, spawn.carried_by(body).is_none());
         let still_sphere = spawn.carried_by(body).is_none().then(|| bounding_sphere(corners.iter().copied(), glam::Mat4::IDENTITY));
-        let mesh_handle = mesh.clone();
-        let mut e = world.spawn((Mesh3d(mesh), Transform::IDENTITY));
+        let mut e = world.spawn((Mesh3d(mesh_handle.clone()), Transform::IDENTITY));
+        spawned.entities.push(e.id());
         if let Some(sphere) = still_sphere {
             let entry = spawned.still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
             entry.1.push(e.id());
@@ -1176,32 +1220,53 @@ fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut 
     }
 }
 
-/// Spawns `spawn.scene`'s shared meshes once each (lit live, and lightmapped when a still instance of one is baked),
-/// and an entity per placement (hidden bodies' left out; Bevy batches them). A placement with a level of detail
-/// joins its group in `lods` (the scene's own groups), hidden until its level is chosen.
-fn spawn_placements(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut streamer: Option<&mut crate::page_stream::PageStreamer>, lods: &mut [Lod], spawned: &mut Spawned) {
+/// A shared mesh as `spawn_placements` draws it, made before it is spawned: lit live, and lightmapped when a still
+/// instance of it is baked; with what it is known by among a large map's cells (`scene::vertices_key`, and whether it
+/// carries tangents and colors).
+pub(crate) struct SharedMesh {
+    key: (u64, bool, bool),
+    live: Mesh,
+    ao: bool,
+    lit: Option<Mesh>,
+}
+
+/// Each of `spawn.scene`'s shared meshes as Bevy's (`SharedMesh`).
+fn shared_meshes(spawn: &Spawn) -> Vec<SharedMesh> {
     let scene = spawn.scene;
-    // Each shared mesh as Bevy's: lit live, and (when a still instance of it is baked) lightmapped.
-    let (shared, shared_lit): (Vec<(Handle<Mesh>, bool)>, Vec<Option<Handle<Mesh>>>) = {
-        let (mut tangents, mut colors) = (vec![false; scene.meshes.len()], vec![false; scene.meshes.len()]);
-        for p in &scene.placements {
-            tangents[p.mesh] |= scene.materials[p.material].normal_map.is_some();
-            colors[p.mesh] |= scene.materials[p.material].vertex_color;
-        }
-        let mut assets = world.resource_mut::<Assets<Mesh>>();
-        (0..scene.meshes.len())
-            .map(|i| {
-                let m = &scene.meshes[i];
-                let mesh = mesh_of(&m.vertices, tangents[i], colors[i], None);
-                let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
-                let lit = spawn.baked.and_then(|b| Some((b.mesh_uvs[i].as_deref()?, b.mesh_texels[i]?))).map(|(uvs, [w, h])| {
-                    let texels: Vec<[f32; 2]> = uvs.iter().map(|uv| [uv[0] * w, uv[1] * h]).collect();
-                    assets.add(mesh_of(&m.vertices, tangents[i], colors[i], Some(&texels)))
-                });
-                ((assets.add(mesh), ao), lit)
-            })
-            .unzip()
-    };
+    let (mut tangents, mut colors) = (vec![false; scene.meshes.len()], vec![false; scene.meshes.len()]);
+    for p in &scene.placements {
+        tangents[p.mesh] |= scene.materials[p.material].normal_map.is_some();
+        colors[p.mesh] |= scene.materials[p.material].vertex_color;
+    }
+    (0..scene.meshes.len())
+        .map(|i| {
+            let m = &scene.meshes[i];
+            let live = mesh_of(&m.vertices, tangents[i], colors[i], None);
+            let ao = live.contains_attribute(Mesh::ATTRIBUTE_UV_1);
+            let lit = spawn.baked.and_then(|b| Some((b.mesh_uvs[i].as_deref()?, b.mesh_texels[i]?))).map(|(uvs, [w, h])| {
+                let texels: Vec<[f32; 2]> = uvs.iter().map(|uv| [uv[0] * w, uv[1] * h]).collect();
+                mesh_of(&m.vertices, tangents[i], colors[i], Some(&texels))
+            });
+            SharedMesh { key: (crate::scene::vertices_key(m), tangents[i], colors[i]), live, ao, lit }
+        })
+        .collect()
+}
+
+/// Spawns an entity per placement of `spawn.scene` (hidden bodies' left out; Bevy batches them), drawing its shared
+/// mesh's handle in `shared` (lit live, and whether it reads its ambient occlusion) or `shared_lit` (lightmapped). A
+/// placement with a level of detail joins its group in `lods` (the scene's own groups), hidden until its level is chosen.
+#[allow(clippy::too_many_arguments)]
+fn spawn_placements(
+    world: &mut World,
+    spawn: &Spawn,
+    materials: &mut Materials,
+    mut streamer: Option<&mut crate::page_stream::PageStreamer>,
+    lods: &mut [Lod],
+    spawned: &mut Spawned,
+    shared: &[(Handle<Mesh>, bool)],
+    shared_lit: &[Option<Handle<Mesh>>],
+) {
+    let scene = spawn.scene;
     for (index, p) in scene.placements.iter().enumerate().filter(|(_, p)| spawn.drawn(p.body) && scene.materials[p.material].opacity > 0.0) {
         let local = mat4(p.transform);
         let slot = spawn.baked.and_then(|b| b.placements[index].as_ref()).filter(|_| spawn.carried_by(p.body).is_none());
@@ -1209,10 +1274,11 @@ fn spawn_placements(world: &mut World, spawn: &Spawn, materials: &mut Materials,
             (Some(_), Some(lit)) => (lit.clone(), false),
             _ => shared[p.mesh].clone(),
         };
-        let handle = materials.get(world, p.material, ao, spawn.carried_by(p.body).is_none());
+        let handle = materials.get(world, spawn.material(p.material), ao, spawn.carried_by(p.body).is_none());
         let still_sphere = spawn.carried_by(p.body).is_none().then(|| bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform));
         let mesh_handle = mesh.clone();
         let mut e = world.spawn((Mesh3d(mesh), Transform::from_matrix(local)));
+        spawned.entities.push(e.id());
         if let Some(sphere) = still_sphere {
             let entry = spawned.still_meshes.entry(mesh_handle.id()).or_insert_with(|| (mesh_handle.clone(), Vec::new(), Vec::new()));
             entry.1.push(e.id());
@@ -1294,16 +1360,18 @@ pub(crate) fn build(
     // Materials.
     let standards: Vec<StandardMaterial> = scene.materials.iter().map(|m| standard_of(m, &images, options)).collect();
     // Each streamed texture's materials, and where those are drawn.
+    // Each texture as a large map's cells find it (`Live`): its image, or its index among the streamed.
+    let mut textures: HashMap<Wanted, Texture> = images.iter().map(|(w, h)| (w.clone(), Texture { users: 0, source: Source::Image(h.clone()) })).collect();
+    for (i, (w, _, _)) in streamed.iter().enumerate() {
+        textures.insert(w.clone(), Texture { users: 0, source: Source::Streamed(i) });
+    }
+    let material_textures: Vec<Vec<Wanted>> = scene.materials.iter().map(|m| wants(m).into_iter().filter(|w| textures.contains_key(w)).collect()).collect();
+    for w in material_textures.iter().flatten() {
+        if let Some(t) = textures.get_mut(w) {
+            t.users += 1;
+        }
+    }
     let stream = (!streamed.is_empty()).then(|| {
-        let wants = |m: &crate::scene::Material| -> Vec<Wanted> {
-            let mut out: Vec<Wanted> = Vec::new();
-            out.extend(m.texture.as_ref().map(|(f, raw)| Wanted::Color { file: f.clone(), raw: *raw, wrap: m.texture_wrap }));
-            out.extend(m.normal_map.as_ref().map(|n| Wanted::Normal { file: n.file.clone(), wrap: n.wrap }));
-            out.extend(metal_rough(m));
-            out.extend(emission_texture(m));
-            out.extend(occlusion_texture(m));
-            out
-        };
         let by_material: Vec<Vec<Wanted>> = scene.materials.iter().map(wants).collect();
         let textures = streamed
             .into_iter()
@@ -1598,12 +1666,26 @@ pub(crate) fn build(
     // A still mesh casts no shadow at all when no light it could shadow draws one (no shadowed sun, shadowless lamps):
     // Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
     let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows)) || (lamps_on && options.grade.night.lamp_shadows > 0);
-    let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps_on, keep_still, still_casts, reaches };
+    let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, reaches: reaches.clone() };
     let mut spawned = Spawned::default();
     let mut lods = lod_groups(scene);
-    spawn_parts(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned);
-    spawn_placements(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned);
-    let Spawned { carried, casters, still_meshes, still_spheres } = spawned;
+    let parts = part_meshes(&spawn, &mut spawned.casters);
+    spawn_parts(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned, parts);
+    // The base's shared meshes lit live, kept for a large map's cells to share (`Live`).
+    let mut base_shared: Vec<((u64, bool, bool), Handle<Mesh>)> = Vec::new();
+    let (shared, shared_lit): (Vec<(Handle<Mesh>, bool)>, Vec<Option<Handle<Mesh>>>) = {
+        let made = shared_meshes(&spawn);
+        let mut assets = world.resource_mut::<Assets<Mesh>>();
+        made.into_iter()
+            .map(|m| {
+                let live = assets.add(m.live);
+                base_shared.push((m.key, live.clone()));
+                ((live, m.ao), m.lit.map(|lit| assets.add(lit)))
+            })
+            .unzip()
+    };
+    spawn_placements(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned, &shared, &shared_lit);
+    let Spawned { carried, casters, still_meshes, still_spheres, .. } = spawned;
 
     // Lights.
     let pi = std::f32::consts::PI;
@@ -1796,7 +1878,403 @@ pub(crate) fn build(
         }
         cells
     });
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), bake_key, still, uploads, staged, stream, geometry, cells, pages: page_streamer }
+    // Meshes kept to share hold their GPU memory, which geometry streaming lets go: none are shared with it.
+    let sharing = geometry.is_none();
+    let live = Live {
+        context: CellContext { options: options.clone(), lamps: scene.lamps.clone(), reaches, lamps_on, keep_still, still_casts, streaming },
+        material_at: scene.materials.iter().enumerate().map(|(i, m)| (crate::scene::material_key(m), i)).collect(),
+        material_keys: scene.materials.iter().map(crate::scene::material_key).collect(),
+        // The base's are kept: a user each that never goes.
+        material_users: vec![1; scene.materials.len()],
+        material_textures,
+        free_materials: Vec::new(),
+        materials,
+        textures,
+        shared: if sharing { base_shared.into_iter().map(|(key, handle)| (key, (handle, 1))).collect() } else { HashMap::new() },
+        sharing,
+        free_lods: Vec::new(),
+        cells: HashMap::new(),
+    };
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), bake_key, still, uploads, staged, stream, geometry, cells, pages: page_streamer, live }
+}
+
+/// A texture the world's materials read: how many materials read it, and where its image is.
+struct Texture {
+    users: usize,
+    source: Source,
+}
+
+enum Source {
+    Image(Handle<Image>),
+    /// Its index in the texture streamer (`stream::Streamer`), which holds its image as fine as it is seen.
+    Streamed(usize),
+}
+
+/// What a large map's cells are made with off the drawing thread (`prepare_cell`) and spawned by: the look, and the
+/// map's lamps (a cell's own are the index's, lit by the base).
+#[derive(Clone)]
+pub(crate) struct CellContext {
+    options: Options,
+    lamps: Vec<crate::scene::Lamp>,
+    reaches: Vec<f32>,
+    lamps_on: bool,
+    keep_still: bool,
+    still_casts: bool,
+    /// Whether textures stream (`stream`).
+    streaming: bool,
+}
+
+/// What a world keeps to add a large map's cells while it is drawn and take them away again (`Built::add_cell`,
+/// `Built::remove_cell`): the materials, textures and shared meshes the cells share with the base and each other,
+/// each with how many use it, and each cell's entities.
+pub(crate) struct Live {
+    context: CellContext,
+    materials: Materials,
+    /// Each material's index by its value (`scene::material_key`), and each index's key.
+    material_at: HashMap<String, usize>,
+    material_keys: Vec<String>,
+    /// How many cells draw each material (the base's one more, never let go).
+    material_users: Vec<usize>,
+    /// The textures each material reads.
+    material_textures: Vec<Vec<Wanted>>,
+    /// Indices of materials let go, to take again.
+    free_materials: Vec<usize>,
+    textures: HashMap<Wanted, Texture>,
+    /// Each shared mesh lit live by its key (`SharedMesh::key`) and how many cells draw it (the base's one more).
+    shared: HashMap<(u64, bool, bool), (Handle<Mesh>, usize)>,
+    /// Whether shared meshes are shared among cells (not with geometry streaming, whose meshes come and go).
+    sharing: bool,
+    /// Lod groups of cells taken away (`Built::lods` never shifts), to take again.
+    free_lods: Vec<usize>,
+    cells: HashMap<usize, LiveCell>,
+}
+
+/// A cell in the world: its root entity (all its entities its children), and what it draws of what is shared.
+struct LiveCell {
+    root: Entity,
+    entities: Vec<Entity>,
+    materials: Vec<usize>,
+    shared: Vec<(u64, bool, bool)>,
+    lods: Vec<usize>,
+}
+
+impl Live {
+    pub fn context(&self) -> &CellContext {
+        &self.context
+    }
+
+    /// Materials' textures replaced by the texture streamer (`stream::Streamer::take_replaced`): those to make Bevy
+    /// materials from for cells point at the images now, and the old ones go.
+    pub fn retexture(&mut self, replaced: &[(AssetId<Image>, Handle<Image>)]) {
+        if replaced.is_empty() {
+            return;
+        }
+        let new_of: HashMap<AssetId<Image>, &Handle<Image>> = replaced.iter().map(|(old, new)| (*old, new)).collect();
+        for m in &mut self.materials.standards {
+            for t in [&mut m.base_color_texture, &mut m.normal_map_texture, &mut m.metallic_roughness_texture, &mut m.emissive_texture, &mut m.occlusion_texture] {
+                if let Some(new) = t.as_ref().and_then(|h| new_of.get(&h.id())) {
+                    *t = Some((*new).clone());
+                }
+            }
+        }
+    }
+
+    /// The images `m` reads now, by what it wants.
+    fn images_of(&self, m: &crate::scene::Material, stream: Option<&crate::stream::Streamer>) -> HashMap<Wanted, Handle<Image>> {
+        wants(m)
+            .into_iter()
+            .filter_map(|w| {
+                let handle = match &self.textures.get(&w)?.source {
+                    Source::Image(h) => h.clone(),
+                    Source::Streamed(i) => stream?.handle(*i)?,
+                };
+                Some((w, handle))
+            })
+            .collect()
+    }
+
+    /// One user fewer of material `i`; with none left its Bevy materials and its textures' users go.
+    fn release_material(&mut self, i: usize, mut stream: Option<&mut crate::stream::Streamer>) {
+        self.material_users[i] = self.material_users[i].saturating_sub(1);
+        if self.material_users[i] > 0 {
+            return;
+        }
+        let gone: Vec<(usize, bool, bool)> = self.materials.made.keys().filter(|k| k.0 == i).copied().collect();
+        let handles: Vec<crate::render::MaterialHandle> = gone.iter().filter_map(|k| self.materials.made.remove(k)).collect();
+        if let Some(stream) = stream.as_deref_mut() {
+            stream.forget_users(&handles.iter().map(crate::render::MaterialHandle::id).collect::<Vec<_>>());
+        }
+        for w in std::mem::take(&mut self.material_textures[i]) {
+            let Some(t) = self.textures.get_mut(&w) else { continue };
+            t.users = t.users.saturating_sub(1);
+            if let (Source::Streamed(s), Some(stream)) = (&t.source, stream.as_deref_mut()) {
+                stream.remove_material(*s, i);
+            }
+            if t.users == 0 {
+                if let (Some(Texture { source: Source::Streamed(s), .. }), Some(stream)) = (self.textures.remove(&w), stream.as_deref_mut()) {
+                    stream.retire(s);
+                }
+            }
+        }
+        self.material_at.remove(&self.material_keys[i]);
+        self.material_keys[i].clear();
+        self.materials.standards[i] = StandardMaterial::default();
+        self.free_materials.push(i);
+    }
+}
+
+/// A large map's cell made ready off the drawing thread (`prepare_cell`), to add to the world (`Built::add_cell`).
+pub(crate) struct Prepared {
+    pub scene: std::sync::Arc<Scene>,
+    textures: Vec<(Wanted, Option<(Image, Option<crate::stream::File>)>)>,
+    parts: Vec<PartMesh>,
+    shared: Vec<SharedMesh>,
+    /// Where each of its materials is drawn, for the texture streamer (empty when textures do not stream).
+    uses: HashMap<usize, Vec<crate::stream::Use>>,
+    /// About the bytes it brings: its meshes' and textures'.
+    pub bytes: usize,
+}
+
+fn mesh_bytes(mesh: &Mesh) -> usize {
+    mesh.get_vertex_size() as usize * mesh.count_vertices() + mesh.indices().map_or(0, |i| i.len() * 4)
+}
+
+/// A large map's cell (`cache::cooked`) made ready to add to the world: its textures decoded and its meshes built,
+/// work that is not the drawing thread's. Its own lamps are left out (the map's index holds them, lit by the base).
+pub(crate) fn prepare_cell(mut scene: Scene, context: &CellContext) -> Prepared {
+    scene.lamps.clear();
+    let (wanted, decoded) = decode_textures(&scene.materials);
+    let none = BTreeSet::new();
+    let spawn = Spawn {
+        scene: &scene,
+        moving: &none,
+        hidden: &none,
+        options: &context.options,
+        baked: None,
+        lamps: &context.lamps,
+        lamps_on: context.lamps_on,
+        material_at: None,
+        // A cell casts no kept still shadow (`still_shadow` holds the base's).
+        keep_still: false,
+        still_casts: context.still_casts,
+        reaches: context.reaches.clone(),
+    };
+    let parts = part_meshes(&spawn, &mut Vec::new());
+    let shared = shared_meshes(&spawn);
+    let streamed = decoded.iter().any(|d| d.as_ref().is_some_and(|(_, file)| file.is_some()));
+    let uses = if context.streaming && streamed { crate::stream::uses(&scene, &|_| true, &context.options.memory) } else { HashMap::new() };
+    let bytes = parts.iter().map(|p| mesh_bytes(&p.mesh)).sum::<usize>()
+        + shared.iter().map(|m| mesh_bytes(&m.live)).sum::<usize>()
+        + decoded.iter().flatten().map(|(image, _)| image.data.as_ref().map_or(0, Vec::len)).sum::<usize>();
+    Prepared { scene: std::sync::Arc::new(scene), textures: wanted.into_iter().zip(decoded).collect(), parts, shared, uses, bytes }
+}
+
+impl Lod {
+    /// A group of a cell taken away: nothing to show.
+    fn retired() -> Lod {
+        Lod { center: glam::Vec3::ZERO, radius: 0.0, levels: 1, body: None, level: Some(0), entities: Vec::new(), cell: None }
+    }
+}
+
+impl Built {
+    /// Adds a large map's cell (made ready by `prepare_cell`) to the world as cell `id`, drawn lit live (no bake of its
+    /// own): its materials and textures shared with the base and other cells by value, its shared meshes by their
+    /// vertices, its entities under one root entity, its lod groups after the world's, and its meshes and textures
+    /// given to the streams and the draw distance keeping them. The images it brings, their handles reserved, are
+    /// handed back for Bevy (`render::Engine::stage`, or straight into its assets).
+    pub fn add_cell(&mut self, world: &mut World, id: usize, prepared: Prepared) -> Vec<(Handle<Image>, Image)> {
+        if self.live.cells.contains_key(&id) {
+            return Vec::new();
+        }
+        let Prepared { scene, textures, parts, shared, uses, .. } = prepared;
+        let mut staged = Vec::new();
+        for (w, decoded) in textures {
+            if self.live.textures.contains_key(&w) {
+                continue;
+            }
+            let Some((image, file)) = decoded else {
+                tracing::warn!(?w, "a texture that does not decode is left out");
+                continue;
+            };
+            let handle = world.resource::<Assets<Image>>().reserve_handle();
+            let source = match file.filter(|_| self.live.context.streaming) {
+                Some(file) => {
+                    staged.push((handle.clone(), file.from_chain(file.coarsest(), image.data.as_deref().unwrap_or_default())));
+                    let budget = self.live.context.options.memory.texture_budget_megabytes;
+                    let stream = self.stream.get_or_insert_with(|| crate::stream::Streamer::new(Vec::new(), HashMap::new(), budget));
+                    Source::Streamed(stream.add(crate::stream::Streamed { handle, file, materials: Vec::new() }))
+                }
+                None => {
+                    staged.push((handle.clone(), image));
+                    Source::Image(handle)
+                }
+            };
+            self.live.textures.insert(w, Texture { users: 0, source });
+        }
+        // Its materials, each the world's of the same value or a new one.
+        let live = &mut self.live;
+        let mut material_at = Vec::with_capacity(scene.materials.len());
+        for m in &scene.materials {
+            let key = crate::scene::material_key(m);
+            if let Some(&i) = live.material_at.get(&key) {
+                material_at.push(i);
+                continue;
+            }
+            let standard = standard_of(m, &live.images_of(m, self.stream.as_ref()), &live.context.options);
+            let i = match live.free_materials.pop() {
+                Some(i) => {
+                    live.materials.standards[i] = standard;
+                    i
+                }
+                None => {
+                    live.materials.standards.push(standard);
+                    live.material_keys.push(String::new());
+                    live.material_users.push(0);
+                    live.material_textures.push(Vec::new());
+                    live.materials.standards.len() - 1
+                }
+            };
+            let reads: Vec<Wanted> = wants(m).into_iter().filter(|w| live.textures.contains_key(w)).collect();
+            for w in &reads {
+                if let Some(t) = live.textures.get_mut(w) {
+                    t.users += 1;
+                    if let (Source::Streamed(s), Some(stream)) = (&t.source, self.stream.as_mut()) {
+                        stream.add_material(*s, i);
+                    }
+                }
+            }
+            (live.material_keys[i], live.material_users[i], live.material_textures[i]) = (key.clone(), 0, reads);
+            live.material_at.insert(key, i);
+            material_at.push(i);
+        }
+        let mut used = material_at.clone();
+        used.sort_unstable();
+        used.dedup();
+        for &i in &used {
+            live.material_users[i] += 1;
+        }
+        // Its shared meshes, each the world's with the same vertices or a new one.
+        let mut shared_keys: Vec<(u64, bool, bool)> = Vec::new();
+        let handles: Vec<(Handle<Mesh>, bool)> = shared
+            .into_iter()
+            .map(|m| {
+                let handle = match live.shared.get_mut(&m.key).filter(|_| live.sharing) {
+                    Some((handle, users)) => {
+                        if !shared_keys.contains(&m.key) {
+                            *users += 1;
+                            shared_keys.push(m.key);
+                        }
+                        handle.clone()
+                    }
+                    None => {
+                        let handle = world.resource_mut::<Assets<Mesh>>().add(m.live);
+                        if live.sharing {
+                            live.shared.insert(m.key, (handle.clone(), 1));
+                            shared_keys.push(m.key);
+                        }
+                        handle
+                    }
+                };
+                (handle, m.ao)
+            })
+            .collect();
+        let unlit = vec![None; handles.len()];
+        let made_before: std::collections::HashSet<(usize, bool, bool)> = live.materials.made.keys().copied().collect();
+        let none = BTreeSet::new();
+        let context = &live.context;
+        let spawn = Spawn {
+            scene: &scene,
+            moving: &none,
+            hidden: &none,
+            options: &context.options,
+            baked: None,
+            lamps: &context.lamps,
+            lamps_on: context.lamps_on,
+            material_at: Some(&material_at),
+            keep_still: context.keep_still,
+            still_casts: context.still_casts,
+            reaches: context.reaches.clone(),
+        };
+        let mut spawned = Spawned::default();
+        let mut lods = lod_groups(&scene);
+        spawn_parts(world, &spawn, &mut live.materials, None, &mut lods, &mut spawned, parts);
+        spawn_placements(world, &spawn, &mut live.materials, None, &mut lods, &mut spawned, &handles, &unlit);
+        // The Bevy materials it made first follow their streamed textures.
+        if let Some(stream) = self.stream.as_mut() {
+            for (&(i, _, _), handle) in live.materials.made.iter().filter(|(k, _)| !made_before.contains(k)) {
+                for w in &live.material_textures[i] {
+                    if let Some(Texture { source: Source::Streamed(s), .. }) = live.textures.get(w) {
+                        stream.add_user(*s, handle.clone());
+                    }
+                }
+            }
+            if !uses.is_empty() {
+                stream.add_uses(id, uses.into_iter().map(|(m, u)| (material_at[m], u)).collect());
+            }
+        }
+        let root = world.spawn((Transform::IDENTITY, Visibility::Inherited)).id();
+        world.entity_mut(root).add_children(&spawned.entities);
+        if let Some(cells) = self.cells.as_mut() {
+            let (low, high) = scene.bounds;
+            cells.add(world, root, (low + high) / 2.0, (high - low).length() / 2.0);
+        }
+        let mut slots = Vec::with_capacity(lods.len());
+        for mut g in lods {
+            if let (Some(cells), None) = (self.cells.as_mut(), g.body) {
+                g.cell = Some(cells.cell_of(world, g.center));
+            }
+            let at = match live.free_lods.pop() {
+                Some(at) => {
+                    self.lods[at] = g;
+                    at
+                }
+                None => {
+                    self.lods.push(g);
+                    self.lods.len() - 1
+                }
+            };
+            slots.push(at);
+        }
+        if let Some(geometry) = self.geometry.as_mut() {
+            let assets = world.resource::<Assets<Mesh>>();
+            let meshes: Vec<crate::geometry_stream::Streamed> = std::mem::take(&mut spawned.still_meshes)
+                .into_values()
+                .filter_map(|(handle, entities, spheres)| Some(crate::geometry_stream::Streamed { mesh: assets.get(&handle)?.clone(), handle: Some(handle), entities, spheres }))
+                .collect();
+            geometry.add(world, meshes);
+        }
+        live.cells.insert(id, LiveCell { root, entities: spawned.entities, materials: used, shared: shared_keys, lods: slots });
+        staged
+    }
+
+    /// Takes cell `id` out of the world: its entities, its lod groups, and the materials, textures and shared meshes
+    /// no other cell (nor the base) draws. Whether it was there.
+    pub fn remove_cell(&mut self, world: &mut World, id: usize) -> bool {
+        let Some(cell) = self.live.cells.remove(&id) else { return false };
+        if let Some(geometry) = self.geometry.as_mut() {
+            geometry.remove(&cell.entities);
+        }
+        world.despawn(cell.root);
+        for at in cell.lods {
+            self.lods[at] = Lod::retired();
+            self.live.free_lods.push(at);
+        }
+        for key in cell.shared {
+            if let Some((_, users)) = self.live.shared.get_mut(&key) {
+                *users -= 1;
+                if *users == 0 {
+                    self.live.shared.remove(&key);
+                }
+            }
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            stream.retire_uses(id);
+        }
+        for m in cell.materials {
+            self.live.release_material(m, self.stream.as_mut());
+        }
+        true
+    }
 }
 
 #[cfg(test)]
