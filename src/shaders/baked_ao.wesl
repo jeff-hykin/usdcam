@@ -43,6 +43,8 @@ import bevy_render::bindless::{bindless_samplers_filtering, bindless_textures_2d
 // How much of the ambient a surface loses with something straight above it (the look's contactShadow).
 struct BakedOcclusionUniform {
     contact: vec4<f32>,
+    // x: meters from the camera within which what the contact ray meets is not an occluder (render.rs).
+    near: vec4<f32>,
     // Three per lamp a texel's slots name (render.rs `lamp_entry`): position and softness, intensity and reach
     // (negative while its live shadow stands in for the bake's), axis and cone (-2: omni).
     // Then the moon's way (w: 1 lit live, 2 baked) and irradiance, then its still shadow picture's corner and meters a
@@ -88,7 +90,7 @@ const BAKED_TAG: u32 = 0x80000000u;
 // How open the way straight up from `p` is (1: nothing within the ray, 0: something), as Bevy's contact shadow
 // marches it, without its jitter (a still has no frames after it to average a jitter out).
 @if(!PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS)
-fn open_above(p: vec3<f32>) -> f32 {
+fn open_above(p: vec3<f32>, near: f32) -> f32 {
     var rm = raymarch::depth_ray_march_new_from_depth(vec2<f32>(textureDimensions(depth_prepass_texture)));
     raymarch::depth_ray_march_from_cs(&rm, position_world_to_ndc(p));
     raymarch::depth_ray_march_to_ws(&rm, p + vec3(0.0, 0.0, contact_shadows_settings.length));
@@ -98,6 +100,14 @@ fn open_above(p: vec3<f32>) -> f32 {
     rm.jitter = 1.0;
     let hit = raymarch::depth_ray_march_march(&rm);
     if hit.hit {
+        // What it meets right at the lens (a robot's own shell) is not above anything it lights: no occluder. The
+        // depth is reversed and infinite, the near plane over it its distance (clip_from_view[3][2] is the near).
+        let size = vec2<f32>(textureDimensions(depth_prepass_texture));
+        let d = raymarch::depth_sample_nearest(hit.hit_uv, size);
+        let meters = view_bindings::view.clip_from_view[3][2] / max(d, 1e-9);
+        if meters < near {
+            return 1.0;
+        }
         return clamp((hit.hit_penetration_frac - 0.5) / 0.5, 0.0, 1.0);
     }
     return 1.0;
@@ -276,14 +286,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
         @if(BINDLESS)
         let contact = occlusion_array[occlusion_indices[slot].material].contact;
+        @if(BINDLESS)
+        let near = occlusion_array[occlusion_indices[slot].material].near.x;
         @else
         let contact = occlusion_uniform.contact;
+        @if(!BINDLESS)
+        let near = occlusion_uniform.near.x;
         // The ray straight up stands for the light from straight above, which a surface takes as much as it faces up
         // (Lambert): a wall or a leg takes none of it, the ground all. usdcam's world is z up.
         let facing = max(pbr_input.N.z, 0.0);
         // What faces sideways or down loses nothing, so it marches no ray.
         if contact.x > 0.0 && facing > 0.0 {
-            let open = open_above(pbr_input.world_position.xyz);
+            let open = open_above(pbr_input.world_position.xyz, near);
             kept = 1.0 - contact.x * facing * (1.0 - open);
             pbr_input.diffuse_occlusion *= kept;
             pbr_input.specular_occlusion *= kept;

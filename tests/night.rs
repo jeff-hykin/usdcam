@@ -120,3 +120,29 @@ fn a_baked_lamp_near_the_camera_takes_its_live_shadow_without_doubling_its_light
     assert!(live_shadow + 60 < live_open, "live: behind the post {live_shadow} vs open {live_open}");
     assert!(live_open.abs_diff(baked_open) < 15, "open ground live {live_open} vs baked {baked_open}");
 }
+
+#[test]
+fn something_at_the_lens_does_not_darken_the_ground_ahead() {
+    // A robot's own shell a few centimeters from its lens is in the depth buffer; the contact ray from the ground a
+    // meter ahead passes it on screen and, without `Look::contact_near`, took it as an overhang (a dark patch in its
+    // shape, fixed in the image).
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contact_lens.usda");
+    let ground = |shell: bool, contact_near: f32| {
+        let mut stage = Stage::open(path, &Look::default(), &Default::default()).unwrap();
+        stage.scene.grade.occlusion = usdcam::ao::Occlusion { strength: 0.0, radius: 2.0, contact: 1.0, contact_distance: 2.0, ..Default::default() };
+        if !shell {
+            stage.scene.parts.retain(|p| !p.prims.iter().any(|(prim, _)| prim.ends_with("/Shell")));
+            stage.scene.placements.retain(|p| !p.prim.ends_with("/Shell"));
+        }
+        let lens = Lens::from_fovy(640, 480, 60.0);
+        let pose = Pose::look_at([0.0, 0.0, 0.5], [0.0, 1.2, 0.0], [0.0, 0.0, 1.0]);
+        let look = Look { samples: 1, contact_near, reflections: None, ..Look::default() };
+        let image = Camera::new(&stage, lens.clone(), look).unwrap().render(&pose).unwrap();
+        at(&image, &lens, &pose, [0.0, 1.0, 0.0])
+    };
+    let clear = ground(false, 0.3);
+    let kept = ground(true, 0.3);
+    let old = ground(true, 0.0);
+    assert!(kept.abs_diff(clear) <= 3, "with the shell {kept} vs without {clear}");
+    assert!(old + 20 < clear, "the shell taken as an occluder (contact_near 0) should darken it: {old} vs {clear}");
+}

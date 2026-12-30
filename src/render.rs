@@ -102,6 +102,8 @@ pub struct Options {
     pub remap: Option<std::sync::Arc<crate::lens::Remap>>,
     /// Depth of field (`look::Focus`): what is nearer or farther than its distance blurs, as through a real lens.
     pub focus: Option<crate::look::Focus>,
+    /// Meters from the camera within which the contact ray takes nothing as an occluder (`Look::contact_near`).
+    pub contact_near: f32,
     /// Reflections of the stage in shiny surfaces (`look::Reflections`); the first camera's are the engine's.
     pub reflections: Option<crate::look::Reflections>,
 }
@@ -142,11 +144,13 @@ impl MaterialHandle {
     /// `contact`: how much of the ambient a surface loses with something straight above it (0: none).
     /// `lightmap`: the bake's atlas (`bake::Baked::pages`, its slots laid out alike, its pages across, a page's texels on a side).
     /// `still`: on a mesh that never moves in a baked stage, kept out of the depth prepass (see `StillOcclusion`).
-    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32, lightmap: Option<&Lightmap>, still: bool) -> MaterialHandle {
+    /// `contact_near`: meters from the camera within which nothing occludes for `contact` (`Look::contact_near`).
+    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32, contact_near: f32, lightmap: Option<&Lightmap>, still: bool) -> MaterialHandle {
         if baked || contact > 0.0 || lightmap.is_some() {
             let (across, page) = lightmap.map_or((0.0, 0.0), |l| (l.across as f32, l.page as f32));
             let extension = BakedOcclusion {
                 contact: bevy::math::Vec4::new(contact, lightmap.map_or(0.0, |l| l.shadow_range), across, page),
+                near: bevy::math::Vec4::new(contact_near, 0.0, 0.0, 0.0),
                 lightmap: lightmap.map(|l| l.atlas.clone()),
                 slots: lightmap.map(|l| l.slots.clone()),
                 more_slots: lightmap.map(|l| l.more_slots.clone()),
@@ -155,19 +159,19 @@ impl MaterialHandle {
                 moon: lightmap.and_then(|l| l.moon.clone()),
             };
             if still {
-                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } = extension;
-                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } };
+                let BakedOcclusion { contact, near, lightmap, slots, more_slots, lamps, still, moon } = extension;
+                let extended = ExtendedMaterial { base: material, extension: StillOcclusion { contact, near, lightmap, slots, more_slots, lamps, still, moon } };
                 if PLAIN_MATERIALS.load(std::sync::atomic::Ordering::Relaxed) {
-                    let StillOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } = extended.extension;
-                    let plain = ExtendedMaterial { base: extended.base, extension: StillOcclusionPlain { contact, lightmap, slots, more_slots, lamps, still, moon } };
+                    let StillOcclusion { contact, near, lightmap, slots, more_slots, lamps, still, moon } = extended.extension;
+                    let plain = ExtendedMaterial { base: extended.base, extension: StillOcclusionPlain { contact, near, lightmap, slots, more_slots, lamps, still, moon } };
                     return MaterialHandle::StillPlain(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>>().add(plain));
                 }
                 return MaterialHandle::Still(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusion>>>().add(extended));
             }
             let extended = ExtendedMaterial { base: material, extension };
             if PLAIN_MATERIALS.load(std::sync::atomic::Ordering::Relaxed) {
-                let BakedOcclusion { contact, lightmap, slots, more_slots, lamps, still, moon } = extended.extension;
-                let plain = ExtendedMaterial { base: extended.base, extension: BakedOcclusionPlain { contact, lightmap, slots, more_slots, lamps, still, moon } };
+                let BakedOcclusion { contact, near, lightmap, slots, more_slots, lamps, still, moon } = extended.extension;
+                let plain = ExtendedMaterial { base: extended.base, extension: BakedOcclusionPlain { contact, near, lightmap, slots, more_slots, lamps, still, moon } };
                 return MaterialHandle::BakedPlain(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>>().add(plain));
             }
             MaterialHandle::Baked(world.resource_mut::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusion>>>().add(extended))
@@ -215,6 +219,8 @@ pub(crate) struct BakedOcclusion {
     /// x: how much of the ambient a surface loses with something straight above it; y: how far a lamp's live shadow
     /// reaches (`Lightmap::shadow_range`); z: the bake's atlas pages across; w: texels on a side of a page.
     contact: bevy::math::Vec4,
+    /// `BakedOcclusionUniform::near`.
+    near: bevy::math::Vec4,
     /// The bake's atlas (`crate::bake`): a mesh instance tagged as baked (`BAKED_TAG`) takes its diffuse light from
     /// it instead of the live lights.
     #[texture(51)]
@@ -314,28 +320,30 @@ pub(crate) const BAKED_TAG: u32 = 1 << 31;
 #[derive(Clone, bevy::render::render_resource::ShaderType)]
 pub(crate) struct BakedOcclusionUniform {
     contact: bevy::math::Vec4,
+    /// x: meters from the camera within which what the contact ray meets is not an occluder (`Look::contact_near`).
+    near: bevy::math::Vec4,
     lamps: [bevy::math::Vec4; LAMP_TABLE],
 }
 
 impl BakedOcclusionUniform {
-    fn of(contact: bevy::math::Vec4, lamps: &[bevy::math::Vec4]) -> Self {
+    fn of(contact: bevy::math::Vec4, near: bevy::math::Vec4, lamps: &[bevy::math::Vec4]) -> Self {
         let mut table = [bevy::math::Vec4::ZERO; LAMP_TABLE];
         for (t, l) in table.iter_mut().zip(lamps) {
             *t = *l;
         }
-        Self { contact, lamps: table }
+        Self { contact, near, lamps: table }
     }
 }
 
 impl Default for BakedOcclusionUniform {
     fn default() -> Self {
-        Self::of(bevy::math::Vec4::ZERO, &[])
+        Self::of(bevy::math::Vec4::ZERO, bevy::math::Vec4::ZERO, &[])
     }
 }
 
 impl From<&BakedOcclusion> for BakedOcclusionUniform {
     fn from(value: &BakedOcclusion) -> Self {
-        Self::of(value.contact, &value.lamps)
+        Self::of(value.contact, value.near, &value.lamps)
     }
 }
 
@@ -357,6 +365,8 @@ impl MaterialExtension for BakedOcclusion {
 #[bindless(index_table(range(50..61), binding(100)))]
 pub(crate) struct StillOcclusion {
     contact: bevy::math::Vec4,
+    /// `BakedOcclusionUniform::near`.
+    near: bevy::math::Vec4,
     #[texture(51)]
     #[sampler(52)]
     lightmap: Option<Handle<Image>>,
@@ -377,7 +387,7 @@ pub(crate) struct StillOcclusion {
 
 impl From<&StillOcclusion> for BakedOcclusionUniform {
     fn from(value: &StillOcclusion) -> Self {
-        Self::of(value.contact, &value.lamps)
+        Self::of(value.contact, value.near, &value.lamps)
     }
 }
 
@@ -405,6 +415,8 @@ pub(crate) struct BakedOcclusionPlain {
     /// x: how much of the ambient a surface loses with something straight above it; y: how far a lamp's live shadow
     /// reaches (`Lightmap::shadow_range`); z: the bake's atlas pages across; w: texels on a side of a page.
     contact: bevy::math::Vec4,
+    /// `BakedOcclusionUniform::near`.
+    near: bevy::math::Vec4,
     /// The bake's atlas (`crate::bake`): a mesh instance tagged as baked (`BAKED_TAG`) takes its diffuse light from
     /// it instead of the live lights.
     #[texture(51)]
@@ -432,7 +444,7 @@ pub(crate) struct BakedOcclusionPlain {
 
 impl From<&BakedOcclusionPlain> for BakedOcclusionUniform {
     fn from(value: &BakedOcclusionPlain) -> Self {
-        Self::of(value.contact, &value.lamps)
+        Self::of(value.contact, value.near, &value.lamps)
     }
 }
 
@@ -450,6 +462,8 @@ impl MaterialExtension for BakedOcclusionPlain {
 #[uniform(50, BakedOcclusionUniform)]
 pub(crate) struct StillOcclusionPlain {
     contact: bevy::math::Vec4,
+    /// `BakedOcclusionUniform::near`.
+    near: bevy::math::Vec4,
     #[texture(51)]
     #[sampler(52)]
     lightmap: Option<Handle<Image>>,
@@ -470,7 +484,7 @@ pub(crate) struct StillOcclusionPlain {
 
 impl From<&StillOcclusionPlain> for BakedOcclusionUniform {
     fn from(value: &StillOcclusionPlain) -> Self {
-        Self::of(value.contact, &value.lamps)
+        Self::of(value.contact, value.near, &value.lamps)
     }
 }
 

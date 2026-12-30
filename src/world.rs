@@ -855,6 +855,7 @@ struct Materials {
     standards: Vec<StandardMaterial>,
     /// The look's contact occlusion (0: none).
     contact: f32,
+    contact_near: f32,
     made: HashMap<(usize, bool, bool), crate::render::MaterialHandle>,
     /// The bake as materials take it (None without a bake).
     lightmap: Option<crate::render::Lightmap>,
@@ -866,7 +867,7 @@ impl Materials {
         let still = still && self.lightmap.is_some();
         self.made
             .entry((index, baked, still))
-            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked, self.contact, self.lightmap.as_ref(), still))
+            .or_insert_with(|| crate::render::MaterialHandle::new(world, self.standards[index].clone(), baked, self.contact, self.contact_near, self.lightmap.as_ref(), still))
             .clone()
     }
 }
@@ -1004,7 +1005,7 @@ pub(crate) fn build(
             .collect();
         crate::stream::Streamer::new(textures, crate::stream::uses(scene, &|b: Option<usize>| b.is_none_or(|b| !hidden.contains(&b)), &options.memory), options.memory.texture_budget_megabytes)
     });
-    let mut materials = Materials { standards, contact: options.grade.occlusion.contact, made: HashMap::new(), lightmap: None };
+    let mut materials = Materials { standards, contact: options.grade.occlusion.contact, contact_near: options.contact_near, made: HashMap::new(), lightmap: None };
     let drawn = |body: Option<usize>| body.is_none_or(|b| !hidden.contains(&b));
     let carried_by = |body: Option<usize>| body.filter(|b| moving.contains(b));
     let mut carried = Vec::new();

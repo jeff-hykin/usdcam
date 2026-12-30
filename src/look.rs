@@ -92,6 +92,10 @@ pub struct Look {
     /// fewer, about 2 dB less PSNR; the default) for a little less detail at the faces' middles; 1 draws them at the
     /// lens's own focal length.
     pub fisheye_face_scale: f32,
+    /// What the contact shadow (the stage's contactShadow, a ray straight up from each surface through the depth
+    /// buffer) meets within this many meters of the camera is not an occluder: a robot's own shell a few centimeters
+    /// from its lens would otherwise darken the ground ahead in its shape.
+    pub contact_near: f32,
     /// How the light bake (`bake`, with the stage's `dimos:look:bake`) is made: more rays and bounces bake smoother,
     /// fuller light and take longer.
     pub bake: Bake,
@@ -120,6 +124,7 @@ impl Default for Look {
             focus: None,
             reflections: Some(Reflections::default()),
             fisheye_face_scale: 0.8,
+            contact_near: 0.3,
             bake: Bake::default(),
         }
     }
@@ -329,6 +334,7 @@ impl Look {
             remap: None,
             focus: self.focus,
             reflections: self.reflections,
+            contact_near: self.contact_near.max(0.0),
         }
     }
 }
