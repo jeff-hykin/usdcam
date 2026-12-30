@@ -202,12 +202,15 @@ pub struct Bake {
     /// The lamps a texel keeps apart for per-pixel light (1 to 4, Unity's 4); None: the stage's
     /// `dimos:look:bakeLampsPerTexel` (4).
     pub lamps_per_texel: Option<u32>,
+    /// A bake needing more pages than the GPU's atlas holds (16) keeps its density, its pages streamed in near the
+    /// cameras (`page_stream`), for maps far larger than a street; off: the density lowered until it fits.
+    pub stream_pages: bool,
 }
 
 impl Default for Bake {
     fn default() -> Self {
         let d = crate::bake::Settings::default();
-        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None }
+        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None, stream_pages: false }
     }
 }
 

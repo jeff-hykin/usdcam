@@ -1,0 +1,204 @@
+//! A bake larger than the GPU holds (`bake::Settings::stream_pages`, more than `bake::MAX_PAGES` pages), streamed as
+//! games stream their light maps: every page is kept in memory, ready to upload (its light block-compressed, its lamp
+//! slots packed), and the GPU's atlas holds the `MAX_PAGES` pages nearest the cameras, a slot each. A page going into
+//! a slot is written there (its light, its slots' grid and pool cells) and the instances on it are tagged with that
+//! slot; an instance whose page is out is drawn lit live (its tag without `render::BAKED_TAG`).
+
+use bevy::prelude::*;
+
+/// One page ready to upload.
+pub(crate) struct Page {
+    /// Its light as the atlas holds it (BC6H blocks, or Rgb9e5 texels), row by row.
+    pub light: Vec<u8>,
+    /// Its tiles' grid entries (two a tile: its lamps, its moon), cell numbers from 0 within the page.
+    pub grid: Vec<u8>,
+    /// Its pool cells, `SLOT_POOL_ACROSS` a row.
+    pub pool: Vec<u8>,
+    /// The ground it covers (x and y, min then max).
+    pub bounds: [f32; 4],
+    /// The instances on it, each with its tag but for the page bits.
+    pub instances: Vec<(Entity, u32)>,
+}
+
+pub(crate) struct PageStreamer {
+    pub pages: Vec<Page>,
+    /// The page in each GPU slot, and each page's slot.
+    slot_page: Vec<Option<usize>>,
+    page_slot: Vec<Option<usize>>,
+    /// A page's texels on a side, whether its light is BC6H, and pool cells a slot owns.
+    size: u32,
+    bc6h: bool,
+    cells_per_slot: u32,
+    pub atlas: Handle<Image>,
+    pub pool: Handle<Image>,
+    pub grid: Handle<Image>,
+    /// Where the eyes were when the slots were last chosen.
+    judged: Vec<glam::Vec3>,
+}
+
+/// Slots across the atlas (and down): `bake::MAX_PAGES` of them.
+pub(crate) const ACROSS: u32 = 4;
+
+impl PageStreamer {
+    /// Every page's data, its first `MAX_PAGES` in the slots to start (`atlas`, `pool`, `grid` the images, made
+    /// here, sized for all the slots).
+    pub fn new(pages: Vec<Page>, size: u32, bc6h: bool) -> (PageStreamer, Image, Image, Image) {
+        let slots = (ACROSS * ACROSS) as usize;
+        let pool_across = crate::world::SLOT_POOL_ACROSS;
+        let tile = crate::world::SLOT_TILE;
+        // A slot's cells: the most any page needs, in whole rows of the pool.
+        let most = pages.iter().map(|p| (p.pool.len() / (tile * tile * 4) as usize) as u32).max().unwrap_or(1).max(1);
+        let cells_per_slot = most.div_ceil(pool_across) * pool_across;
+        let width = ACROSS * size;
+        let light_bytes = |w: u32, h: u32| if bc6h { (w / 4 * h / 4 * 16) as usize } else { (w * h * 4) as usize };
+        let mut atlas = Image::new_uninit(
+            bevy::render::render_resource::Extent3d { width, height: width, depth_or_array_layers: 1 },
+            bevy::render::render_resource::TextureDimension::D2,
+            if bc6h { bevy::render::render_resource::TextureFormat::Bc6hRgbUfloat } else { bevy::render::render_resource::TextureFormat::Rgb9e5Ufloat },
+            bevy::asset::RenderAssetUsages::RENDER_WORLD,
+        );
+        atlas.data = Some(vec![0; light_bytes(width, width)]);
+        atlas.sampler = bevy::image::ImageSampler::linear();
+        let pool_width = pool_across * tile;
+        let pool_rows = cells_per_slot / pool_across * slots as u32 * tile;
+        let tiles = width / tile;
+        let rgba8 = |w: u32, h: u32| {
+            let mut image = Image::new(
+                bevy::render::render_resource::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                bevy::render::render_resource::TextureDimension::D2,
+                vec![0; (w * h * 4) as usize],
+                bevy::render::render_resource::TextureFormat::Rgba8Unorm,
+                bevy::asset::RenderAssetUsages::RENDER_WORLD,
+            );
+            image.sampler = bevy::image::ImageSampler::nearest();
+            image
+        };
+        let (mut pool, mut grid) = (rgba8(pool_width, pool_rows.max(1)), rgba8(2 * tiles, tiles));
+        let mut streamer = PageStreamer {
+            slot_page: vec![None; slots],
+            page_slot: vec![None; pages.len()],
+            pages,
+            size,
+            bc6h,
+            cells_per_slot,
+            atlas: Handle::default(),
+            pool: Handle::default(),
+            grid: Handle::default(),
+            judged: Vec::new(),
+        };
+        for page in 0..streamer.pages.len().min(slots) {
+            let [light, pool_part, grid_part] = streamer.regions(page, page);
+            for (image, (x, y, w, h, bytes)) in [(&mut atlas, light), (&mut pool, pool_part), (&mut grid, grid_part)] {
+                write_cpu(image, x, y, w, h, &bytes);
+            }
+            streamer.slot_page[page] = Some(page);
+            streamer.page_slot[page] = Some(page);
+        }
+        (streamer, atlas, pool, grid)
+    }
+
+    /// The tag an instance on `page` has now: in its slot, or lit live while its page is out.
+    pub fn tag(&self, page: usize, rest: u32) -> u32 {
+        match self.page_slot[page] {
+            Some(slot) => crate::render::BAKED_TAG | slot as u32 | rest,
+            None => 0,
+        }
+    }
+
+    /// Where `page` goes into `slot` in the atlas, the pool and the grid: (x, y, width, height, bytes) each.
+    fn regions(&self, page: usize, slot: usize) -> [(u32, u32, u32, u32, Vec<u8>); 3] {
+        let p = &self.pages[page];
+        let (sx, sy) = (slot as u32 % ACROSS, slot as u32 / ACROSS);
+        let tile = crate::world::SLOT_TILE;
+        let pool_across = crate::world::SLOT_POOL_ACROSS;
+        // The page's cell numbers, offset to its slot's cells (stored plus one, 0 none).
+        let first = slot as u32 * self.cells_per_slot;
+        let mut grid = p.grid.clone();
+        for entry in grid.chunks_exact_mut(4) {
+            let cell = u16::from_le_bytes([entry[0], entry[1]]);
+            if cell != 0 {
+                entry[..2].copy_from_slice(&((u32::from(cell) + first) as u16).to_le_bytes());
+            }
+        }
+        let tiles = self.size / tile;
+        let pool_rows = self.cells_per_slot / pool_across * tile;
+        let mut pool = p.pool.clone();
+        pool.resize((pool_across * tile * pool_rows * 4) as usize, 0);
+        [
+            (sx * self.size, sy * self.size, self.size, self.size, p.light.clone()),
+            (0, slot as u32 * pool_rows, pool_across * tile, pool_rows, pool),
+            (2 * sx * tiles, sy * tiles, 2 * tiles, tiles, grid),
+        ]
+    }
+
+    /// The `MAX_PAGES` pages nearest the eyes into the slots (those already in kept), once an eye has moved an
+    /// eighth of the smallest page's ground; instances on a page that came in or went out retagged. Whether any page
+    /// moved.
+    pub fn update(&mut self, world: &mut World, render: &World, queue: &wgpu::Queue, eyes: &[glam::Vec3]) -> bool {
+        let rejudge = self.pages.iter().map(|p| (p.bounds[2] - p.bounds[0]).min(p.bounds[3] - p.bounds[1])).fold(f32::INFINITY, f32::min).max(1.0) / 8.0;
+        let moved = eyes.len() != self.judged.len() || eyes.iter().zip(&self.judged).any(|(a, b)| a.distance(*b) > rejudge);
+        if !moved || eyes.is_empty() {
+            return false;
+        }
+        self.judged = eyes.to_vec();
+        let near = |b: &[f32; 4]| eyes.iter().map(|e| glam::Vec2::new(e.x.clamp(b[0], b[2]), e.y.clamp(b[1], b[3])).distance(e.truncate())).fold(f32::INFINITY, f32::min);
+        let mut order: Vec<usize> = (0..self.pages.len()).collect();
+        order.sort_by(|&a, &b| near(&self.pages[a].bounds).total_cmp(&near(&self.pages[b].bounds)));
+        let wanted: Vec<usize> = order.into_iter().take(self.slot_page.len()).collect();
+        let incoming: Vec<usize> = wanted.iter().copied().filter(|&p| self.page_slot[p].is_none()).collect();
+        if incoming.is_empty() {
+            return false;
+        }
+        let Some(images) = render.get_resource::<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>() else { return false };
+        let (Some(atlas), Some(pool), Some(grid)) = (images.get(&self.atlas), images.get(&self.pool), images.get(&self.grid)) else { return false };
+        let textures = [atlas.texture.clone(), pool.texture.clone(), grid.texture.clone()];
+        for page in incoming {
+            let slot = (0..self.slot_page.len()).find(|&s| self.slot_page[s].is_none_or(|p| !wanted.contains(&p))).expect("a slot not wanted");
+            if let Some(out) = self.slot_page[slot].take() {
+                self.page_slot[out] = None;
+                for &(e, _) in &self.pages[out].instances {
+                    if let Ok(mut entity) = world.get_entity_mut(e) {
+                        entity.insert(bevy::mesh::MeshTag::new(0));
+                    }
+                }
+            }
+            for (k, (texture, (x, y, w, h, bytes))) in textures.iter().zip(self.regions(page, slot)).enumerate() {
+                let block = k == 0 && self.bc6h;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    &bytes,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(if block { w / 4 * 16 } else { w * 4 }), rows_per_image: Some(if block { h / 4 } else { h }) },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+            }
+            self.slot_page[slot] = Some(page);
+            self.page_slot[page] = Some(slot);
+            for &(e, rest) in &self.pages[page].instances {
+                if let Ok(mut entity) = world.get_entity_mut(e) {
+                    entity.insert(bevy::mesh::MeshTag::new(crate::render::BAKED_TAG | slot as u32 | rest));
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Writes `bytes` (rows `w` texels wide; BC6H rows of blocks for a block-compressed image) into `image` at `x`, `y`.
+fn write_cpu(image: &mut Image, x: u32, y: u32, w: u32, h: u32, bytes: &[u8]) {
+    let width = image.texture_descriptor.size.width;
+    let block = image.texture_descriptor.format.is_compressed();
+    let Some(data) = image.data.as_mut() else { return };
+    if block {
+        let (row_bytes, image_row) = ((w / 4 * 16) as usize, (width / 4 * 16) as usize);
+        for r in 0..(h / 4) as usize {
+            let at = (y / 4) as usize * image_row + r * image_row + (x / 4 * 16) as usize;
+            data[at..at + row_bytes].copy_from_slice(&bytes[r * row_bytes..(r + 1) * row_bytes]);
+        }
+    } else {
+        let (row_bytes, image_row) = ((w * 4) as usize, (width * 4) as usize);
+        for r in 0..h as usize {
+            let at = (y as usize + r) * image_row + (x * 4) as usize;
+            data[at..at + row_bytes].copy_from_slice(&bytes[r * row_bytes..(r + 1) * row_bytes]);
+        }
+    }
+}

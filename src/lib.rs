@@ -41,6 +41,7 @@ pub mod scene;
 mod sky;
 mod stream;
 mod cells;
+mod page_stream;
 mod geometry_stream;
 mod still_shadow;
 pub mod splat;

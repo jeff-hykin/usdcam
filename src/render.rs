@@ -920,6 +920,10 @@ impl Engine {
         if let Some(cells) = self.built.cells.as_mut() {
             cells.update(world, &eyes);
         }
+        // The bake's pages nearest the cameras into the atlas (`page_stream`), for a bake larger than it.
+        if let (Some(pages), Some(render)) = (self.built.pages.as_mut(), self.apps.sub_apps.get(&RenderApp.intern())) {
+            pages.update(world, render.world(), &self.queue, &eyes);
+        }
         // Each lod group's level, from the camera nearest it (cameras far apart each see what is near them in detail).
         if !eyes.is_empty() {
             let (focal, threshold, slack) = self.lod;

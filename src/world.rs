@@ -71,6 +71,8 @@ pub(crate) struct Built {
     pub geometry: Option<crate::geometry_stream::GeometryStreamer>,
     /// The still entities by cell of the ground, hidden past the look's draw distance; None without one.
     pub cells: Option<crate::cells::Cells>,
+    /// The bake's pages streamed into the atlas (`page_stream`), None when they all fit.
+    pub pages: Option<crate::page_stream::PageStreamer>,
 }
 
 /// An image made empty whose texels are written in pieces (`render::Engine::upload`): Bevy uploads each image from one
@@ -673,12 +675,96 @@ fn bc6h_atlas(pages: Vec<Vec<[half::f16; 4]>>, size: u32, across: u32, down: u32
 
 /// The bake's lamp slots go to the GPU in tiles this many texels square, only those a lamp reaches (shaders/baked_ao.wesl
 /// `SLOT_TILE`): a page's side is a multiple of it.
-const SLOT_TILE: u32 = 64;
+pub(crate) const SLOT_TILE: u32 = 64;
 /// Tiles a row of the slots' pool holds (shaders/baked_ao.wesl `SLOT_POOL_ACROSS`).
-const SLOT_POOL_ACROSS: u32 = 256;
+pub(crate) const SLOT_POOL_ACROSS: u32 = 256;
 
 /// Linear rgb (non-negative) as wgpu's Rgb9e5Ufloat: three 9-bit mantissas sharing a 5-bit exponent (half the bytes
 /// of Rgba16Float, the same range a light needs).
+/// A texel's slots (`bake::Baked::slots`) as the renderer reads them: up to four bytes, a lamp each (its index plus
+/// one in the low seven bits, the top bit when still geometry leaves it unshadowed), the moon's share in 126 steps.
+fn pack_slot(t: &[u8; 2 * crate::bake::MAX_SLOTS], keep: usize) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    for slot in 0..crate::bake::MAX_SLOTS {
+        if 2 * slot < keep {
+            out[slot] = if t[2 * slot] as usize == crate::bake::MOON_SLOT {
+                let step = (t[2 * slot + 1] as u32 * 125 + 127) / 255;
+                if step < 63 { 65 + step as u8 } else { 0x80 | (2 + step as u8) }
+            } else {
+                (t[2 * slot] & 0x7f) | if t[2 * slot + 1] >= 128 { 0x80 } else { 0 }
+            };
+        }
+    }
+    out
+}
+
+/// One page's slots packed alone (as the atlas's are, `world::build`): its tiles' grid entries (two a tile, cell
+/// numbers from 0 in this page) and its pool cells, `SLOT_POOL_ACROSS` a row, for `page_stream`.
+fn pack_page_slots(texels: &[[u8; 2 * crate::bake::MAX_SLOTS]], size: u32, keep: usize) -> (Vec<u8>, Vec<u8>) {
+    let tiles = size / SLOT_TILE;
+    let mut grid = vec![0u8; (2 * tiles * tiles * 4) as usize];
+    let mut pool: Vec<u8> = Vec::new();
+    let mut cells = 0u32;
+    let mut open: [Option<(u32, u8)>; 3] = [None; 3];
+    let pool_width = (SLOT_POOL_ACROSS * SLOT_TILE) as usize;
+    for ty in 0..tiles {
+        for tx in 0..tiles {
+            let split: Vec<([u8; 4], u8)> = (0..SLOT_TILE * SLOT_TILE)
+                .map(|n| {
+                    let t = pack_slot(&texels[((ty * SLOT_TILE + n / SLOT_TILE) * size + tx * SLOT_TILE + n % SLOT_TILE) as usize], keep);
+                    let (mut lamps, mut n, mut moon) = ([0u8; 4], 0, 0u8);
+                    for b in t.into_iter().filter(|&b| b != 0) {
+                        if (b & 0x7f) > 64 {
+                            moon = b;
+                        } else {
+                            lamps[n] = b;
+                            n += 1;
+                        }
+                    }
+                    (lamps, moon)
+                })
+                .collect();
+            let lamps = split.iter().map(|(l, _)| l.iter().filter(|&&b| b != 0).count()).max().unwrap_or(0);
+            let moon = split.iter().any(|(_, m)| *m != 0);
+            let pieces = [(match lamps { 0 => 0, 1 => 1, 2 => 2, _ => 4 }, 0usize), (u8::from(moon), 1)];
+            for (wide, which) in pieces {
+                if wide == 0 {
+                    continue;
+                }
+                let (cell, channel) = match (wide, open[wide as usize % 3]) {
+                    (1 | 2, Some((c, ch))) if ch + wide <= 4 => (c, ch),
+                    _ => {
+                        cells += 1;
+                        (cells - 1, 0)
+                    }
+                };
+                if wide < 4 {
+                    open[wide as usize % 3] = if channel + wide < 4 { Some((cell, channel + wide)) } else { None };
+                }
+                let (row, col) = (cell / SLOT_POOL_ACROSS, cell % SLOT_POOL_ACROSS);
+                let need = ((row + 1) * SLOT_TILE) as usize * pool_width * 4;
+                if pool.len() < need {
+                    pool.resize(need, 0);
+                }
+                for (n, (l, m)) in split.iter().enumerate() {
+                    let (r, c) = (n as u32 / SLOT_TILE, n as u32 % SLOT_TILE);
+                    let at = (((row * SLOT_TILE + r) as usize * pool_width) + (col * SLOT_TILE + c) as usize) * 4 + channel as usize;
+                    if which == 0 {
+                        pool[at..at + wide as usize].copy_from_slice(&l[..wide as usize]);
+                    } else {
+                        pool[at] = *m;
+                    }
+                }
+                let at = ((ty * 2 * tiles + 2 * tx + which as u32) * 4) as usize;
+                grid[at..at + 2].copy_from_slice(&((cell + 1) as u16).to_le_bytes());
+                grid[at + 2] = channel;
+                grid[at + 3] = wide;
+            }
+        }
+    }
+    (grid, pool)
+}
+
 fn rgb9e5(rgb: [f32; 3]) -> u32 {
     const MANTISSA: i32 = 9;
     const BIAS: i32 = 15;
@@ -912,6 +998,7 @@ pub(crate) fn build(
             bounce_rays: b.bounce_rays,
             second_bounce_rays: b.second_bounce_rays,
             page_size: b.page_size.max(64),
+            stream_pages: b.stream_pages,
             ..Default::default()
         };
         // moonShadows 3: the moon's light and still geometry's shadow of it baked too, in a slot where it is the brightest.
@@ -935,6 +1022,9 @@ pub(crate) fn build(
     let mut pages = baked.as_mut().map_or_else(Vec::new, |b| std::mem::take(&mut b.pages));
     let mut slot_pages = baked.as_mut().map_or_else(Vec::new, |b| std::mem::take(&mut b.slots));
     let page_size = baked.as_ref().map_or(0, |b| b.page_size);
+    // A bake past the atlas (`bake::Settings::stream_pages`): its pages streamed into the atlas's slots (`page_stream`).
+    let mut page_streamer: Option<crate::page_stream::PageStreamer> = None;
+    let page_bounds = baked.as_ref().map(|b| b.page_bounds.clone()).unwrap_or_default();
     materials.lightmap = (!pages.is_empty()).then(|| {
         let (size, count) = (page_size, pages.len() as u32);
         let across = count.min(4);
@@ -943,6 +1033,47 @@ pub(crate) fn build(
         // BC6H where the GPU takes block-compressed textures: a byte a texel against Rgb9e5's four (a street's atlas
         // was ~1 GB of its ~3 GB), as games keep their light maps; its error on light is a few percent at most.
         let bc6h = BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed) && size % 4 == 0;
+        if count > crate::bake::MAX_PAGES {
+            let keep = 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize;
+            let mut slot_pages = std::mem::take(&mut slot_pages);
+            slot_pages.resize(pages.len(), vec![[0u8; 2 * crate::bake::MAX_SLOTS]; (size * size) as usize]);
+            let list: Vec<crate::page_stream::Page> = std::mem::take(&mut pages)
+                .into_iter()
+                .zip(slot_pages)
+                .enumerate()
+                .map(|(k, (texels, slots))| {
+                    let light = if bc6h { bc6h_atlas(vec![texels], size, 1, 1) } else { texels.iter().flat_map(|t| rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]).to_le_bytes()).collect() };
+                    let (grid, pool) = pack_page_slots(&slots, size, keep);
+                    let bounds = page_bounds.get(k).copied().unwrap_or([f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
+                    crate::page_stream::Page { light, grid, pool, bounds, instances: Vec::new() }
+                })
+                .collect();
+            tracing::info!(pages = list.len(), slots = crate::bake::MAX_PAGES, "the bake's pages streamed into the atlas, those nearest the cameras");
+            let (mut streamer, atlas, pool, grid) = crate::page_stream::PageStreamer::new(list, size, bc6h);
+            let moon_map = baked.as_ref().and_then(|b| b.moon.as_ref());
+            let mut lamps: Vec<bevy::math::Vec4> = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
+            lamps.resize(3 * crate::bake::SLOT_LAMPS, bevy::math::Vec4::ZERO);
+            lamps.extend(crate::render::moon_entry(scene.sun.as_ref(), options.grade.night.moon_shadows == 3));
+            lamps.extend(crate::render::moon_map_entry(moon_map));
+            let moon = moon_map.map(|m| {
+                let texels: Vec<u8> = m.depth.iter().flat_map(|&d| [half::f16::from_f32(d.floor()), half::f16::from_f32(d - d.floor())]).flat_map(|h| h.to_le_bytes()).collect();
+                let mut image = Image::new(Extent3d { width: m.size, height: m.size, depth_or_array_layers: 1 }, TextureDimension::D2, texels, TextureFormat::Rg16Float, RenderAssetUsages::RENDER_WORLD);
+                image.sampler = ImageSampler::nearest();
+                image
+            });
+            let mut pieces = Vec::new();
+            let piece = crate::look::Memory::bytes(options.memory.upload_piece_megabytes);
+            let (atlas, pool, grid) = (deferred(atlas, &mut pieces, 0, piece), deferred(pool, &mut pieces, 1, piece), deferred(grid, &mut pieces, 2, piece));
+            let moon = moon.map(|m| deferred(m, &mut pieces, 3, piece));
+            let mut images = world.resource_mut::<Assets<Image>>();
+            let handles = [images.add(atlas), images.add(pool), images.add(grid)];
+            let moon = moon.map(|m| images.add(m));
+            uploads.extend(pieces.into_iter().map(|(at, texels, row_bytes, rows)| Upload { image: if at == 3 { moon.clone().unwrap_or_default() } else { handles[at].clone() }, texels, row_bytes, rows }));
+            let [atlas, slots, more_slots] = handles;
+            (streamer.atlas, streamer.pool, streamer.grid) = (atlas.clone(), slots.clone(), more_slots.clone());
+            page_streamer = Some(streamer);
+            return crate::render::Lightmap { atlas, slots, more_slots, across: crate::page_stream::ACROSS, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None, moon };
+        }
         let packed = if bc6h { bc6h_atlas(std::mem::take(&mut pages), size, across, down) } else {
             let mut packed = vec![0u8; (width * down * size * 4) as usize];
             // Each page let go once packed, so the bake is never held twice over.
@@ -975,20 +1106,7 @@ pub(crate) fn build(
         // memory: a street's 16k-square atlas is 1 GB of it. The moon's share is soft, so its byte holds it in 126
         // steps: low seven bits 65 to 127, then the same with the top bit set.
         let keep = 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize;
-        let pack = |t: &[u8; 2 * crate::bake::MAX_SLOTS]| -> [u8; 4] {
-            let mut out = [0u8; 4];
-            for slot in 0..crate::bake::MAX_SLOTS {
-                if 2 * slot < keep {
-                    out[slot] = if t[2 * slot] as usize == crate::bake::MOON_SLOT {
-                        let step = (t[2 * slot + 1] as u32 * 125 + 127) / 255;
-                        if step < 63 { 65 + step as u8 } else { 0x80 | (2 + step as u8) }
-                    } else {
-                        (t[2 * slot] & 0x7f) | if t[2 * slot + 1] >= 128 { 0x80 } else { 0 }
-                    };
-                }
-            }
-            out
-        };
+        let pack = |t: &[u8; 2 * crate::bake::MAX_SLOTS]| pack_slot(t, keep);
         // Only the tiles some lamp or the moon reaches go to the GPU, each as narrow as it needs: a tile's lamps (the
         // most a texel there has: 1, 2 or 4 bytes) and its moon share (a byte) are each a "piece" in some channels of
         // a SLOT_TILE-square cell of one rgba8 pool, four one-byte pieces or two two-byte pieces sharing a cell (most
@@ -1123,10 +1241,20 @@ pub(crate) fn build(
     let caster_corners = |vertices: &mut dyn Iterator<Item = &Vertex>| -> Vec<[f32; 5]> { vertices.map(|v| [v.position[0], v.position[1], v.position[2], v.uv[0], v.uv[1]]).collect() };
     // A baked instance's tag: its page and its texels' corner there (see `render::BAKED_TAG`).
     let page_size = baked.as_ref().map_or(1, |b| b.page_size) as f32;
-    let tag = |slot: &crate::bake::Slot| {
+    // Its tag but for the page bits; streamed (`page_stream`), its page's slot now (or lit live while out).
+    let rest = |slot: &crate::bake::Slot| {
         let (x, y) = ((slot.rect[0] * page_size).round() as u32, (slot.rect[1] * page_size).round() as u32);
         let exponent = (i32::from(slot.scale_exponent) + 4).clamp(0, 7) as u32;
-        bevy::mesh::MeshTag::new(crate::render::BAKED_TAG | slot.page | x << 4 | y << 16 | exponent << 28)
+        x << 4 | y << 16 | exponent << 28
+    };
+    let mut tag = |e: &mut EntityWorldMut, slot: &crate::bake::Slot| match page_streamer.as_mut() {
+        Some(streamer) => {
+            streamer.pages[slot.page as usize].instances.push((e.id(), rest(slot)));
+            e.insert(bevy::mesh::MeshTag::new(streamer.tag(slot.page as usize, rest(slot))));
+        }
+        None => {
+            e.insert(bevy::mesh::MeshTag::new(crate::render::BAKED_TAG | slot.page | rest(slot)));
+        }
     };
     // A layout's uv (in [0, 1]) as texels from the instance's corner (every instance of a mesh is as many texels).
     let in_texels = |uvs: &[[f32; 2]], slot: &crate::bake::Slot| -> Vec<[f32; 2]> {
@@ -1255,7 +1383,7 @@ pub(crate) fn build(
                 e.insert((NotShadowCaster, NoCpuCulling));
             }
             if let Some(slot) = &slot {
-                e.insert(tag(slot));
+                tag(&mut e, slot);
             }
         }
     }
@@ -1308,7 +1436,7 @@ pub(crate) fn build(
                 e.insert((NotShadowCaster, NoCpuCulling));
             }
             if let (Some(slot), Some(_)) = (slot, &shared_lit[p.mesh]) {
-                e.insert(tag(slot));
+                tag(&mut e, slot);
             }
         }
         if let Some((group, level)) = p.lod {
@@ -1515,7 +1643,7 @@ pub(crate) fn build(
         }
         cells
     });
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream, geometry, cells }
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), still, uploads, staged, stream, geometry, cells, pages: page_streamer }
 }
 
 #[cfg(test)]
