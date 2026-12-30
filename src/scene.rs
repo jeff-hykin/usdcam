@@ -2019,7 +2019,7 @@ pub(crate) enum Portion<'a> {
 
 /// A large map's regions: its prims whose payload is unloaded under a loaded parent, found with every payload left
 /// unloaded (a stage of none is read whole).
-pub(crate) fn regions(path: &str) -> Result<Vec<String>, String> {
+pub fn regions(path: &str) -> Result<Vec<String>, String> {
     let stage = usd::Stage::builder()
         .schema_registry(openusd_schemas::schema_registry())
         .load(usd::InitialLoadSet::LoadNone)
