@@ -81,6 +81,9 @@ pub struct Look {
     /// Draws built on the GPU (Bevy's indirect draws, with GPU culling) rather than batched on the CPU. Off: building
     /// them remade ~1500 GPU buffers a frame (NVIDIA on Linux: 56 -> 67 fps a camera with it off; M5 Max 131 -> 145).
     pub indirect_drawing: bool,
+    /// Depth of field: a lens focused at a distance, what is nearer or farther blurred (None: all sharp, as a
+    /// pinhole). Its distance can follow the scene frame to frame (`Camera::set_focus`).
+    pub focus: Option<Focus>,
     /// How the light bake (`bake`, with the stage's `dimos:look:bake`) is made: more rays and bounces bake smoother,
     /// fuller light and take longer.
     pub bake: Bake,
@@ -106,6 +109,7 @@ impl Default for Look {
             draw_distance: 0.0,
             cell_size: 64.0,
             indirect_drawing: false,
+            focus: None,
             bake: Bake::default(),
         }
     }
@@ -179,6 +183,27 @@ impl Default for Memory {
 impl Memory {
     pub(crate) fn bytes(megabytes: f32) -> usize {
         (megabytes.max(0.0) as f64 * (1u64 << 20) as f64) as usize
+    }
+}
+
+/// A real lens's depth of field (`Look::focus`): a thin lens of the camera's focal length on a sensor `sensor_height`
+/// tall, opened to `f_stops`, focused at `distance`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Focus {
+    /// Meters to what is in focus.
+    pub distance: f32,
+    /// The aperture: smaller blurs more.
+    pub f_stops: f32,
+    /// The sensor's height, meters (a phone's ~5 mm; Super 35's 18.66 mm).
+    pub sensor_height: f32,
+    /// The largest blur, pixels across (a limit on the work a pixel does).
+    pub max_blur_pixels: f32,
+}
+
+impl Default for Focus {
+    fn default() -> Self {
+        Focus { distance: 5.0, f_stops: 2.8, sensor_height: 0.01866, max_blur_pixels: 24.0 }
     }
 }
 
@@ -263,6 +288,7 @@ impl Look {
             indirect_drawing: self.indirect_drawing,
             bake: self.bake,
             remap: None,
+            focus: self.focus,
         }
     }
 }

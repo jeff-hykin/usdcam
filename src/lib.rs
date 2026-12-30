@@ -44,6 +44,7 @@ mod cells;
 mod page_stream;
 mod occluders;
 mod gpu_bake;
+mod depth_out;
 mod geometry_stream;
 mod still_shadow;
 pub mod splat;
@@ -264,6 +265,12 @@ impl<'s> Camera<'s> {
     /// The frame the last `render_into` started (false when none is outstanding).
     pub fn flush_into(&mut self, rgb: &mut Vec<u8>) -> Result<bool, String> {
         self.renderer.flush_into(rgb)
+    }
+
+    /// Depth of field's focus moved to `meters` from the next frame, as a lens focusing (`Look::focus`; nothing
+    /// without it).
+    pub fn set_focus(&mut self, meters: f32) {
+        self.renderer.set_focus(meters);
     }
 
     pub fn render_depth(&mut self, pose: &Pose) -> Result<Depth, String> {

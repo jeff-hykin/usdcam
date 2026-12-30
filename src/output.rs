@@ -40,10 +40,14 @@ struct ToneUniform {
     night: [[f32; 4]; 3],
     /// x: 1 when each shown pixel reads the drawn light through the remap (a lens's distortion).
     remap: [f32; 4],
+    /// Depth of field (`Focus`): the distance in focus (meters), the blur circle's scale (pixels: its diameter is
+    /// this times |d - focus| / d), its largest diameter (pixels), 1 when on.
+    focus: [f32; 4],
 }
 
 const TONE: &str = r#"
-struct Tone { egamut: mat3x3<f32>, range: vec4<f32>, grade: vec4<f32>, night: array<vec4<f32>, 3>, remap: vec4<f32> };
+struct Tone { egamut: mat3x3<f32>, range: vec4<f32>, grade: vec4<f32>, night: array<vec4<f32>, 3>, remap: vec4<f32>, focus: vec4<f32> };
+@group(0) @binding(5) var depth: texture_2d<f32>;
 @group(0) @binding(4) var remap: texture_2d<f32>;
 @group(0) @binding(0) var light: texture_2d<f32>;
 @group(0) @binding(1) var lut: texture_3d<f32>;
@@ -88,17 +92,54 @@ fn night(shown: vec3<f32>, p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
-// The drawn light a shown pixel sees: its own texel, or through a distorted lens the drawn pinhole's light at the remap's point (bilinear).
-fn drawn(p: vec2<f32>) -> vec3<f32> {
-    if (tone.remap.x < 0.5) { return textureLoad(light, vec2<i32>(p), 0).rgb; }
+// The drawn light at a point of the drawn pinhole's pixels (bilinear).
+fn light_at(at: vec2<f32>) -> vec3<f32> {
     let limit = vec2<i32>(textureDimensions(light)) - vec2<i32>(1);
-    let at = textureLoad(remap, vec2<i32>(p), 0).xy;
     let low = clamp(vec2<i32>(floor(at)), vec2<i32>(0), limit);
     let high = min(low + vec2<i32>(1), limit);
     let f = clamp(at - floor(at), vec2<f32>(0.0), vec2<f32>(1.0));
     let top = mix(textureLoad(light, low, 0).rgb, textureLoad(light, vec2<i32>(high.x, low.y), 0).rgb, f.x);
     let bottom = mix(textureLoad(light, vec2<i32>(low.x, high.y), 0).rgb, textureLoad(light, high, 0).rgb, f.x);
     return mix(top, bottom, f.y);
+}
+
+// A drawn point's blur circle's diameter in pixels (thin lens): 0 in focus, larger nearer and farther; nothing drawn
+// (depth 0) is as far as can be.
+fn blur_at(at: vec2<f32>) -> f32 {
+    let limit = vec2<i32>(textureDimensions(depth)) - vec2<i32>(1);
+    let d = textureLoad(depth, clamp(vec2<i32>(at), vec2<i32>(0), limit), 0).r;
+    let ratio = select(1.0, abs(d - tone.focus.x) / d, d > 0.0);
+    return min(tone.focus.y * ratio, tone.focus.z);
+}
+
+// Depth of field at a drawn point: its neighbors within its blur circle, each counted where its own circle reaches
+// this far (so what is sharp in front stays sharp, and a blurred background does not bleed over it).
+fn focused(at: vec2<f32>) -> vec3<f32> {
+    let own = blur_at(at);
+    if (own < 0.5) { return light_at(at); }
+    var sum = vec3<f32>(0.0);
+    var weight = 0.0;
+    let taps = 32;
+    for (var k = 0; k < taps; k++) {
+        let r = sqrt((f32(k) + 0.5) / f32(taps)) * 0.5 * own;
+        let a = f32(k) * 2.39996323;
+        let q = at + r * vec2<f32>(cos(a), sin(a));
+        let reach = 0.5 * blur_at(q);
+        let w = select(0.0, 1.0, reach >= r || k == 0);
+        sum += w * light_at(q);
+        weight += w;
+    }
+    return sum / max(weight, 1.0);
+}
+
+// The drawn light a shown pixel sees: its own texel, or through a distorted lens the drawn pinhole's light at the
+// remap's point; with depth of field, blurred by how far it is from the focus.
+fn drawn(p: vec2<f32>) -> vec3<f32> {
+    // Pixel coordinates count from a pixel's center, as the remap's points do.
+    var at = p - vec2<f32>(0.5);
+    if (tone.remap.x >= 0.5) { at = textureLoad(remap, vec2<i32>(p), 0).xy; } else if (tone.focus.w < 0.5) { return textureLoad(light, vec2<i32>(p), 0).rgb; }
+    if (tone.focus.w >= 0.5) { return focused(at); }
+    return light_at(at);
 }
 
 @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
@@ -188,6 +229,18 @@ pub(crate) fn curve(tone_map: Option<&str>) -> f32 {
 }
 
 /// A value in [0, 65504] (half's largest) as IEEE half-float bits.
+/// Depth of field's uniform (`ToneUniform::focus`) from `Options::focus` and the drawn lens: a thin lens of the focal
+/// length the pinhole's has on a sensor `sensor_height` tall, so a point at d blurs to a circle
+/// f² / (N (s - f)) |d - s| / d across on the sensor (s the focus), in the drawn image's pixels.
+fn focus_uniform(options: &Options) -> [f32; 4] {
+    let Some(focus) = &options.focus else { return [0.0; 4] };
+    let pixels_per_meter = options.lens.height as f32 / focus.sensor_height.max(1e-6);
+    let f = options.lens.fy / pixels_per_meter;
+    let s = focus.distance.max(f * 1.01);
+    let scale = f * f / (focus.f_stops.max(0.1) * (s - f)) * pixels_per_meter;
+    [s, scale, focus.max_blur_pixels.max(0.0), 1.0]
+}
+
 fn half(value: f32) -> u16 {
     half::f16::from_f32(value.clamp(0.0, 65504.0)).to_bits()
 }
@@ -232,7 +285,13 @@ fn fullscreen(
 }
 
 /// One camera's output: the target Bevy draws its light into, and everything from there to the bytes handed back.
+/// The drawn pinhole's depth in meters along the optical axis (`depth_out` writes it), for depth of field.
+struct Depth {
+    drawn: wgpu::Texture,
+}
+
 pub(crate) struct Output {
+    depth: Option<Depth>,
     /// Bevy's target: the drawn pinhole's linear light.
     pub light: wgpu::Texture,
     tone: ToneUniform,
@@ -253,6 +312,19 @@ pub(crate) struct Output {
 }
 
 impl Output {
+    /// Depth of field's focus moved to `meters` (from the next frame).
+    pub(crate) fn set_focus(&mut self, queue: &wgpu::Queue, meters: f32) {
+        if self.tone.focus[3] > 0.0 {
+            self.tone.focus[0] = meters.max(1e-3);
+            queue.write_buffer(&self.tone_buffer, 0, bytemuck::bytes_of(&self.tone));
+        }
+    }
+
+    /// The texture a camera's `depth_out` pass writes (the drawn pinhole's size), with depth of field.
+    pub(crate) fn depth_target(&self) -> Option<wgpu::TextureView> {
+        self.depth.as_ref().map(|d| d.drawn.create_view(&Default::default()))
+    }
+
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, agx: &Agx, options: &Options) -> Result<Output, String> {
         let drawn = (options.lens.width, options.lens.height);
         let size = options.remap.as_ref().map_or(drawn, |r| r.size());
@@ -309,6 +381,7 @@ impl Output {
                 [g.grain, 0.0, 0.0, 0.0],
             ],
             remap: [if options.remap.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            focus: focus_uniform(options),
         };
         let tone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tone"),
@@ -334,6 +407,7 @@ impl Output {
                     count: None,
                 },
                 texture_entry(4, unfiltered, wgpu::TextureViewDimension::D2),
+                texture_entry(5, unfiltered, wgpu::TextureViewDimension::D2),
             ],
         });
         let tone_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tone"), source: wgpu::ShaderSource::Wgsl(TONE.into()) });
@@ -435,8 +509,37 @@ impl Output {
                 })
             })
             .collect();
+        // For depth of field (`Focus`).
+        let depth = options.focus.is_some().then(|| Depth {
+            drawn: device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("depth drawn"),
+                size: wgpu::Extent3d { width: drawn.0, height: drawn.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }),
+        });
         let light_view = light.create_view(&Default::default());
         let lut_view = lut.create_view(&Default::default());
+        // The drawn depth for depth of field, or a stand-in.
+        let depth_view = match &depth {
+            Some(d) => d.drawn.create_view(&Default::default()),
+            None => device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("no depth"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default()),
+        };
         let tone_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tone"),
             layout: &tone_layout,
@@ -446,9 +549,11 @@ impl Output {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&lut_sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: tone_buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&remap_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&depth_view) },
             ],
         });
         Ok(Output {
+            depth,
             light,
             tone,
             tone_buffer,

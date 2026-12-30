@@ -100,6 +100,8 @@ pub struct Options {
     pub lod_hysteresis: f32,
     /// A distorted lens: the image handed back is resampled on the GPU from `lens` (the larger pinhole drawn) through this.
     pub remap: Option<std::sync::Arc<crate::lens::Remap>>,
+    /// Depth of field (`look::Focus`): what is nearer or farther than its distance blurs, as through a real lens.
+    pub focus: Option<crate::look::Focus>,
 }
 
 /// The image a renderer hands back.
@@ -641,6 +643,7 @@ fn headless(memory: &crate::look::Memory) -> Result<SubApps, String> {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }
     bevy::asset::embedded_asset!(app, "shaders/baked_ao.wesl");
+    app.add_plugins(crate::depth_out::DepthOutPlugin);
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusion>>::default());
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, StillOcclusion>>::default());
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>::default());
@@ -720,8 +723,15 @@ impl Engine {
             },
         );
         let clear = self.built.clear;
+        // Depth of field: Bevy's depth buffer in meters after its main pass (`depth_out`).
+        let depth = output.depth_target();
+        let camera3d = if depth.is_some() {
+            Camera3d { depth_texture_usages: (wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).into(), ..default() }
+        } else {
+            Camera3d::default()
+        };
         let mut camera = world.spawn((
-            Camera3d::default(),
+            camera3d,
             RenderTarget::TextureView(handle),
             RenderLayers::from_layers(&[0, crate::world::STILL_LAYER]),
             Projection::custom(PinholeProjection { lens: options.lens, near: options.near }),
@@ -746,6 +756,9 @@ impl Engine {
         // and slower on an M5 Max too (131 vs 145 fps a camera).
         if !options.indirect_drawing {
             camera.insert(bevy::render::view::NoIndirectDrawing);
+        }
+        if let Some(view) = depth {
+            camera.insert(crate::depth_out::DepthTarget { view, near: options.near });
         }
         let occlusion = options.grade.occlusion;
         if occlusion.on() {
@@ -1619,6 +1632,13 @@ impl Renderer {
     /// The stage's splats' depth along the optical axis per pixel of `lens` from `eye` (None when it has none): see `Engine::splat_depth`.
     pub fn splat_depth(&mut self, lens: crate::lens::Pinhole, near: f32, eye: Vec3, optical: Mat3) -> Result<Option<Vec<f32>>, String> {
         locked(&self.engine).splat_depth(lens, near, eye, optical)
+    }
+
+    /// Depth of field's focus moved to `meters` from the next frame (a lens focusing); nothing without
+    /// `Options::focus`.
+    pub fn set_focus(&mut self, meters: f32) {
+        let queue = locked(&self.engine).queue.clone();
+        self.output.set_focus(&queue, meters);
     }
 
     /// The image handed back, width and height.

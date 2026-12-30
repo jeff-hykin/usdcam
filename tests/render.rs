@@ -222,3 +222,29 @@ fn two_prims_sharing_a_mesh_and_material_keep_their_own_ids() {
     assert!((depth[first] - 5.85).abs() < 0.05, "depth {}", depth[first]);
     assert!((depth[second] - 5.85).abs() < 0.05, "depth {}", depth[second]);
 }
+
+#[test]
+fn a_lens_focused_elsewhere_blurs_and_focused_on_it_does_not() {
+    let stage = fixture();
+    let lens = Lens::from_fovy(160, 120, 50.0);
+    let pose = Pose::look_at([0.0, -6.0, 0.5], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0]);
+    let sharp = Camera::new(&stage, lens.clone(), Look::default()).unwrap().render(&pose).unwrap();
+    let with = |distance: f32, f_stops: f32| {
+        let look = Look { focus: Some(usdcam::look::Focus { distance, f_stops, sensor_height: 0.024, max_blur_pixels: 16.0 }), ..Look::default() };
+        Camera::new(&stage, lens.clone(), look).unwrap().render(&pose).unwrap()
+    };
+    let differ = |a: &usdcam::Rgb, b: &usdcam::Rgb| a.data.iter().zip(&b.data).map(|(x, y)| (*x as f32 - *y as f32).abs()).sum::<f32>() / a.data.len() as f32;
+    // The box's front is 5.5 m off: focused there with a small aperture, as sharp as a pinhole; focused at 0.5 m wide open, blurred.
+    let focused = differ(&sharp, &with(5.5, 16.0));
+    let blurred = differ(&sharp, &with(0.5, 0.2));
+    assert!(focused < 0.5, "focused on it: {focused}");
+    assert!(blurred > 2.0, "focused elsewhere: {blurred}");
+    // Moving the focus changes the next frame.
+    let look = Look { focus: Some(usdcam::look::Focus { distance: 0.5, f_stops: 0.2, sensor_height: 0.024, max_blur_pixels: 16.0 }), ..Look::default() };
+    let mut camera = Camera::new(&stage, lens.clone(), look).unwrap();
+    camera.render(&pose).unwrap();
+    camera.set_focus(5.5);
+    camera.render(&pose).unwrap();
+    let refocused = camera.render(&pose).unwrap();
+    assert!(differ(&sharp, &refocused) < blurred / 2.0, "refocused");
+}
