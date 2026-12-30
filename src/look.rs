@@ -89,7 +89,8 @@ pub struct Look {
     pub reflections: Option<Reflections>,
     /// A fisheye too wide for one pinhole is drawn as cube faces at this times its focal length: a face has the
     /// lens's detail at its middle and up to twice it across at its edges, so below 1 it draws fewer pixels (0.8: 36%
-    /// fewer) for a little less detail at the faces' middles.
+    /// fewer, about 2 dB less PSNR; the default) for a little less detail at the faces' middles; 1 draws them at the
+    /// lens's own focal length.
     pub fisheye_face_scale: f32,
     /// How the light bake (`bake`, with the stage's `dimos:look:bake`) is made: more rays and bounces bake smoother,
     /// fuller light and take longer.
@@ -118,7 +119,7 @@ impl Default for Look {
             indirect_drawing: false,
             focus: None,
             reflections: None,
-            fisheye_face_scale: 1.0,
+            fisheye_face_scale: 0.8,
             bake: Bake::default(),
         }
     }
