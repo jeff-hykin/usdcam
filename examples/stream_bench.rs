@@ -49,6 +49,10 @@ fn main() -> Result<(), String> {
     if std::env::var("PINHOLE").is_ok_and(|v| !v.is_empty()) {
         lens.distortion.clear();
     }
+    // LENS: the lens as JSON (`{"width":1920,...,"distortion":[...],"model":"equidistant"}`), in place of sim_live's.
+    if let Ok(json) = std::env::var("LENS") {
+        lens = serde_json::from_str(&json).map_err(|e| format!("LENS: {e}"))?;
+    }
     let agx = Agx::builtin();
     let first = Camera::with_agx(&stage, lens.clone(), look.clone(), &agx)?;
     let mut all = vec![];
