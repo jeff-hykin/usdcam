@@ -250,7 +250,7 @@ fn a_lens_focused_elsewhere_blurs_and_focused_on_it_does_not() {
 }
 
 #[test]
-fn a_wide_fisheyes_depth_is_distance_along_the_axis() {
+fn a_wide_fisheyes_depth_is_distance_along_each_ray() {
     let stage = fixture();
     // 640 across at a 170 px focal length: about 215 degrees, drawn as cube faces.
     let lens = Lens { pinhole: usdcam::Pinhole { width: 640, height: 480, fx: 170.0, fy: 170.0, cx: 320.0, cy: 240.0 }, distortion: vec![0.0; 4], model: usdcam::DistortionModel::Fisheye };
@@ -260,6 +260,9 @@ fn a_wide_fisheyes_depth_is_distance_along_the_axis() {
     // The box's front face is at y = -0.5, 5.5 m from the eye, straight ahead.
     let middle = depth.meters[(240 * 640 + 320) as usize];
     assert!((middle - 5.5).abs() < 0.02, "depth {middle}");
+    // Over 120 degrees off the axis (the bottom left corner, looking down and back) the ground still has a depth.
+    let side = depth.meters[(470 * 640 + 5) as usize];
+    assert!(side > 0.0, "side depth {side}");
     // The color image is drawn too, with no black edge where the lens sees the stage.
     let image = camera.render(&pose).unwrap();
     assert_eq!((image.width, image.height), (640, 480));

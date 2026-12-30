@@ -131,7 +131,8 @@ impl Rgb {
     }
 }
 
-/// Per pixel (rows top down) the distance along the optical axis in meters (0 where nothing is), and the body id of what is there (0 for the stage's own gprims).
+/// Per pixel (rows top down) the distance in meters (0 where nothing is): along the optical axis, or for a fisheye
+/// lens along the pixel's own ray (which still holds past 90 degrees, where the axis distance is 0 or less); and the body id of what is there (0 for the stage's own gprims).
 pub struct Depth {
     pub width: u32,
     pub height: u32,
@@ -301,6 +302,9 @@ impl<'s> Camera<'s> {
                 }
             }
         }
+        if self.lens.model == DistortionModel::Fisheye {
+            ray_distance(&mut meters, drawn);
+        }
         let p = self.lens.pinhole;
         let (meters, bodies) = match &self.remap {
             Some(remap) => (remap.nearest(&meters), remap.nearest(&bodies)),
@@ -316,8 +320,8 @@ impl<'s> Camera<'s> {
 }
 
 impl Camera<'_> {
-    /// `render_depth` for a wide fisheye: each face's depth (and splats'), turned to distance along the camera's own
-    /// axis, into the atlas, then through the lens.
+    /// `render_depth` for a wide fisheye: each face's depth (and splats'), turned to distance along each pixel's ray,
+    /// into the atlas, then through the lens.
     fn render_depth_faces(&mut self, pose: &Pose) -> Result<Depth, String> {
         let Some(remap) = self.remap.clone() else { return Err("no remap".into()) };
         let (aw, ah) = (remap.source.width as usize, remap.source.height as usize);
@@ -344,7 +348,7 @@ impl Camera<'_> {
                     let local = glam::Vec3::new((u as f32 - p.cx) / p.fx * z, (v as f32 - p.cy) / p.fy * z, z);
                     let at = (face.origin.1 as usize + v) * aw + face.origin.0 as usize + u;
                     if at < meters.len() {
-                        meters[at] = if z > 0.0 { (face.rotation * local).z.max(0.0) } else { 0.0 };
+                        meters[at] = if z > 0.0 { local.length() } else { 0.0 };
                         bodies[at] = b[i];
                     }
                 }
@@ -405,5 +409,13 @@ impl<'s> Rig<'s> {
         };
         self.collect(&last, images)?;
         Ok(true)
+    }
+}
+
+/// A pinhole's depth along its axis turned to distance along each pixel's ray.
+fn ray_distance(meters: &mut [f32], p: Pinhole) {
+    for (i, m) in meters.iter_mut().enumerate() {
+        let (x, y) = (((i % p.width as usize) as f32 - p.cx) / p.fx, ((i / p.width as usize) as f32 - p.cy) / p.fy);
+        *m *= (x * x + y * y + 1.0).sqrt();
     }
 }
