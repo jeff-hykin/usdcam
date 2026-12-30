@@ -74,7 +74,7 @@ fn triangles_of_a_pole(scene: &Scene) -> usize {
 /// The fixture cooked into cells (its index and the scene of each piece).
 fn cook(path: &str) -> usdcam::cache::RegionIndex {
     private_cache();
-    usdcam::cache::cook(path, &|_| None, "", true, 1.0, &Style::default(), 10.0).unwrap()
+    usdcam::cache::cook(path, &|_| None, "", true, 1.0, &Style::default(), &usdcam::look::Partition { grid_cell: 10.0, ..Default::default() }).unwrap()
 }
 
 /// Each gprim's object id over the base and the cells read in `order` (an index into the index's cells).
@@ -92,7 +92,7 @@ fn ids_over(index: &usdcam::cache::RegionIndex, order: impl Iterator<Item = usiz
 #[test]
 fn a_cooked_index_reads_back_as_it_was_written() {
     let index = cook(WORLD);
-    let file = usdcam::cache::index_file(WORLD, "", true, 1.0, &Style::default(), 10.0).unwrap();
+    let file = usdcam::cache::index_file(WORLD, "", true, 1.0, &Style::default(), &usdcam::look::Partition { grid_cell: 10.0, ..Default::default() }).unwrap();
     let back = usdcam::cache::read_index(&file).expect("the index is on disk");
     assert_eq!(serde_json::to_string(&back).unwrap(), serde_json::to_string(&index).unwrap());
     // Cooked again with nothing changed, the same index.
@@ -281,4 +281,34 @@ fn a_depth_image_waits_for_the_cells_in_range_of_its_pose() {
         let prim = s.prim(object).unwrap();
         assert!(prim == "/World/Road" || near.iter().any(|k| prim.starts_with(k.as_str())), "{prim}");
     }
+}
+
+/// RGB pixels' mean absolute difference, per channel.
+fn mean_difference(a: &[u8], b: &[u8]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs()).sum::<f64>() / a.len() as f64
+}
+
+#[test]
+fn far_away_the_cells_proxies_draw_the_blocks_as_the_whole_map_does() {
+    private_cache();
+    let whole = usdcam::Stage::open(WORLD, &usdcam::Look::default(), &Style::default()).unwrap();
+    let with = streaming(1.0);
+    let mut without = streaming(1.0);
+    without.partition.as_mut().unwrap().proxies = false;
+    let (proxied, bare) = (usdcam::Stage::open(WORLD, &with, &Style::default()).unwrap(), usdcam::Stage::open(WORLD, &without, &Style::default()).unwrap());
+    let lens = usdcam::Lens::from_fovy(160, 120, 60.0);
+    let far = usdcam::Pose::look_at([-45.0, -45.0, 40.0], [20.0, 20.0, 0.0], [0.0, 0.0, 1.0]);
+    let merged = usdcam::Camera::new(&whole, lens.clone(), usdcam::Look::default()).unwrap().render(&far).unwrap();
+    let mut camera = usdcam::Camera::new(&proxied, lens.clone(), with).unwrap();
+    let proxies = camera.render(&far).unwrap();
+    assert!(camera.loaded_cells().is_empty(), "every cell is past the loading range");
+    let base = usdcam::Camera::new(&bare, lens, without).unwrap().render(&far).unwrap();
+    // The blocks: where the base alone is not what the whole map draws.
+    let blocks: Vec<usize> = (0..merged.data.len() / 3).filter(|&i| (0..3).any(|c| merged.data[3 * i + c].abs_diff(base.data[3 * i + c]) > 24)).collect();
+    assert!(blocks.len() > 100, "{} pixels of blocks", blocks.len());
+    let shown = blocks.iter().filter(|&&i| (0..3).all(|c| merged.data[3 * i + c].abs_diff(proxies.data[3 * i + c]) <= 24)).count();
+    let (to_proxies, to_base) = (mean_difference(&merged.data, &proxies.data), mean_difference(&merged.data, &base.data));
+    eprintln!("blocks {} shown by proxies {shown}; mean difference from the whole map: proxies {to_proxies:.2}, base {to_base:.2}", blocks.len());
+    assert!(shown * 4 > blocks.len() * 3, "{shown} of {} block pixels drawn as the whole map", blocks.len());
+    assert!(to_proxies < to_base / 3.0, "proxies {to_proxies:.2}, base {to_base:.2}");
 }

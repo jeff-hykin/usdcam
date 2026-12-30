@@ -762,6 +762,11 @@ impl Engine {
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
         let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new() };
         engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
+        if let (Some(partition), Some((settings, _))) = (engine.partition.as_mut(), options.partition.as_ref()) {
+            if settings.proxies {
+                partition.spawn_proxies(engine.apps.main.world_mut());
+            }
+        }
         // A large map's cubes reflect the cells in the world when they were drawn: not kept on disk.
         engine.probe_key = options.reflections.filter(|_| options.partition.is_none()).and_then(|r| probe_key(&engine.built, &r, options));
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
@@ -2413,6 +2418,13 @@ impl Renderer {
     pub(crate) fn cubes(&self) -> (BTreeSet<(i32, i32, i32)>, BTreeSet<(i32, i32, i32)>, u64, bool) {
         let e = locked(&self.engine);
         (e.probes.keys().copied().collect(), e.stale_probes.iter().copied().collect(), e.cubes_drawn, e.capture.is_some() || !e.probe_queue.is_empty() || !e.probe_reads.is_empty())
+    }
+
+    /// The keys of a large map's cells whose proxy is drawn.
+    #[cfg(test)]
+    pub(crate) fn proxies_shown(&self) -> BTreeSet<String> {
+        let e = locked(&self.engine);
+        e.partition.as_ref().map(|p| p.proxies_shown(e.apps.main.world())).unwrap_or_default()
     }
 
     /// Holds the partition's worker (it takes no cell) or lets it go on.

@@ -108,6 +108,8 @@ pub(crate) struct Partition {
     generation: u64,
     /// The bounds of the cells that joined or left the world since `take_changed`.
     changed: Vec<(glam::Vec3, glam::Vec3)>,
+    /// Each cell's proxy (`crate::hlod`), drawn while the cell is not in the world.
+    proxies: Vec<Option<Entity>>,
 }
 
 /// Cell `info`'s scene made ready to join the world, None when its file cannot be read.
@@ -138,7 +140,35 @@ impl Partition {
             tracing::error!(%error, "no thread to read a large map's cells: they are read on the drawing thread");
         }
         let states = index.cells.iter().map(|_| State::Away).collect();
-        Partition { index, context, states, ready: Vec::new(), queue, worker: started.is_ok(), got, settled: false, generation: 0, changed: Vec::new() }
+        Partition { index, context, states, ready: Vec::new(), queue, worker: started.is_ok(), got, settled: false, generation: 0, changed: Vec::new(), proxies: Vec::new() }
+    }
+
+    /// Each cell's proxy spawned (`cache::CellInfo::proxy`), shown while the cell is not in the world.
+    pub fn spawn_proxies(&mut self, world: &mut World) {
+        let mut proxies = Vec::with_capacity(self.index.cells.len());
+        for cell in &self.index.cells {
+            proxies.push(cell.proxy.as_ref().map(|proxy| {
+                let mesh = world.resource_mut::<Assets<Mesh>>().add(proxy.mesh());
+                let image = world.resource_mut::<Assets<Image>>().add(proxy.image());
+                let material = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial { base_color_texture: Some(image), perceptual_roughness: 1.0, reflectance: 0.0, ..default() });
+                world.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::IDENTITY, Visibility::Inherited)).id()
+            }));
+        }
+        self.proxies = proxies;
+    }
+
+    /// Cell `i`'s proxy shown (the cell left the world) or hidden (it joined), on the frame it does.
+    fn show_proxy(&self, world: &mut World, i: usize, shown: bool) {
+        if let Some(mut e) = self.proxies.get(i).copied().flatten().and_then(|e| world.get_entity_mut(e).ok()) {
+            e.insert(if shown { Visibility::Inherited } else { Visibility::Hidden });
+        }
+    }
+
+    /// The keys of the cells whose proxy is shown.
+    #[cfg(test)]
+    pub fn proxies_shown(&self, world: &World) -> std::collections::BTreeSet<String> {
+        let shown = |e: &Option<Entity>| e.and_then(|e| world.get::<Visibility>(e)).is_some_and(|v| *v != Visibility::Hidden);
+        self.proxies.iter().zip(&self.index.cells).filter(|(e, _)| shown(e)).map(|(_, c)| c.key.clone()).collect()
     }
 
     /// Cell `i` made ready (waiting to join the world), or missing.
@@ -188,6 +218,7 @@ impl Partition {
             match self.states[i] {
                 State::Loaded(_) if !kept => {
                     built.remove_cell(world, i);
+                    self.show_proxy(world, i, true);
                     self.generation += 1;
                     self.changed.push(self.index.cells[i].bounds);
                     self.states[i] = State::Away;
@@ -248,6 +279,7 @@ impl Partition {
         for (i, prepared) in joining.by_ref() {
             let (scene, bytes) = (Arc::clone(&prepared.scene), prepared.bytes);
             staged.extend(built.add_cell(world, i, prepared));
+            self.show_proxy(world, i, false);
             self.states[i] = State::Loaded(scene);
             self.generation += 1;
             self.changed.push(self.index.cells[i].bounds);
@@ -526,6 +558,29 @@ mod tests {
         }
         assert!(loaded(&camera).is_empty());
         assert_eq!((camera.renderer.counts(), camera.renderer.grid_cells()), base);
+    }
+
+    #[test]
+    fn a_cells_proxy_is_drawn_exactly_while_it_is_not_in_the_world() {
+        private_cache();
+        let look = streamed(6.0, 1.25, 1e-6);
+        let stage = Stage::open(WORLD, &look, &Default::default()).unwrap();
+        let index = stage.partition.clone().unwrap();
+        assert!(index.cells.iter().all(|c| c.proxy.is_some()));
+        let every: BTreeSet<String> = index.cells.iter().map(|c| c.key.clone()).collect();
+        let mut camera = Camera::new(&stage, Lens::from_fovy(64, 48, 60.0), look).unwrap();
+        // Driving along a row, a cell a frame joining (the smallest budget): on every frame each cell is drawn once,
+        // as itself or as its proxy.
+        for step in 0..=40 {
+            camera.render(&over(step as f32, 5.0)).unwrap();
+            camera.renderer.finish_asked_cells();
+            for _ in 0..2 {
+                camera.render(&over(step as f32, 5.0)).unwrap();
+                let (cells, shown) = (loaded(&camera), camera.renderer.proxies_shown());
+                assert!(cells.is_disjoint(&shown), "at {step}: {cells:?} {shown:?}");
+                assert_eq!(cells.union(&shown).cloned().collect::<BTreeSet<_>>(), every, "at {step}");
+            }
+        }
     }
 
     #[test]

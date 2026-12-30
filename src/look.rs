@@ -275,11 +275,18 @@ pub struct Partition {
     pub budget_megabytes_per_frame: f32,
     /// A stage without payloads is cut into square cells this long on a side.
     pub grid_cell: f32,
+    /// Each cell's proxy (`crate::hlod`: its geometry merged and simplified, one small texture from above) is drawn
+    /// while the cell is not in the world, as Unreal's HLODs show what is past the loading range.
+    pub proxies: bool,
+    /// A proxy's geometry clustered into this many cells along its cell's largest extent.
+    pub proxy_across: u32,
+    /// Texels on a side of a proxy's texture.
+    pub proxy_texels: u32,
 }
 
 impl Default for Partition {
     fn default() -> Self {
-        Partition { loading_range: 256.0, unload_factor: 1.25, budget_megabytes_per_frame: 16.0, grid_cell: 128.0 }
+        Partition { loading_range: 256.0, unload_factor: 1.25, budget_megabytes_per_frame: 16.0, grid_cell: 128.0, proxies: true, proxy_across: 16, proxy_texels: 32 }
     }
 }
 

@@ -1,0 +1,234 @@
+// Copyright 2026 Dimensional Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Hierarchical levels of detail (HLOD), as Unreal's World Partition draws what is past its loading range: each cell
+//! of a cooked map (`cache::cook`) gets a proxy, its still geometry merged into one mesh and simplified (vertex
+//! clustering), colored by one small texture seen from above. The proxies are kept with the index (in the base, never
+//! streamed) and drawn for every cell not in the world; a cell joining hides its proxy on the same frame, and one
+//! leaving shows it again (`partition::Partition`).
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::scene::Scene;
+
+/// A cell's proxy: its triangles (three corners each), and its texture, `size` texels on a side, sRGB, covering its
+/// ground from `low` to `high` (x and y) seen from above.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Proxy {
+    pub positions: Vec<[f32; 3]>,
+    pub size: u32,
+    pub rgb: Vec<u8>,
+    pub low: [f32; 2],
+    pub high: [f32; 2],
+}
+
+/// A triangle of what a cell draws: its corners and its color (linear).
+struct Triangle {
+    corners: [glam::Vec3; 3],
+    color: glam::Vec3,
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// A texture file's mean color (linear), white when it does not decode.
+fn mean_color(file: &str, raw: bool, means: &mut HashMap<String, glam::Vec3>) -> glam::Vec3 {
+    *means.entry(file.to_string()).or_insert_with(|| {
+        let Ok(image) = image::open(file) else { return glam::Vec3::ONE };
+        let small = image.thumbnail(16, 16).to_rgb8();
+        let decode = |c: u8| if raw { f32::from(c) / 255.0 } else { srgb_to_linear(f32::from(c) / 255.0) };
+        let sum = small.pixels().fold(glam::Vec3::ZERO, |s, p| s + glam::Vec3::new(decode(p[0]), decode(p[1]), decode(p[2])));
+        sum / (small.width() * small.height()).max(1) as f32
+    })
+}
+
+/// Every still, opaque triangle `scene` draws at its finest level, with its color: its material's, times its
+/// texture's mean and its vertices' colors.
+fn triangles(scene: &Scene) -> Vec<Triangle> {
+    let mut means = HashMap::new();
+    let mut colors: Vec<Option<glam::Vec3>> = vec![None; scene.materials.len()];
+    let mut color_of = |m: usize, means: &mut HashMap<String, glam::Vec3>| -> Option<glam::Vec3> {
+        let material = scene.materials.get(m)?;
+        if material.opacity <= 0.0 {
+            return None;
+        }
+        Some(*colors[m].get_or_insert_with(|| {
+            let texture = material.texture.as_ref().map_or(glam::Vec3::ONE, |(file, raw)| {
+                let s = glam::Vec3::from_slice(&material.texture_scale[..3]);
+                let b = glam::Vec3::from_slice(&material.texture_bias[..3]);
+                mean_color(file, *raw, means) * s + b
+            });
+            glam::Vec3::from_array(material.color) * texture
+        }))
+    };
+    let vertex_color = |v: &crate::scene::Vertex| glam::Vec3::new(srgb_to_linear(f32::from(v.color[0]) / 255.0), srgb_to_linear(f32::from(v.color[1]) / 255.0), srgb_to_linear(f32::from(v.color[2]) / 255.0));
+    let mut out = Vec::new();
+    for part in scene.parts.iter().filter(|p| p.body.is_none() && p.lod.is_none_or(|(_, l)| l == 0)) {
+        let Some(color) = color_of(part.material, &mut means) else { continue };
+        for t in part.vertices.chunks_exact(3) {
+            let tint = t.iter().map(vertex_color).sum::<glam::Vec3>() / 3.0;
+            out.push(Triangle { corners: [0, 1, 2].map(|k| glam::Vec3::from_array(t[k].position)), color: color * tint });
+        }
+    }
+    for p in scene.placements.iter().filter(|p| p.body.is_none() && p.lod.is_none_or(|(_, l)| l == 0)) {
+        let Some(color) = color_of(p.material, &mut means) else { continue };
+        for t in scene.meshes[p.mesh].vertices.chunks_exact(3) {
+            let tint = t.iter().map(vertex_color).sum::<glam::Vec3>() / 3.0;
+            out.push(Triangle { corners: [0, 1, 2].map(|k| p.transform.transform_point3(glam::Vec3::from_array(t[k].position))), color: color * tint });
+        }
+    }
+    out
+}
+
+/// `scene`'s proxy: its triangles clustered into cells `across` to a side of its largest extent (vertices in a cluster
+/// merged at their mean, triangles that collapse dropped), and a texture `texels` on a side of the color of the
+/// highest surface over each texel. None when it draws nothing.
+pub fn make(scene: &Scene, across: u32, texels: u32) -> Option<Proxy> {
+    let triangles = triangles(scene);
+    let (mut low, mut high) = (glam::Vec3::splat(f32::INFINITY), glam::Vec3::splat(f32::NEG_INFINITY));
+    for t in &triangles {
+        for c in t.corners {
+            low = low.min(c);
+            high = high.max(c);
+        }
+    }
+    if triangles.is_empty() || !low.is_finite() {
+        return None;
+    }
+    let step = ((high - low).max_element() / across.max(1) as f32).max(1e-3);
+    let key = |p: glam::Vec3| {
+        let q = ((p - low) / step).floor();
+        (q.x as i32, q.y as i32, q.z as i32)
+    };
+    let mut clusters: HashMap<(i32, i32, i32), (glam::Vec3, u32)> = HashMap::new();
+    for t in &triangles {
+        for c in t.corners {
+            let e = clusters.entry(key(c)).or_insert((glam::Vec3::ZERO, 0));
+            e.0 += c;
+            e.1 += 1;
+        }
+    }
+    let mut kept = std::collections::HashSet::new();
+    let mut positions = Vec::new();
+    for t in &triangles {
+        let keys = t.corners.map(key);
+        if keys[0] == keys[1] || keys[1] == keys[2] || keys[0] == keys[2] {
+            continue;
+        }
+        let mut sorted = keys;
+        sorted.sort_unstable();
+        if !kept.insert(sorted) {
+            continue;
+        }
+        positions.extend(keys.map(|k| {
+            let (sum, n) = clusters[&k];
+            (sum / n as f32).to_array()
+        }));
+    }
+    // The texture: each texel the color of the highest surface over its middle (from above).
+    let size = texels.max(1);
+    let (lo, hi) = (low.truncate(), high.truncate().max(low.truncate() + 1e-3));
+    let texel = (hi - lo) / size as f32;
+    let mut top = vec![f32::NEG_INFINITY; (size * size) as usize];
+    let mut color = vec![glam::Vec3::ZERO; (size * size) as usize];
+    for t in &triangles {
+        let [a, b, c] = t.corners;
+        let area = (b - a).truncate().perp_dot((c - a).truncate());
+        if area.abs() < 1e-9 {
+            continue;
+        }
+        let (tl, th) = (a.truncate().min(b.truncate()).min(c.truncate()), a.truncate().max(b.truncate()).max(c.truncate()));
+        let first = ((tl - lo) / texel - 0.5).ceil().max(glam::Vec2::ZERO).as_ivec2();
+        let last = ((th - lo) / texel - 0.5).floor().min(glam::Vec2::splat(size as f32 - 1.0)).as_ivec2();
+        for y in first.y..=last.y {
+            for x in first.x..=last.x {
+                let p = lo + (glam::Vec2::new(x as f32, y as f32) + 0.5) * texel;
+                let w1 = (p - a.truncate()).perp_dot(c.truncate() - a.truncate()) / -area;
+                let w2 = (b.truncate() - a.truncate()).perp_dot(p - a.truncate()) / area;
+                let w0 = 1.0 - w1 - w2;
+                if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                    continue;
+                }
+                let z = w0 * a.z + w1 * b.z + w2 * c.z;
+                let at = (y as u32 * size + x as u32) as usize;
+                if z > top[at] {
+                    top[at] = z;
+                    color[at] = t.color;
+                }
+            }
+        }
+    }
+    // A texel nothing covers (seen only at a wall's foot) takes the mean of those covered.
+    let covered: Vec<glam::Vec3> = color.iter().zip(&top).filter(|(_, z)| z.is_finite()).map(|(c, _)| *c).collect();
+    let mean = if covered.is_empty() { triangles.iter().map(|t| t.color).sum::<glam::Vec3>() / triangles.len() as f32 } else { covered.iter().sum::<glam::Vec3>() / covered.len() as f32 };
+    let rgb = color.iter().zip(&top).flat_map(|(c, z)| {
+        let c = if z.is_finite() { *c } else { mean };
+        c.to_array().map(|v| (linear_to_srgb(v) * 255.0).round() as u8)
+    });
+    Some(Proxy { positions, size, rgb: rgb.collect(), low: lo.to_array(), high: hi.to_array() })
+}
+
+impl Proxy {
+    /// Its triangles as a Bevy mesh: flat normals, and each corner's place in the texture (from above).
+    pub(crate) fn mesh(&self) -> bevy::prelude::Mesh {
+        use bevy::mesh::{Indices, PrimitiveTopology};
+        let (low, high) = (glam::Vec2::from_array(self.low), glam::Vec2::from_array(self.high));
+        let mut normals = Vec::with_capacity(self.positions.len());
+        for t in self.positions.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| glam::Vec3::from_array(t[k]));
+            let n = (b - a).cross(c - a).normalize_or(glam::Vec3::Z).to_array();
+            normals.extend([n; 3]);
+        }
+        let uvs: Vec<[f32; 2]> = self.positions.iter().map(|p| {
+            let uv = (glam::Vec2::new(p[0], p[1]) - low) / (high - low);
+            [uv.x, uv.y]
+        }).collect();
+        let mut mesh = bevy::prelude::Mesh::new(PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(bevy::prelude::Mesh::ATTRIBUTE_POSITION, self.positions.clone());
+        mesh.insert_attribute(bevy::prelude::Mesh::ATTRIBUTE_NORMAL, normals);
+        mesh.insert_attribute(bevy::prelude::Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_indices(Indices::U32((0..self.positions.len() as u32).collect()));
+        mesh
+    }
+
+    /// Its texture as a Bevy image (sRGB, clamped at its edges).
+    pub(crate) fn image(&self) -> bevy::prelude::Image {
+        let rgba: Vec<u8> = self.rgb.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+        let mut image = bevy::prelude::Image::new(
+            wgpu::Extent3d { width: self.size, height: self.size, depth_or_array_layers: 1 },
+            wgpu::TextureDimension::D2,
+            rgba,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            bevy::asset::RenderAssetUsages::RENDER_WORLD,
+        );
+        image.sampler = bevy::image::ImageSampler::linear();
+        image
+    }
+}

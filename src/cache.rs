@@ -393,7 +393,7 @@ pub fn load(
     Ok(scene)
 }
 
-const INDEX_MAGIC: &[u8; 8] = b"USDIDX01";
+const INDEX_MAGIC: &[u8; 8] = b"USDIDX02";
 
 /// A large map cooked into cells on disk (`cook`), so a renderer can hold only the cells near its cameras: where its
 /// base and each cell are, and what the whole map shares (its lamps, objects and classes).
@@ -425,6 +425,9 @@ pub struct CellInfo {
     pub bounds: (glam::Vec3, glam::Vec3),
     /// The cells next to it, by index in `RegionIndex::cells`.
     pub neighbors: Vec<usize>,
+    /// What is drawn for it while it is not in the world (`crate::hlod`), None without proxies or when it draws nothing.
+    #[serde(default)]
+    pub proxy: Option<crate::hlod::Proxy>,
 }
 
 impl RegionIndex {
@@ -448,8 +451,9 @@ fn stamped(layers: &[String]) -> Result<Vec<(String, u64, u128)>, String> {
 }
 
 /// Where `cook` keeps the index of the stage at `path` cooked with these settings, None when caching is off.
-pub fn index_file(path: &str, bodies_key: &str, textures: bool, sun_strength: f32, style: &Style, grid: f32) -> Option<PathBuf> {
-    Some(file_for(path, textures, sun_strength, style, bodies_key, &format!("index:{grid}"))?.with_extension("index"))
+pub fn index_file(path: &str, bodies_key: &str, textures: bool, sun_strength: f32, style: &Style, settings: &crate::look::Partition) -> Option<PathBuf> {
+    let proxies = if settings.proxies { format!(":proxies:{}:{}", settings.proxy_across, settings.proxy_texels) } else { String::new() };
+    Some(file_for(path, textures, sun_strength, style, bodies_key, &format!("index:{}{proxies}", settings.grid_cell))?.with_extension("index"))
 }
 
 /// A cooked map's index as written, None when there is none (whether or not its layers changed since).
@@ -513,9 +517,10 @@ pub fn cook(
     textures: bool,
     sun_strength: f32,
     style: &Style,
-    grid: f32,
+    settings: &crate::look::Partition,
 ) -> Result<RegionIndex, String> {
-    let index_at = index_file(path, bodies_key, textures, sun_strength, style, grid).ok_or("cooking a map needs the cache (USDCAM_CACHE is off)")?;
+    let grid = settings.grid_cell;
+    let index_at = index_file(path, bodies_key, textures, sun_strength, style, settings).ok_or("cooking a map needs the cache (USDCAM_CACHE is off)")?;
     let previous = read_index(&index_at);
     if let Some(index) = previous.as_ref().filter(|i| i.fresh()) {
         return Ok(index.clone());
@@ -525,11 +530,16 @@ pub fn cook(
         file_for(path, textures, sun_strength, style, bodies_key, &format!("cook:{name}")).ok_or_else(|| "no cache file for a cooked piece".to_string())
     };
     let regions = scene::regions(path)?;
-    let index = if regions.is_empty() {
+    let mut index = if regions.is_empty() {
         cook_grid(path, body_of, textures, sun_strength, style, grid, &piece)?
     } else {
         cook_regions(path, &regions, previous, body_of, textures, sun_strength, style, &piece)?
     };
+    if settings.proxies {
+        use rayon::prelude::*;
+        let (across, texels) = (settings.proxy_across, settings.proxy_texels);
+        index.cells.par_iter_mut().for_each(|cell| cell.proxy = read(&cell.file).and_then(|scene| crate::hlod::make(&scene, across, texels)));
+    }
     if let Err(error) = write_index(&index_at, &index) {
         tracing::warn!(%error, file = %index_at.display(), "a cooked map's index was not written");
     }
@@ -564,7 +574,7 @@ fn cook_grid(
         let file = piece(&format!("grid:{grid}:{key}"))?;
         write(&file, &cell, &layers)?;
         let neighbors = (0..keys.len()).filter(|&j| j != i && (keys[j].0 - x).abs() <= 1 && (keys[j].1 - y).abs() <= 1).collect();
-        infos.push(CellInfo { key, file, bounds: cell.bounds, neighbors });
+        infos.push(CellInfo { key, file, bounds: cell.bounds, neighbors, proxy: None });
     }
     let base_file = piece(&format!("grid:{grid}:base"))?;
     write(&base_file, &base, &layers)?;
@@ -633,7 +643,7 @@ fn cook_regions(
     for (key, file, bounds, region_layers) in read {
         let span = extent(&bounds);
         if span >= 0.0 && span <= 3.0 * median {
-            cells.push(CellInfo { key, file, bounds, neighbors: Vec::new() });
+            cells.push(CellInfo { key, file, bounds, neighbors: Vec::new(), proxy: None });
             continue;
         }
         // Too large to stream as a cell (a road across the map), or nothing to draw: drawn with the base.

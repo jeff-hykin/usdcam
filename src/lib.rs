@@ -43,6 +43,7 @@ mod stream;
 mod cells;
 mod page_stream;
 mod partition;
+pub mod hlod;
 mod occluders;
 mod gpu_bake;
 mod depth_out;
@@ -83,7 +84,7 @@ impl Stage {
         let many = || scene::regions(&path).is_ok_and(|r| r.len() >= MANY_REGIONS);
         if look.partition.is_some() || many() {
             let settings = look.partition.unwrap_or_default();
-            match cache::cook(&path, &|_| None, "", look.textures, look.sun_strength, style, settings.grid_cell) {
+            match cache::cook(&path, &|_| None, "", look.textures, look.sun_strength, style, &settings) {
                 // Not by default for a baked map: a cell has no bake of its own yet, so it would be drawn lit live.
                 Ok(index) => match cache::cooked(&index.base) {
                     Some(base) if look.partition.is_some() || !base.grade.bake => return Ok(Stage::of_cells(base, index, style)),
