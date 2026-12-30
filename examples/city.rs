@@ -1,5 +1,5 @@
-//! A procedural city for testing large maps: `city <out dir> [blocks across] [block meters]`. Writes `city.usda`
-//! referencing one layer per block (`blocks/b_<x>_<y>.usda`), each block's own textures (`tex/`), and a drive
+//! A procedural city for testing large maps: `city <out dir> [blocks across] [block meters] [detail]`. Writes
+//! `city.usda` with one layer per block as a payload (`blocks/b_<x>_<y>.usda`: a large map's regions), each block's own textures (`tex/`), and a drive
 //! along the streets (`drive.jsonl`, T_world_cam lines at 30 Hz, 1.25 m up, 10 m/s). Nothing is shared between
 //! blocks: each has its own building meshes (sizes, floors and a jitter of its own) and its own facade, ground and
 //! lot textures, so a renderer cannot draw a large city by reusing one block's. Its light is baked, as a real map's
@@ -54,7 +54,8 @@ impl Mesh {
 
 /// A box's walls split into bays and floors (and its roof), texture coordinates in meters over the facade's 4x4
 /// windows (16 m x 12 m).
-fn building(mesh: &mut Mesh, low: [f32; 3], high: [f32; 3], bay: f32, floor: f32) {
+/// `detail`: each bay of each floor split into that many pieces on a side (1: one quad).
+fn building(mesh: &mut Mesh, low: [f32; 3], high: [f32; 3], bay: f32, floor: f32, detail: usize) {
     let corners = [[low[0], low[1]], [high[0], low[1]], [high[0], high[1]], [low[0], high[1]]];
     for side in 0..4 {
         let (a, b) = (corners[side], corners[(side + 1) % 4]);
@@ -66,10 +67,16 @@ fn building(mesh: &mut Mesh, low: [f32; 3], high: [f32; 3], bay: f32, floor: f32
                 let (t0, t1) = (i as f32 / bays as f32, (i + 1) as f32 / bays as f32);
                 let (z0, z1) = (low[2] + (high[2] - low[2]) * j as f32 / floors as f32, low[2] + (high[2] - low[2]) * (j + 1) as f32 / floors as f32);
                 let at = |t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-                let (p0, p1) = (at(t0), at(t1));
-                let (u0, u1) = (t0 * length / 16.0, t1 * length / 16.0);
-                let (v0, v1) = ((z0 - low[2]) / 12.0, (z1 - low[2]) / 12.0);
-                mesh.quad([[p0[0], p0[1], z0], [p1[0], p1[1], z0], [p1[0], p1[1], z1], [p0[0], p0[1], z1]], [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+                for si in 0..detail {
+                    for sj in 0..detail {
+                        let (ta, tb) = (t0 + (t1 - t0) * si as f32 / detail as f32, t0 + (t1 - t0) * (si + 1) as f32 / detail as f32);
+                        let (za, zb) = (z0 + (z1 - z0) * sj as f32 / detail as f32, z0 + (z1 - z0) * (sj + 1) as f32 / detail as f32);
+                        let (p0, p1) = (at(ta), at(tb));
+                        let (u0, u1) = (ta * length / 16.0, tb * length / 16.0);
+                        let (v0, v1) = ((za - low[2]) / 12.0, (zb - low[2]) / 12.0);
+                        mesh.quad([[p0[0], p0[1], za], [p1[0], p1[1], za], [p1[0], p1[1], zb], [p0[0], p0[1], zb]], [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+                    }
+                }
             }
         }
     }
@@ -113,6 +120,7 @@ fn main() -> Result<(), String> {
     let out = std::path::PathBuf::from(args.get(1).ok_or("city <out dir> [blocks across] [block meters]")?);
     let across: i32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(10);
     let pitch: f32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(100.0);
+    let detail: usize = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     let road = 20.0;
     std::fs::create_dir_all(out.join("blocks")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(out.join("tex")).map_err(|e| e.to_string())?;
@@ -128,20 +136,21 @@ fn main() -> Result<(), String> {
             let (x0, y0) = (bx as f32 * pitch, by as f32 * pitch);
             // The street around the block: a grid of 2 m quads, each corner jittered a few millimeters (its own mesh).
             let mut street = Mesh::default();
-            let n = (pitch / 2.0) as usize;
+            let tile = 2.0 / detail as f32;
+            let n = (pitch / tile) as usize;
             let jitter = |r: &mut Random| r.range(-0.004, 0.004);
             for i in 0..n {
                 for j in 0..n {
-                    let (a, b) = (x0 + i as f32 * 2.0, y0 + j as f32 * 2.0);
+                    let (a, b) = (x0 + i as f32 * tile, y0 + j as f32 * tile);
                     let z = [jitter(&mut r), jitter(&mut r), jitter(&mut r), jitter(&mut r)];
-                    let st = [[a / 8.0, b / 8.0], [(a + 2.0) / 8.0, b / 8.0], [(a + 2.0) / 8.0, (b + 2.0) / 8.0], [a / 8.0, (b + 2.0) / 8.0]];
-                    street.quad([[a, b, z[0]], [a + 2.0, b, z[1]], [a + 2.0, b + 2.0, z[2]], [a, b + 2.0, z[3]]], st);
+                    let st = [[a / 8.0, b / 8.0], [(a + tile) / 8.0, b / 8.0], [(a + tile) / 8.0, (b + tile) / 8.0], [a / 8.0, (b + tile) / 8.0]];
+                    street.quad([[a, b, z[0]], [a + tile, b, z[1]], [a + tile, b + tile, z[2]], [a, b + tile, z[3]]], st);
                 }
             }
             // The lot (a slab 15 cm up) and 4 to 9 buildings on it, each its own size.
             let (l0, l1) = ([x0 + road / 2.0, y0 + road / 2.0], [x0 + pitch - road / 2.0, y0 + pitch - road / 2.0]);
             let mut lot = Mesh::default();
-            building(&mut lot, [l0[0], l0[1], 0.0], [l1[0], l1[1], 0.15], 1e6, 1e6);
+            building(&mut lot, [l0[0], l0[1], 0.0], [l1[0], l1[1], 0.15], 1e6, 1e6, 1);
             let mut buildings = Mesh::default();
             let count = 4 + (r.next() % 6) as usize;
             let side = (l1[0] - l0[0]) / 3.0;
@@ -151,7 +160,7 @@ fn main() -> Result<(), String> {
                 let d = r.range(0.45, 0.9) * side;
                 let h = r.range(8.0, 60.0);
                 let (ox, oy) = (l0[0] + cx * side + r.range(0.02, 0.98 - w / side) * side, l0[1] + cy * side + r.range(0.02, 0.98 - d / side) * side);
-                building(&mut buildings, [ox, oy, 0.15], [ox + w, oy + d, 0.15 + h], r.range(3.6, 4.4), r.range(2.9, 3.3));
+                building(&mut buildings, [ox, oy, 0.15], [ox + w, oy + d, 0.15 + h], r.range(3.6, 4.4), r.range(2.9, 3.3), detail);
             }
             triangles += (street.points.len() + lot.points.len() + buildings.points.len()) / 2;
             let looks = format!("/{name}/Looks");
@@ -182,7 +191,7 @@ fn main() -> Result<(), String> {
                 material("Lot", None, lot_color),
             );
             std::fs::write(out.join(format!("blocks/{name}.usda")), layer).map_err(|e| e.to_string())?;
-            let _ = write!(refs, "    def Xform \"{name}\" (\n        prepend references = @./blocks/{name}.usda@\n    )\n    {{\n    }}\n\n");
+            let _ = write!(refs, "    def Xform \"{name}\" (\n        prepend payload = @./blocks/{name}.usda@\n    )\n    {{\n    }}\n\n");
         }
     }
     let city = format!(
