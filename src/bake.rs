@@ -552,67 +552,34 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
         log(&format!("{pages} pages: texels per meter down to {:.2}", density_scale * settings.texels_per_meter));
         continue;
     }
-    // The occluders: every still triangle (finest lod level only), in the world.
-    let mut triangles: Vec<obvhs::triangle::Triangle> = Vec::new();
-    // Per triangle: its material and texture coordinates, for the cut-out and see-through ones.
-    let mut surfaces: Vec<(usize, [[f32; 2]; 3])> = Vec::new();
-    let world = |m: Mat4, p: [f32; 3]| Vec3A::from_array(m.transform_point3(Vec3::from(p)).to_array());
-    for p in scene.placements.iter().filter(|p| still(p.body) && p.lod.is_none_or(|(_, level)| level == 0)) {
-        for t in scene.meshes[p.mesh].vertices.chunks_exact(3) {
-            triangles.push(obvhs::triangle::Triangle { v0: world(p.transform, t[0].position), v1: world(p.transform, t[1].position), v2: world(p.transform, t[2].position) });
-            surfaces.push((p.material, [t[0].uv, t[1].uv, t[2].uv]));
-        }
-    }
-    for part in scene.parts.iter().filter(|p| still(p.body) && p.lod.is_none_or(|(_, level)| level == 0)) {
-        for t in part.vertices.chunks_exact(3) {
-            triangles.push(obvhs::triangle::Triangle { v0: world(Mat4::IDENTITY, t[0].position), v1: world(Mat4::IDENTITY, t[1].position), v2: world(Mat4::IDENTITY, t[2].position) });
-            surfaces.push((part.material, [t[0].uv, t[1].uv, t[2].uv]));
-        }
-    }
     log("laid out and packed");
     let masks = Masks::new(scene);
     log("read the cut-out textures");
-    let bvh = (!triangles.is_empty())
-        .then(|| obvhs::cwbvh::builder::build_cwbvh_from_tris(&triangles, obvhs::BvhBuildParams::medium_build(), &mut std::time::Duration::default()));
-    log(&format!("built the occluders' bvh ({} triangles)", triangles.len()));
-    // A ray's hit on triangle `id`: its distance, or past the ray's end where the surface lets light through there.
-    let hit = |ray: &obvhs::ray::Ray, id: usize| -> f32 {
-        let t = triangles[id].intersect(ray);
-        if t >= ray.tmax || !masks.any() {
-            return t;
-        }
-        let (material, uv) = &surfaces[id];
-        if masks.blocks(*material, uv, &triangles[id], ray.origin + ray.direction * t) { t } else { f32::INFINITY }
-    };
+    // The occluders: every still triangle (finest lod level only), each mesh once (`occluders`).
+    let occluders = crate::occluders::Occluders::new(scene, still);
+    let (placed_triangles, held_triangles) = occluders.counts();
+    log(&format!("built the occluders' bvhs ({placed_triangles} triangles placed, {held_triangles} held)"));
+    // Whether a surface stops light where a ray meets it (else it is cut out or see-through there).
+    let any_masks = masks.any();
+    let solid = |material: usize, uv: &[[f32; 2]; 3], triangle: &obvhs::triangle::Triangle, at: Vec3A| !any_masks || masks.blocks(material, uv, triangle, at);
+    let ray = |from: Vec3, dir: Vec3, end: f32| obvhs::ray::Ray::new(Vec3A::from_array(from.to_array()), Vec3A::from_array(dir.to_array()), 0.0, end);
     let open = |from: Vec3, to: Vec3, stop_short: f32| -> bool {
-        let Some(bvh) = &bvh else { return true };
         let d = to - from;
         let length = d.length();
         if length <= stop_short {
             return true;
         }
-        let ray = obvhs::ray::Ray::new(Vec3A::from_array(from.to_array()), Vec3A::from_array((d / length).to_array()), 0.0, length - stop_short);
-        bvh.ray_traverse_miss(ray, |ray, id| hit(ray, bvh.primitive_indices[id] as usize))
+        occluders.open(ray(from, d / length, length - stop_short), &solid)
     };
-    let sky_open = |from: Vec3, dir: Vec3| -> bool {
-        let Some(bvh) = &bvh else { return true };
-        let ray = obvhs::ray::Ray::new_inf(Vec3A::from_array(from.to_array()), Vec3A::from_array(dir.to_array()));
-        bvh.ray_traverse_miss(ray, |ray, id| hit(ray, bvh.primitive_indices[id] as usize))
-    };
+    let sky_open = |from: Vec3, dir: Vec3| -> bool { occluders.open(ray(from, dir, f32::INFINITY), &solid) };
     // Each material's color as light bounces off it: its color times its texture's mean (linear), once.
     let albedos = albedos(scene);
     // The light a still surface first met along `dir` from `from` gives back: the lamps' light on it (through their
     // cone masks, range fade and shadows, as `texel_light` lights a texel) times its color; black where none is met.
     let first_bounce = |from: Vec3, dir: Vec3| -> Option<(Vec3, Vec3, Vec3, Vec3)> {
-        let Some(bvh) = &bvh else { return None };
-        let ray = obvhs::ray::Ray::new_inf(Vec3A::from_array(from.to_array()), Vec3A::from_array(dir.to_array()));
-        let mut found = obvhs::ray::RayHit::none();
-        if !bvh.ray_traverse(ray, &mut found, |ray, id| hit(ray, bvh.primitive_indices[id] as usize)) {
-            return None;
-        }
-        let id = bvh.primitive_indices[found.primitive_id as usize] as usize;
-        let tri = &triangles[id];
-        let mut normal = Vec3::from_array((tri.v1 - tri.v0).cross(tri.v2 - tri.v0).to_array()).normalize_or(Vec3::Z);
+        let found = occluders.closest(ray(from, dir, f32::INFINITY), &solid)?;
+        let [v0, v1, v2] = found.triangle;
+        let mut normal = (v1 - v0).cross(v2 - v0).normalize_or(Vec3::Z);
         if normal.dot(dir) > 0.0 {
             normal = -normal;
         }
@@ -653,7 +620,7 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
                 e += (light.sky)(up) * (0.5 + 0.5 * normal.z);
             }
         }
-        let albedo = albedos[surfaces[id].0];
+        let albedo = albedos[found.material];
         Some((e * albedo, off, normal, albedo))
     };
     // What a still surface met along `dir` gives back: its own light (`first_bounce`) and, with
@@ -695,16 +662,16 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
     // A texel's point moved off what it lies inside (as Godot's lightmapper unoccludes): a ray along the surface
     // that meets a back face within a texel has started inside a wall, so the point goes to that wall's outside.
     let unocclude = |point: Vec3, face: Vec3, texel: f32| -> Vec3 {
-        let Some(bvh) = &bvh else { return point };
+        if occluders.is_empty() {
+            return point;
+        }
         let base = point + face * texel * 0.01;
         let tangent = face.any_orthonormal_vector();
         let mut best = (texel, base);
         for dir in [tangent, face.cross(tangent), -tangent, -face.cross(tangent)] {
-            let ray = obvhs::ray::Ray::new(Vec3A::from_array(base.to_array()), Vec3A::from_array(dir.to_array()), 0.0, texel);
-            let mut found = obvhs::ray::RayHit::none();
-            if bvh.ray_traverse(ray, &mut found, |ray, id| hit(ray, bvh.primitive_indices[id] as usize)) {
-                let tri = &triangles[bvh.primitive_indices[found.primitive_id as usize] as usize];
-                let n = Vec3::from_array((tri.v1 - tri.v0).cross(tri.v2 - tri.v0).normalize_or_zero().to_array());
+            if let Some(found) = occluders.closest(ray(base, dir, texel), &solid) {
+                let [v0, v1, v2] = found.triangle;
+                let n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
                 if n.dot(dir) > 0.0 && found.t < best.0 {
                     best = (found.t, base + dir * found.t + n * texel * 0.1);
                 }
@@ -852,7 +819,7 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
     };
     log("lit every texel");
     // The moon's picture: a plane past the stage's far side from it, square to its light, one ray a texel.
-    let moon = light.moon.zip(bvh.as_ref()).map(|((way, _), bvh)| {
+    let moon = light.moon.filter(|_| !occluders.is_empty()).map(|(way, _)| {
         let way = way.normalize_or(Vec3::NEG_Z);
         let (low, high) = scene.bounds;
         let center = (low + high) / 2.0;
@@ -865,9 +832,7 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
             .into_par_iter()
             .map(|k| {
                 let from = origin + u * ((k % size) as f32 + 0.5) * cell + v * ((k / size) as f32 + 0.5) * cell;
-                let ray = obvhs::ray::Ray::new_inf(Vec3A::from_array(from.to_array()), Vec3A::from_array(way.to_array()));
-                let mut found = obvhs::ray::RayHit::none();
-                if bvh.ray_traverse(ray, &mut found, |ray, id| hit(ray, bvh.primitive_indices[id] as usize)) { found.t.min(MOON_MAP_FAR) } else { MOON_MAP_FAR }
+                occluders.closest(ray(from, way, f32::INFINITY), &solid).map_or(MOON_MAP_FAR, |found| found.t.min(MOON_MAP_FAR))
             })
             .collect();
         MoonMap { size, cell, origin: origin.to_array(), u: u.to_array(), v: v.to_array(), depth }

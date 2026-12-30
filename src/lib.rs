@@ -42,6 +42,7 @@ mod sky;
 mod stream;
 mod cells;
 mod page_stream;
+mod occluders;
 mod geometry_stream;
 mod still_shadow;
 pub mod splat;
