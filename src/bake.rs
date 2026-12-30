@@ -67,6 +67,14 @@ pub struct Settings {
     /// at 4096 on a side), while those before are written. Left out of a bake's key (it changes no texel).
     #[serde(default = "default_pages_at_once", skip_serializing)]
     pub pages_at_once: u32,
+    /// How many texels are lit as one batch (each held with its point and normal until lit, ~80 bytes: 4 M is ~320
+    /// MB). Left out of a bake's key (it changes no texel).
+    #[serde(default = "default_texels_at_once", skip_serializing)]
+    pub texels_at_once: u32,
+}
+
+fn default_texels_at_once() -> u32 {
+    1 << 22
 }
 
 fn default_pages_at_once() -> u32 {
@@ -82,7 +90,7 @@ pub const MAX_SLOTS: usize = 4;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, stream_pages: false, slot_lamps: MAX_SLOTS as u32, pages_at_once: default_pages_at_once() }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, stream_pages: false, slot_lamps: MAX_SLOTS as u32, pages_at_once: default_pages_at_once(), texels_at_once: default_texels_at_once() }
     }
 }
 
@@ -368,6 +376,12 @@ struct Instance<'a> {
     /// Its texels on a side, and its texels per layout meter.
     texels: (u32, u32),
     density: f32,
+}
+
+impl Instance<'_> {
+    fn area(&self) -> u64 {
+        u64::from(self.texels.0) * u64::from(self.texels.1)
+    }
 }
 
 /// Whether a mesh is coarse enough for its lightmap: at least two texels for each of its triangles. A finer one (a
@@ -688,13 +702,12 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
     type PageTexels = std::sync::Mutex<Vec<[half::f16; 4]>>;
     type PageSlots = std::sync::Mutex<Vec<[u8; 2 * MAX_SLOTS]>>;
     let new_page = || (std::sync::Mutex::new(vec![[half::f16::ZERO; 4]; (page * page) as usize]), std::sync::Mutex::new(vec![[0u8; 2 * MAX_SLOTS]; (page * page) as usize]));
-    // An instance's texels, lit, into its page.
-    let fill = |i: usize, page_data: &PageTexels, slot_data: &PageSlots| {
+    // An instance's texels to light: where each is in it, its point (moved off what it lies inside), normal and face;
+    // and the lamps whose light reaches the instance at all.
+    let gather = |i: usize| -> (Vec<(usize, Vec3, Vec3, Vec3)>, Vec<usize>) {
         let inst = &instances[i].2;
-        let (_, ox, oy) = placed[i];
         let (w, h) = inst.texels;
         let mut lit = vec![[0.0f32; 4]; (w * h) as usize];
-        let mut slots = vec![[0u8; 2 * MAX_SLOTS]; (w * h) as usize];
         let mut texels: Vec<(usize, Vec3, Vec3, Vec3)> = Vec::new();
         let uv = &layouts[inst.layout].uv;
         let normal_matrix = inst.transform.inverse().transpose();
@@ -743,16 +756,21 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
                 }
             }
         }
-        // Lit in parallel themselves, so a large instance (a street's ground) is not one thread's work.
-        let light_of: Vec<(Vec3, [u8; 2 * MAX_SLOTS])> = texels
-            .par_iter()
-            .map(|&(at, point, nrm, face)| {
-                let texel = 1.0 / inst.density.max(1e-6);
-                let point = unocclude(point, face, texel);
-                texel_light(point, nrm, face, texel, &lamps, light, &reaches, settings, (i as u64) << 32 | at as u64, &open, &sky_open, &bounced)
-            })
-            .collect();
-        for (&(at, ..), (e, s)) in texels.iter().zip(light_of) {
+        let texel = 1.0 / inst.density.max(1e-6);
+        texels.par_iter_mut().for_each(|t| t.1 = unocclude(t.1, t.3, texel));
+        (texels, lamps)
+    };
+    // Texels lit (`texel_light`), in parallel, so a large instance (a street's ground) is not one thread's work.
+    let light_texels = |jobs: &[Job]| -> Vec<(Vec3, [u8; 2 * MAX_SLOTS])> {
+        jobs.par_iter().map(|j| texel_light(j.point, j.normal, j.face, j.texel, j.lamps, light, &reaches, settings, j.seed, &open, &sky_open, &bounced)).collect()
+    };
+    // An instance's lit texels into its page, dilated past its edges.
+    let finish = |i: usize, texels: &[(usize, Vec3, Vec3, Vec3)], light_of: &[(Vec3, [u8; 2 * MAX_SLOTS])], page_data: &PageTexels, slot_data: &PageSlots| {
+        let (_, ox, oy) = placed[i];
+        let (w, h) = instances[i].2.texels;
+        let mut lit = vec![[0.0f32; 4]; (w * h) as usize];
+        let mut slots = vec![[0u8; 2 * MAX_SLOTS]; (w * h) as usize];
+        for (&(at, ..), &(e, s)) in texels.iter().zip(light_of) {
             lit[at] = [e.x, e.y, e.z, 1.0];
             slots[at] = s;
         }
@@ -774,6 +792,40 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
             }
         }
     };
+    // Instances `members` (each with its page's data), gathered, lit and finished a batch of `texels_at_once` texels
+    // at a time.
+    let fill = |members: &[(usize, &PageTexels, &PageSlots)]| {
+        let at_once = settings.texels_at_once.max(1) as u64;
+        let mut start = 0;
+        while start < members.len() {
+            let mut end = start;
+            let mut count = 0u64;
+            while end < members.len() && (end == start || count + instances[members[end].0].2.area() <= at_once) {
+                count += instances[members[end].0].2.area();
+                end += 1;
+            }
+            let batch = &members[start..end];
+            let gathered: Vec<(Vec<(usize, Vec3, Vec3, Vec3)>, Vec<usize>)> = batch.par_iter().map(|&(i, _, _)| gather(i)).collect();
+            let jobs: Vec<Job> = batch
+                .iter()
+                .zip(&gathered)
+                .flat_map(|(&(i, _, _), (texels, lamps))| {
+                    let texel = 1.0 / instances[i].2.density.max(1e-6);
+                    texels.iter().map(move |&(at, point, normal, face)| Job { point, normal, face, texel, lamps, seed: (i as u64) << 32 | at as u64 })
+                })
+                .collect();
+            let lit = light_texels(&jobs);
+            drop(jobs);
+            let mut offsets = Vec::with_capacity(batch.len());
+            let mut at = 0;
+            for (texels, _) in &gathered {
+                offsets.push(at);
+                at += texels.len();
+            }
+            batch.par_iter().zip(&gathered).zip(offsets).for_each(|((&(i, page_data, slot_data), (texels, _)), at)| finish(i, texels, &lit[at..at + texels.len()], page_data, slot_data));
+            start = end;
+        }
+    };
     fn unlock<T>(m: std::sync::Mutex<T>) -> T {
         m.into_inner().unwrap_or_else(|p| p.into_inner())
     }
@@ -787,8 +839,8 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
             let at_once = settings.pages_at_once.max(1) as usize;
             let light_pages = |first: usize| -> Vec<(PageTexels, PageSlots)> {
                 let data: Vec<(PageTexels, PageSlots)> = (first..(first + at_once).min(pages as usize)).map(|_| new_page()).collect();
-                let all: Vec<(usize, usize)> = (0..data.len()).flat_map(|k| members[first + k].iter().map(move |&i| (k, i))).collect();
-                all.par_iter().for_each(|&(k, i)| fill(i, &data[k].0, &data[k].1));
+                let all: Vec<(usize, &PageTexels, &PageSlots)> = (0..data.len()).flat_map(|k| members[first + k].iter().map(|&i| (i, &data[k].0, &data[k].1)).collect::<Vec<_>>()).collect();
+                fill(&all);
                 data
             };
             let mut hand_over = |first: usize, lit: Vec<(PageTexels, PageSlots)>| {
@@ -810,10 +862,8 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
         }
         None => {
             let data: Vec<(PageTexels, PageSlots)> = (0..pages).map(|_| new_page()).collect();
-            (0..instances.len()).into_par_iter().for_each(|i| {
-                let (texels, slots) = &data[placed[i].0 as usize];
-                fill(i, texels, slots);
-            });
+            let all: Vec<(usize, &PageTexels, &PageSlots)> = (0..instances.len()).map(|i| (i, &data[placed[i].0 as usize].0, &data[placed[i].0 as usize].1)).collect();
+            fill(&all);
             data.into_iter().map(|(t, s)| (unlock(t), unlock(s))).unzip()
         }
     };
@@ -970,6 +1020,16 @@ impl Masks {
         let alpha = mask.alpha.get_pixel(x, y)[0] as f32 / 255.0 * mask.material.texture_scale[3] + mask.material.texture_bias[3];
         alpha * mask.material.opacity >= mask.threshold
     }
+}
+
+/// A texel to light (`texel_light`): its point, normal, face and size, the lamps reaching its instance, its seed.
+struct Job<'a> {
+    point: Vec3,
+    normal: Vec3,
+    face: Vec3,
+    texel: f32,
+    lamps: &'a [usize],
+    seed: u64,
 }
 
 #[derive(Clone, Copy)]

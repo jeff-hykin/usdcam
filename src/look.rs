@@ -207,12 +207,14 @@ pub struct Bake {
     pub stream_pages: bool,
     /// Streamed, how many pages are lit at once (each 256 MB at 4096 on a side until written).
     pub pages_at_once: u32,
+    /// How many texels are lit as one batch (~80 bytes each until lit).
+    pub texels_at_once: u32,
 }
 
 impl Default for Bake {
     fn default() -> Self {
         let d = crate::bake::Settings::default();
-        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None, stream_pages: false, pages_at_once: d.pages_at_once }
+        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None, stream_pages: false, pages_at_once: d.pages_at_once, texels_at_once: d.texels_at_once }
     }
 }
 
