@@ -70,3 +70,153 @@ fn triangles_of_a_pole(scene: &Scene) -> usize {
     let placed = scene.placements.iter().find(|p| p.prim == pole).map(|p| scene.meshes[p.mesh].vertices.len() / 3);
     in_part.or(placed).expect("the first cell's pole is drawn")
 }
+
+/// The fixture cooked into cells (its index and the scene of each piece).
+fn cook(path: &str) -> usdcam::cache::RegionIndex {
+    private_cache();
+    usdcam::cache::cook(path, &|_| None, "", true, 1.0, &Style::default(), 10.0).unwrap()
+}
+
+/// Each gprim's object id over the base and the cells read in `order` (an index into the index's cells).
+fn ids_over(index: &usdcam::cache::RegionIndex, order: impl Iterator<Item = usize>) -> BTreeMap<String, u32> {
+    let mut ids: BTreeMap<String, u32> = BTreeMap::new();
+    let base = usdcam::cache::cooked(&index.base).expect("the base reads back");
+    ids.extend(base.semantics.object_of);
+    for i in order {
+        let cell = usdcam::cache::cooked(&index.cells[i].file).expect("a cell reads back");
+        ids.extend(cell.semantics.object_of);
+    }
+    ids
+}
+
+#[test]
+fn a_cooked_index_reads_back_as_it_was_written() {
+    let index = cook(WORLD);
+    let file = usdcam::cache::index_file(WORLD, "", true, 1.0, &Style::default(), 10.0).unwrap();
+    let back = usdcam::cache::read_index(&file).expect("the index is on disk");
+    assert_eq!(serde_json::to_string(&back).unwrap(), serde_json::to_string(&index).unwrap());
+    // Cooked again with nothing changed, the same index.
+    assert_eq!(serde_json::to_string(&cook(WORLD)).unwrap(), serde_json::to_string(&index).unwrap());
+    assert_eq!(index.cells.len(), 16);
+    // On a 10 m grid each cell is next to the cells around it: 3 at a corner, 5 on an edge, 8 inside.
+    assert!((index.cell_size - 10.0).abs() < 1e-3, "{}", index.cell_size);
+    let mut counts: Vec<usize> = index.cells.iter().map(|c| c.neighbors.len()).collect();
+    counts.sort();
+    assert_eq!(counts, [vec![3; 4], vec![5; 8], vec![8; 4]].concat());
+    // The base's and each cell's lamps are the index's (the fixture's are its sun and dome alone).
+    assert!(index.lamps.is_empty());
+    assert_eq!(index.semantics.classes, ["box", "pole"]);
+    assert_eq!(index.semantics.objects.len(), 16 * 2 + 1);
+    assert!(index.semantics.object_of.is_empty());
+}
+
+#[test]
+fn the_road_through_every_cell_is_drawn_with_the_base() {
+    let index = cook(WORLD);
+    let base = usdcam::cache::cooked(&index.base).unwrap();
+    assert!(base.sun.is_some() && base.dome.is_some());
+    assert!(base.semantics.object_of.contains_key("/World/Road"));
+    for cell in &index.cells {
+        let scene = usdcam::cache::cooked(&cell.file).unwrap();
+        assert!(!scene.semantics.object_of.contains_key("/World/Road"));
+        // Each cell holds its own box and pole.
+        assert_eq!(scene.semantics.object_of.len(), 2, "{}", cell.key);
+        assert!(scene.semantics.object_of.contains_key(&format!("{}/box/Shape", cell.key)));
+    }
+}
+
+#[test]
+fn cells_read_in_any_order_name_objects_alike_and_as_a_whole_load_does() {
+    let index = cook(WORLD);
+    let forward = ids_over(&index, 0..index.cells.len());
+    let backward = ids_over(&index, (0..index.cells.len()).rev());
+    assert_eq!(forward, backward);
+    assert_eq!(forward.len(), 16 * 2 + 1);
+    let loaded = usdcam::cache::load(WORLD, &|_| None, "", true, 1.0, &Style::default()).unwrap();
+    let loaded: BTreeMap<String, u32> = loaded.semantics.object_of.into_iter().collect();
+    assert_eq!(forward, loaded);
+    // Each id names its object's prim and class in the index.
+    let s = &index.semantics;
+    assert_eq!(s.class_name(s.class_of(forward["/World/c_2_1/pole/Shape"])), Some("pole"));
+    assert_eq!(s.prim(forward["/World/c_2_1/box/Shape"]), Some("/World/c_2_1/box"));
+}
+
+#[test]
+fn a_region_cooked_again_keeps_every_id() {
+    let (dir, world) = copy_of_the_fixture("recook");
+    let before = cook(&world);
+    let ids_before = ids_over(&before, 0..before.cells.len());
+    // A sign added to one cell: the map's other ids stay, and the sign takes a new one.
+    let cell = dir.join("cells/c_1_1.usda");
+    let sign = "\n    def Xform \"sign\" (\n        prepend apiSchemas = [\"SemanticsLabelsAPI:class\"]\n    )\n    {\n        token[] semantics:labels:class = [\"sign\"]\n\n        def Cube \"Shape\"\n        {\n            double3 xformOp:translate = (17, 17, 0.5)\n            uniform token[] xformOpOrder = [\"xformOp:translate\"]\n        }\n    }\n";
+    add_to_cell(&cell, sign);
+    let after = cook(&world);
+    let ids_after = ids_over(&after, 0..after.cells.len());
+    for (gprim, id) in &ids_before {
+        assert_eq!(ids_after.get(gprim), Some(id), "{gprim}");
+    }
+    let sign = ids_after["/World/c_1_1/sign/Shape"];
+    assert!(ids_before.values().all(|&id| id != sign));
+    assert_eq!(after.semantics.class_name(after.semantics.class_of(sign)), Some("sign"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_stage_cut_into_a_grid_keeps_every_triangle() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/scene.usda");
+    let whole = scene::load(path, &|_| None, true, 1.0, &Style::default()).unwrap();
+    let count = triangles(&whole);
+    let gprims = whole.semantics.object_of.len();
+    let (base, cells) = scene::split_grid(whole, 2.0);
+    assert!(cells.len() >= 3, "{} cells", cells.len());
+    assert_eq!(triangles(&base) + cells.iter().map(|(_, c)| triangles(c)).sum::<usize>(), count);
+    // The 20 m ground is larger than a cell: the base's.
+    assert!(base.parts.iter().any(|p| p.prims.iter().any(|(g, _)| g == "/World/Ground")));
+    // Every gprim keeps its object, named by the base.
+    assert_eq!(base.semantics.object_of.len() + cells.iter().map(|(_, c)| c.semantics.object_of.len()).sum::<usize>(), gprims);
+    assert!(cells.iter().all(|(_, c)| c.semantics.objects.is_empty() && c.lamps.is_empty() && c.sun.is_none()));
+}
+
+/// A copy of the fixture in its own directory (so its cells can change), and its root layer's path.
+fn copy_of_the_fixture(name: &str) -> (std::path::PathBuf, String) {
+    private_cache();
+    let dir = std::env::temp_dir().join(format!("usdcam-partition-{name}-{}", std::process::id()));
+    let fixture = std::path::Path::new(WORLD).parent().unwrap();
+    std::fs::create_dir_all(dir.join("cells")).unwrap();
+    std::fs::copy(WORLD, dir.join("world.usda")).unwrap();
+    for entry in std::fs::read_dir(fixture.join("cells")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dir.join("cells").join(entry.file_name())).unwrap();
+    }
+    let world = dir.join("world.usda").to_string_lossy().into_owned();
+    (dir, world)
+}
+
+/// `prims` (usda) added inside a cell's top prim.
+fn add_to_cell(cell: &std::path::Path, prims: &str) {
+    let text = std::fs::read_to_string(cell).unwrap();
+    let at = text.rfind('}').unwrap();
+    std::fs::write(cell, format!("{}{prims}}}\n", &text[..at])).unwrap();
+}
+
+#[test]
+fn a_region_far_larger_than_the_rest_is_drawn_with_the_base_and_a_cells_lamp_is_the_indexs() {
+    let (dir, world) = copy_of_the_fixture("fold");
+    let field = "\n    def Mesh \"Field\"\n    {\n        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n        point3f[] points = [(-100, -100, -1), (100, -100, -1), (100, 100, -1), (-100, 100, -1)]\n    }\n";
+    add_to_cell(&dir.join("cells/c_3_3.usda"), field);
+    let lamp = "\n    def SphereLight \"Lamp\"\n    {\n        float inputs:intensity = 50\n        float inputs:radius = 0.1\n        double3 xformOp:translate = (5, 5, 4)\n        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }\n";
+    add_to_cell(&dir.join("cells/c_0_0.usda"), lamp);
+    let index = cook(&world);
+    assert_eq!(index.cells.len(), 15);
+    assert!(index.cells.iter().all(|c| c.key != "/World/c_3_3"));
+    let base = usdcam::cache::cooked(&index.base).unwrap();
+    assert!(base.semantics.object_of.contains_key("/World/c_3_3/Field"));
+    assert!(base.semantics.object_of.contains_key("/World/c_3_3/box/Shape"));
+    // The lamp is lit as a whole load lights it, once.
+    let loaded = usdcam::cache::load(&world, &|_| None, "", true, 1.0, &Style::default()).unwrap();
+    assert_eq!(index.lamps.len(), 1);
+    assert_eq!(loaded.lamps.len(), 1);
+    assert_eq!(index.lamps[0].intensity, loaded.lamps[0].intensity);
+    assert!(base.lamps.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

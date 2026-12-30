@@ -460,9 +460,26 @@ impl Semantics {
         class.checked_sub(1).and_then(|i| self.classes.get(i as usize)).map(String::as_str)
     }
     /// `other`'s objects and classes taken in (a large map's next region): an object or class already here keeps its id.
-    pub(crate) fn merge(&mut self, other: Semantics) {
-        let class: Vec<u32> = other
-            .classes
+    pub(crate) fn merge(&mut self, mut other: Semantics) {
+        let object = self.take_in(&mut other, false);
+        for (gprim, id) in other.object_of {
+            self.object_of.insert(gprim, object[id as usize - 1]);
+        }
+    }
+
+    /// `other`'s objects and classes taken in as `merge` does, but its gprims left with it, renamed to the ids here
+    /// (a cooked cell's, whose objects and classes the map's index holds): a known object keeps its id and takes the
+    /// class `other` gives it now.
+    pub(crate) fn adopt(&mut self, other: &mut Semantics) {
+        let object = self.take_in(other, true);
+        for id in other.object_of.values_mut() {
+            *id = object[*id as usize - 1];
+        }
+    }
+
+    /// Takes `other`'s classes and objects (leaving it none), and gives the id here of each of its objects in order.
+    fn take_in(&mut self, other: &mut Semantics, relabel: bool) -> Vec<u32> {
+        let class: Vec<u32> = std::mem::take(&mut other.classes)
             .into_iter()
             .map(|c| match self.classes.iter().position(|k| *k == c) {
                 Some(i) => i as u32,
@@ -473,19 +490,20 @@ impl Semantics {
             })
             .collect();
         let mut known: HashMap<String, u32> = self.objects.iter().enumerate().map(|(i, o)| (o.0.clone(), i as u32 + 1)).collect();
-        let object: Vec<u32> = other
-            .objects
+        std::mem::take(&mut other.objects)
             .into_iter()
             .map(|(prim, c)| {
-                *known.entry(prim.clone()).or_insert_with(|| {
-                    self.objects.push((prim, c.map(|c| class[c as usize])));
+                let c = c.map(|c| class[c as usize]);
+                let id = *known.entry(prim.clone()).or_insert_with(|| {
+                    self.objects.push((prim, c));
                     self.objects.len() as u32
-                })
+                });
+                if relabel {
+                    self.objects[id as usize - 1].1 = c;
+                }
+                id
             })
-            .collect();
-        for (gprim, id) in other.object_of {
-            self.object_of.insert(gprim, object[id as usize - 1]);
-        }
+            .collect()
     }
 }
 
@@ -2605,6 +2623,158 @@ impl Merged {
     pub fn finish(self) -> Scene {
         self.scene
     }
+}
+
+/// A cell of `split_grid`: the square of its size on a side whose lower corner is at the key times that size.
+pub type GridKey = (i32, i32);
+
+/// `scene` cut into a grid of cells `size` meters on a side, for a stage with no payloads to stream it by: each gprim
+/// of a part goes to the cell holding its middle, each placement to the cell holding its middle (a lod group, all its
+/// levels, to the cell holding its sphere's). What is larger than a cell, rides a body or belongs to no place (splats,
+/// lights, the sun and dome) stays in the base. Each piece keeps only the materials, meshes and lod groups it draws; a
+/// cell's gprims keep their object ids, which the base's semantics name (a cell's own has no objects or classes).
+pub fn split_grid(scene: Scene, size: f32) -> (Scene, Vec<(GridKey, Scene)>) {
+    let size = size.max(f32::MIN_POSITIVE);
+    let cell_of = |low: Vec3, high: Vec3| -> Option<GridKey> {
+        (high.x - low.x <= size && high.y - low.y <= size).then(|| {
+            let middle = (low + high) / 2.0;
+            ((middle.x / size).floor() as i32, (middle.y / size).floor() as i32)
+        })
+    };
+    let Scene { materials, parts, meshes, placements, lods, sun, dome, lamps, tone_map, scene_lamps, grade, bounds: _, shadowless, splats, mut semantics } = scene;
+    let group_cell: Vec<Option<GridKey>> = lods
+        .iter()
+        .map(|g| if g.body.is_some() { None } else { cell_of(g.center - g.radius, g.center + g.radius) })
+        .collect();
+    let mut pieces: std::collections::BTreeMap<Option<GridKey>, (Vec<Part>, Vec<Placement>)> = std::collections::BTreeMap::new();
+    pieces.entry(None).or_default();
+    for part in parts {
+        let counted = part.prims.iter().map(|(_, n)| *n as usize).sum::<usize>() == part.vertices.len();
+        if part.body.is_some() || part.lod.is_some() || !counted {
+            let at = part.lod.and_then(|(g, _)| group_cell[g as usize]).filter(|_| part.body.is_none() && counted);
+            pieces.entry(at).or_default().0.push(part);
+            continue;
+        }
+        let mut split: std::collections::BTreeMap<Option<GridKey>, Part> = std::collections::BTreeMap::new();
+        let mut start = 0;
+        for (prim, count) in &part.prims {
+            let these = &part.vertices[start..start + *count as usize];
+            start += *count as usize;
+            let (low, high) = these
+                .iter()
+                .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), v| (l.min(v.position.into()), h.max(v.position.into())));
+            let at = if these.is_empty() { None } else { cell_of(low, high) };
+            let piece = split
+                .entry(at)
+                .or_insert_with(|| Part { body: None, material: part.material, vertices: Vec::new(), prims: Vec::new(), lod: None });
+            piece.vertices.extend_from_slice(these);
+            piece.prims.push((prim.clone(), *count));
+        }
+        for (at, piece) in split {
+            pieces.entry(at).or_default().0.push(piece);
+        }
+    }
+    for p in placements {
+        let at = match (p.body, p.lod) {
+            (Some(_), _) => None,
+            (None, Some((group, _))) => group_cell[group as usize],
+            (None, None) => {
+                let (low, high) = corners(&p.transform, meshes[p.mesh].low, meshes[p.mesh].high);
+                cell_of(low, high)
+            }
+        };
+        pieces.entry(at).or_default().1.push(p);
+    }
+    // A mesh placed in several pieces is copied into each, and moved into the last.
+    let mut users = vec![0usize; meshes.len()];
+    for (_, placed) in pieces.values() {
+        let mut seen = HashSet::new();
+        for p in placed.iter().filter(|p| seen.insert(p.mesh)) {
+            users[p.mesh] += 1;
+        }
+    }
+    let mut meshes: Vec<Option<Mesh>> = meshes.into_iter().map(Some).collect();
+    let base_pieces = pieces.remove(&None).unwrap_or_default();
+    let mut piece_of = |parts: Vec<Part>, placements: Vec<Placement>, semantics: &mut Semantics| -> Scene {
+        let (mut material_at, mut kept_materials) = (HashMap::new(), Vec::new());
+        let mut material = |m: usize| {
+            *material_at.entry(m).or_insert_with(|| {
+                kept_materials.push(materials[m].clone());
+                kept_materials.len() - 1
+            })
+        };
+        let (mut group_at, mut kept_lods) = (HashMap::new(), Vec::new());
+        let mut lod = |l: Option<(u32, u8)>| {
+            l.map(|(g, level)| {
+                let group = *group_at.entry(g).or_insert_with(|| {
+                    kept_lods.push(lods[g as usize].clone());
+                    kept_lods.len() as u32 - 1
+                });
+                (group, level)
+            })
+        };
+        let parts: Vec<Part> = parts
+            .into_iter()
+            .map(|mut p| {
+                p.material = material(p.material);
+                p.lod = lod(p.lod);
+                p
+            })
+            .collect();
+        let (mut mesh_at, mut kept_meshes) = (HashMap::new(), Vec::new());
+        let placements: Vec<Placement> = placements
+            .into_iter()
+            .map(|mut p| {
+                let original = p.mesh;
+                p.mesh = *mesh_at.entry(original).or_insert_with(|| {
+                    users[original] -= 1;
+                    let mesh = if users[original] == 0 { meshes[original].take() } else { meshes[original].clone() };
+                    kept_meshes.push(mesh.expect("a mesh is moved out by its last user only"));
+                    kept_meshes.len() - 1
+                });
+                p.material = material(p.material);
+                p.lod = lod(p.lod);
+                p
+            })
+            .collect();
+        let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for v in parts.iter().flat_map(|p| p.vertices.iter()) {
+            (low, high) = (low.min(v.position.into()), high.max(v.position.into()));
+        }
+        for p in &placements {
+            let (l, h) = corners(&p.transform, kept_meshes[p.mesh].low, kept_meshes[p.mesh].high);
+            (low, high) = (low.min(l), high.max(h));
+        }
+        let gprims: Vec<&String> = parts.iter().flat_map(|p| p.prims.iter().map(|(g, _)| g)).chain(placements.iter().map(|p| &p.prim)).collect();
+        let shadowless_here = gprims.iter().filter(|g| shadowless.contains(g.as_str())).map(|g| g.to_string()).collect();
+        let object_of = gprims.iter().filter_map(|g| semantics.object_of.remove(g.as_str()).map(|id| (g.to_string(), id))).collect();
+        Scene {
+            materials: kept_materials,
+            parts,
+            meshes: kept_meshes,
+            placements,
+            lods: kept_lods,
+            sun: None,
+            dome: None,
+            lamps: Vec::new(),
+            tone_map: tone_map.clone(),
+            scene_lamps,
+            grade,
+            bounds: (low, high),
+            shadowless: shadowless_here,
+            splats: Vec::new(),
+            semantics: Semantics { object_of, ..Semantics::default() },
+        }
+    };
+    let cells: Vec<(GridKey, Scene)> = pieces
+        .into_iter()
+        .filter_map(|(at, (parts, placements))| Some((at?, piece_of(parts, placements, &mut semantics))))
+        .collect();
+    let mut base = piece_of(base_pieces.0, base_pieces.1, &mut semantics);
+    base.semantics.objects = std::mem::take(&mut semantics.objects);
+    base.semantics.classes = std::mem::take(&mut semantics.classes);
+    base.semantics.object_of.extend(semantics.object_of);
+    (Scene { sun, dome, lamps, splats, ..base }, cells)
 }
 
 fn material_key(m: &Material) -> String {

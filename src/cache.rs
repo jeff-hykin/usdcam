@@ -269,7 +269,7 @@ fn write_full(file: &Path, scene: &Scene, layers: &[String], exposure: Option<f3
     let dir = file.parent().ok_or("no cache directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // Written aside and moved in, so a reader never sees half a file.
-    let partial = file.with_extension(format!("{}.partial", std::process::id()));
+    let partial = partial_of(file);
     let mut out =
         std::io::BufWriter::new(std::fs::File::create(&partial).map_err(|e| e.to_string())?);
     let mut put = |bytes: &[u8]| out.write_all(bytes).map_err(|e| e.to_string());
@@ -295,6 +295,15 @@ fn write_full(file: &Path, scene: &Scene, layers: &[String], exposure: Option<f3
     Ok(())
 }
 
+/// Where a file is written before it is moved in: each writer's own, threads of one process too.
+fn partial_of(file: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = file.as_os_str().to_owned();
+    name.push(format!(".{}.{next}.partial", std::process::id()));
+    PathBuf::from(name)
+}
+
 /// The cap on the cache's total size, bytes.
 fn max_bytes() -> u64 {
     std::env::var("USDCAM_CACHE_MAX_GB")
@@ -310,7 +319,7 @@ pub(crate) fn evict(dir: &Path, keep: &Path) {
     };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages" || x == "cube"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages" || x == "cube" || x == "index"))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))
@@ -382,6 +391,283 @@ pub fn load(
         }
     }
     Ok(scene)
+}
+
+const INDEX_MAGIC: &[u8; 8] = b"USDIDX01";
+
+/// A large map cooked into cells on disk (`cook`), so a renderer can hold only the cells near its cameras: where its
+/// base and each cell are, and what the whole map shares (its lamps, objects and classes).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegionIndex {
+    /// The map less its cells (`cooked` reads it): what every view draws, with the sun, the dome and the splats. Its
+    /// lamps are the index's.
+    pub base: PathBuf,
+    pub cells: Vec<CellInfo>,
+    /// Every lamp of the map, the base's and each cell's, in the base's exposure (a cell's own file keeps its lamps as
+    /// its region was read).
+    pub lamps: Vec<scene::Lamp>,
+    /// The map's objects and classes, which the gprims of the base and of every cell name by id (`Semantics::object_of`).
+    pub semantics: scene::Semantics,
+    /// Meters: a grid's cell size, or in a map of payloads the median distance from a cell's middle to its nearest.
+    pub cell_size: f32,
+    /// Every layer the map composed, with its size and modification time when it was cooked.
+    layers: Vec<(String, u64, u128)>,
+}
+
+/// One cell of a cooked map.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CellInfo {
+    /// Its payload prim's path, or `x_y` for a grid's cell (`scene::GridKey`).
+    pub key: String,
+    /// Its scene (`cooked` reads it).
+    pub file: PathBuf,
+    /// The bounds of what it draws, at rest.
+    pub bounds: (glam::Vec3, glam::Vec3),
+    /// The cells next to it, by index in `RegionIndex::cells`.
+    pub neighbors: Vec<usize>,
+}
+
+impl RegionIndex {
+    /// Whether every layer is as it was cooked and every piece is still on disk.
+    fn fresh(&self) -> bool {
+        unchanged(&self.layers) && self.base.exists() && self.cells.iter().all(|c| c.file.exists())
+    }
+}
+
+/// Whether every layer has the size and modification time it was stamped with.
+fn unchanged(layers: &[(String, u64, u128)]) -> bool {
+    layers.iter().all(|(layer, size, modified)| stamp(layer) == Some((*size, *modified)))
+}
+
+fn stamped(layers: &[String]) -> Result<Vec<(String, u64, u128)>, String> {
+    layers
+        .iter()
+        .map(|l| stamp(l).map(|(size, modified)| (l.clone(), size, modified)))
+        .collect::<Option<_>>()
+        .ok_or_else(|| "a layer has no file to stamp".to_string())
+}
+
+/// Where `cook` keeps the index of the stage at `path` cooked with these settings, None when caching is off.
+pub fn index_file(path: &str, bodies_key: &str, textures: bool, sun_strength: f32, style: &Style, grid: f32) -> Option<PathBuf> {
+    Some(file_for(path, textures, sun_strength, style, bodies_key, &format!("index:{grid}"))?.with_extension("index"))
+}
+
+/// A cooked map's index as written, None when there is none (whether or not its layers changed since).
+pub fn read_index(file: &Path) -> Option<RegionIndex> {
+    let bytes = std::fs::read(file).ok()?;
+    serde_json::from_slice(bytes.strip_prefix(INDEX_MAGIC.as_slice())?).ok()
+}
+
+fn write_index(file: &Path, index: &RegionIndex) -> Result<(), String> {
+    let dir = file.parent().ok_or("no cache directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let partial = partial_of(file);
+    let mut bytes = INDEX_MAGIC.to_vec();
+    serde_json::to_writer(&mut bytes, index).map_err(|e| e.to_string())?;
+    std::fs::write(&partial, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&partial, file).map_err(|e| e.to_string())?;
+    evict(dir, file);
+    Ok(())
+}
+
+/// A cooked map's base or cell (`RegionIndex::base`, `CellInfo::file`), None when it is gone or a layer it was read
+/// from changed since.
+pub fn cooked(file: &Path) -> Option<Scene> {
+    read(file)
+}
+
+/// A cached scene's header alone, None when the file is not one or a layer it was read from changed since.
+fn read_header(file: &Path) -> Option<Header> {
+    use std::io::Read;
+    let mut input = std::fs::File::open(file).ok()?;
+    let mut head = [0u8; 16];
+    input.read_exact(&mut head).ok()?;
+    if &head[..8] != MAGIC {
+        return None;
+    }
+    let length = usize::try_from(u64::from_le_bytes(head[8..].try_into().ok()?)).ok()?;
+    let mut header = vec![0u8; length];
+    input.read_exact(&mut header).ok()?;
+    let header: Header = serde_json::from_slice(&header).ok()?;
+    if !unchanged(&header.layers) {
+        return None;
+    }
+    // Used: it is the last its eviction removes.
+    if let Ok(handle) = std::fs::File::options().append(true).open(file) {
+        let _ = handle.set_modified(std::time::SystemTime::now());
+    }
+    Some(header)
+}
+
+/// Cooks the stage at `path` into cells on disk for streaming, and gives their index (read back when nothing the map
+/// was cooked from changed). A stage with payloads is cut by them: its base (all but its payloads) and each region
+/// composed one at a time and written as it is read, so no more than one region is held. Each region's objects join
+/// the map's table before its cell is written, its gprims renamed to the table's ids, and a later cook starts from the
+/// last one's table, so a region cooked again leaves every id as it was. A region spanning more than 3 times the
+/// median region (or drawing nothing) is folded into the base. A stage without payloads is read whole and cut into a
+/// grid of `grid`-meter cells (`scene::split_grid`). The arguments are `load`'s; caching must be on.
+pub fn cook(
+    path: &str,
+    body_of: &BodyOf,
+    bodies_key: &str,
+    textures: bool,
+    sun_strength: f32,
+    style: &Style,
+    grid: f32,
+) -> Result<RegionIndex, String> {
+    let index_at = index_file(path, bodies_key, textures, sun_strength, style, grid).ok_or("cooking a map needs the cache (USDCAM_CACHE is off)")?;
+    let previous = read_index(&index_at);
+    if let Some(index) = previous.as_ref().filter(|i| i.fresh()) {
+        return Ok(index.clone());
+    }
+    let started = std::time::Instant::now();
+    let piece = |name: &str| -> Result<PathBuf, String> {
+        file_for(path, textures, sun_strength, style, bodies_key, &format!("cook:{name}")).ok_or_else(|| "no cache file for a cooked piece".to_string())
+    };
+    let regions = scene::regions(path)?;
+    let index = if regions.is_empty() {
+        cook_grid(path, body_of, textures, sun_strength, style, grid, &piece)?
+    } else {
+        cook_regions(path, &regions, previous, body_of, textures, sun_strength, style, &piece)?
+    };
+    if let Err(error) = write_index(&index_at, &index) {
+        tracing::warn!(%error, file = %index_at.display(), "a cooked map's index was not written");
+    }
+    tracing::info!(cells = index.cells.len(), seconds = started.elapsed().as_secs_f64(), "cooked a map into cells");
+    Ok(index)
+}
+
+/// `cook` of a stage without payloads: read whole, then cut into a grid.
+fn cook_grid(
+    path: &str,
+    body_of: &BodyOf,
+    textures: bool,
+    sun_strength: f32,
+    style: &Style,
+    grid: f32,
+    piece: &dyn Fn(&str) -> Result<PathBuf, String>,
+) -> Result<RegionIndex, String> {
+    let (whole, mut layers) = scene::load_with_layers(path, body_of, textures, sun_strength, style)?;
+    layers.sort();
+    layers.dedup();
+    let (mut base, cells) = scene::split_grid(whole, grid);
+    let lamps = std::mem::take(&mut base.lamps);
+    let semantics = scene::Semantics {
+        objects: std::mem::take(&mut base.semantics.objects),
+        classes: std::mem::take(&mut base.semantics.classes),
+        ..Default::default()
+    };
+    let keys: Vec<scene::GridKey> = cells.iter().map(|(key, _)| *key).collect();
+    let mut infos = Vec::with_capacity(cells.len());
+    for (i, ((x, y), cell)) in cells.into_iter().enumerate() {
+        let key = format!("{x}_{y}");
+        let file = piece(&format!("grid:{grid}:{key}"))?;
+        write(&file, &cell, &layers)?;
+        let neighbors = (0..keys.len()).filter(|&j| j != i && (keys[j].0 - x).abs() <= 1 && (keys[j].1 - y).abs() <= 1).collect();
+        infos.push(CellInfo { key, file, bounds: cell.bounds, neighbors });
+    }
+    let base_file = piece(&format!("grid:{grid}:base"))?;
+    write(&base_file, &base, &layers)?;
+    Ok(RegionIndex { base: base_file, cells: infos, lamps, semantics, cell_size: grid, layers: stamped(&layers)? })
+}
+
+/// `cook` of a stage with payloads: its base, then each region alone (`load`'s loop, keeping no region's geometry).
+#[allow(clippy::too_many_arguments)]
+fn cook_regions(
+    path: &str,
+    regions: &[String],
+    previous: Option<RegionIndex>,
+    body_of: &BodyOf,
+    textures: bool,
+    sun_strength: f32,
+    style: &Style,
+    piece: &dyn Fn(&str) -> Result<PathBuf, String>,
+) -> Result<RegionIndex, String> {
+    let shared = scene::shared_layers();
+    let (mut base, mut base_layers, exposure, mut held) = scene::load_portion(path, scene::Portion::Base, Some(&shared), body_of, textures, sun_strength, style)?;
+    // A region's cooked cell names its objects by the last cook's ids: it is read back only when there is that table to
+    // start from, else every region is cooked again.
+    let reuse = previous.is_some();
+    let mut semantics = previous.map(|i| i.semantics).unwrap_or_default();
+    semantics.object_of.clear();
+    semantics.adopt(&mut base.semantics);
+    let mut lamps = std::mem::take(&mut base.lamps);
+    let mut layers = base_layers.clone();
+    let mut read = Vec::with_capacity(regions.len());
+    for region in regions {
+        let file = piece(region)?;
+        let cached = reuse.then(|| read_header(&file)).flatten().and_then(|h| {
+            let exposure = h.exposure?;
+            let layers = h.layers.into_iter().map(|(layer, _, _)| layer).collect();
+            Some(((h.bounds.0.into(), h.bounds.1.into()), layers, h.lamps, exposure, h.sun, h.dome))
+        });
+        let (bounds, region_layers, region_lamps, region_exposure, sun, dome) = match cached {
+            Some(cached) => cached,
+            None => {
+                let (mut scene, region_layers, region_exposure, stage) = scene::load_portion(path, scene::Portion::Region(region), Some(&shared), body_of, textures, sun_strength, style)?;
+                // Held until the next region's is: the layers they share stay read.
+                held = stage;
+                semantics.adopt(&mut scene.semantics);
+                write_with_exposure(&file, &scene, &region_layers, region_exposure)?;
+                (scene.bounds, region_layers, std::mem::take(&mut scene.lamps), region_exposure, scene.sun.take(), scene.dome.take())
+            }
+        };
+        let scale = if region_exposure > 0.0 { exposure / region_exposure } else { 1.0 };
+        lamps.extend(region_lamps.into_iter().map(|mut l| {
+            l.intensity *= scale;
+            l
+        }));
+        base.sun = base.sun.take().or(sun);
+        base.dome = base.dome.take().or(dome);
+        layers.extend(region_layers.iter().cloned());
+        read.push((region.clone(), file, bounds, region_layers));
+    }
+    drop(held);
+    let extent = |b: &(glam::Vec3, glam::Vec3)| (b.1.x - b.0.x).max(b.1.y - b.0.y);
+    let mut extents: Vec<f32> = read.iter().map(|r| extent(&r.2)).filter(|e| *e >= 0.0).collect();
+    extents.sort_by(f32::total_cmp);
+    let median = extents.get(extents.len() / 2).copied().unwrap_or(0.0);
+    let mut merged = scene::Merged::new(base, exposure);
+    let mut folded_gprims = Vec::new();
+    let mut cells = Vec::new();
+    for (key, file, bounds, region_layers) in read {
+        let span = extent(&bounds);
+        if span >= 0.0 && span <= 3.0 * median {
+            cells.push(CellInfo { key, file, bounds, neighbors: Vec::new() });
+            continue;
+        }
+        // Too large to stream as a cell (a road across the map), or nothing to draw: drawn with the base.
+        let (mut scene, _, region_exposure) = read_with_exposure(&file).ok_or_else(|| format!("the cooked region {key} could not be read back"))?;
+        scene.lamps.clear();
+        folded_gprims.extend(std::mem::take(&mut scene.semantics.object_of));
+        merged.add(scene, region_exposure);
+        base_layers.extend(region_layers);
+    }
+    let mut base = merged.finish();
+    base.semantics.object_of.extend(folded_gprims);
+    let base_file = piece("base")?;
+    base_layers.sort();
+    base_layers.dedup();
+    write(&base_file, &base, &base_layers)?;
+    // A cell's neighbors: those whose middle is within one and a half of the map's pitch of its own (on a grid, the
+    // eight around it).
+    let middle = |c: &CellInfo| (c.bounds.0 + c.bounds.1) / 2.0;
+    let mut nearest: Vec<f32> = cells
+        .iter()
+        .map(|c| cells.iter().filter(|o| !std::ptr::eq(*o, c)).map(|o| (middle(o) - middle(c)).truncate().length()).fold(f32::INFINITY, f32::min))
+        .filter(|d| d.is_finite())
+        .collect();
+    nearest.sort_by(f32::total_cmp);
+    let cell_size = nearest.get(nearest.len() / 2).copied().unwrap_or(median);
+    let middles: Vec<glam::Vec3> = cells.iter().map(middle).collect();
+    for (i, cell) in cells.iter_mut().enumerate() {
+        let apart = |j: usize| (middles[j] - middles[i]).truncate().abs().max_element();
+        cell.neighbors = (0..middles.len()).filter(|&j| j != i && apart(j) <= 1.5 * cell_size).collect();
+    }
+    layers.sort();
+    layers.dedup();
+    semantics.object_of.clear();
+    Ok(RegionIndex { base: base_file, cells, lamps, semantics, cell_size, layers: stamped(&layers)? })
 }
 
 const BAKE_MAGIC: &[u8; 8] = b"USDBAKE4";
@@ -489,7 +775,7 @@ fn write_bake(file: &Path, baked: &crate::bake::Baked) -> Result<(), String> {
     let header = serde_json::to_vec(&head).map_err(|e| e.to_string())?;
     let dir = file.parent().ok_or("no cache directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let partial = file.with_extension(format!("{}.partial", std::process::id()));
+    let partial = partial_of(file);
     let mut out = std::io::BufWriter::new(std::fs::File::create(&partial).map_err(|e| e.to_string())?);
     let mut put = |bytes: &[u8]| out.write_all(bytes).map_err(|e| e.to_string());
     put(BAKE_MAGIC)?;
