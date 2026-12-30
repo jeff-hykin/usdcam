@@ -78,6 +78,14 @@ pub struct Settings {
     /// Texels the GPU lights a submission: a long one would trip a driver's watchdog. Left out of a bake's key.
     #[serde(default = "default_gpu_texels_per_submit", skip_serializing)]
     pub gpu_texels_per_submit: u32,
+    /// A texel's brightest bounce sample is capped at this many times the mean of its others (0: not capped): a
+    /// bounce ray landing right beside a lamp would show as a speck ("firefly").
+    #[serde(default = "default_bounce_clamp")]
+    pub bounce_clamp: f32,
+}
+
+fn default_bounce_clamp() -> f32 {
+    4.0
 }
 
 fn default_gpu_texels_per_submit() -> u32 {
@@ -101,7 +109,7 @@ pub const MAX_SLOTS: usize = 4;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, stream_pages: false, slot_lamps: MAX_SLOTS as u32, pages_at_once: default_pages_at_once(), texels_at_once: default_texels_at_once(), gpu: false, gpu_texels_per_submit: default_gpu_texels_per_submit() }
+        Settings { texels_per_meter: 10.0, page_size: 4096, sky_rays: 32, lamp_near: 0.1, bounce_rays: 8, second_bounce_rays: 4, bounces: 2, stream_pages: false, slot_lamps: MAX_SLOTS as u32, pages_at_once: default_pages_at_once(), texels_at_once: default_texels_at_once(), gpu: false, gpu_texels_per_submit: default_gpu_texels_per_submit(), bounce_clamp: default_bounce_clamp() }
     }
 }
 
@@ -269,7 +277,7 @@ fn is_false(value: &bool) -> bool {
 const STREAMED_VERSION: u32 = 3;
 
 /// Changes whenever this module's bake would differ for the same inputs.
-const VERSION: u32 = 17;
+const VERSION: u32 = 18;
 
 /// A mesh's lightmap layout: its triangle soup's uv per vertex in its own meters, and the layout's size in meters.
 struct Layout {
@@ -1238,6 +1246,9 @@ fn texel_light(
     // One bounce: what still surfaces in each (cosine-weighted) direction give back of the lamps' light on them.
     let k = settings.bounce_rays;
     let mut bounce = Vec3::ZERO;
+    // The brightest bounce sample, capped at `Settings::bounce_clamp` times the others' mean (a firefly: one ray
+    // landing beside a lamp).
+    let mut brightest = Vec3::ZERO;
     for j in 0..k {
         // Stratified in radius, cosine weighted.
         let (r, phi) = (((j as f32 + next()) / k as f32).sqrt(), next() * std::f32::consts::TAU);
@@ -1246,6 +1257,16 @@ fn texel_light(
         if dir.dot(face) > 0.0 {
             let given = bounced(from, dir);
             bounce += given;
+            if luminance(given) > luminance(brightest) {
+                brightest = given;
+            }
+        }
+    }
+    if settings.bounce_clamp > 0.0 && k > 1 {
+        let cap = settings.bounce_clamp * luminance(bounce - brightest) / (k - 1) as f32;
+        let peak = luminance(brightest);
+        if peak > cap {
+            bounce -= brightest * (1.0 - cap / peak);
         }
     }
     (e + sky / n as f32 + if k > 0 { bounce / k as f32 } else { Vec3::ZERO }, slots)

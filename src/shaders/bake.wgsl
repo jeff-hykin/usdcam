@@ -14,7 +14,8 @@ struct Params {
     job_base: u32,
     // Past the stage's far side from anywhere in it: a ray to the sky ends there (an infinite one meets nothing).
     far: f32,
-    _b: u32,
+    // `bake::Settings::bounce_clamp`.
+    bounce_clamp: f32,
     _c: u32,
     moon_way: vec3<f32>,
     has_moon: u32,
@@ -470,6 +471,7 @@ fn light_texels(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let k = params.bounce_rays;
     var bounce = vec3<f32>(0.0);
+    var brightest = vec3<f32>(0.0);
     for (var j = 0u; j < k; j++) {
         let r = sqrt((f32(j) + next(&seed)) / f32(k));
         let phi = next(&seed) * TAU;
@@ -477,7 +479,19 @@ fn light_texels(@builtin(global_invocation_id) gid: vec3<u32>) {
         let y = r * sin(phi);
         let dir = normalize(tangent * x + bitangent * y + normal * sqrt(max(1.0 - x * x - y * y, 0.0)));
         if (dot(dir, face) > 0.0) {
-            bounce += bounced(origin, dir);
+            let given = bounced(origin, dir);
+            bounce += given;
+            if (luminance(given) > luminance(brightest)) {
+                brightest = given;
+            }
+        }
+    }
+    // The brightest sample capped at bounce_clamp times the others' mean (a firefly).
+    if (params.bounce_clamp > 0.0 && k > 1u) {
+        let cap = params.bounce_clamp * luminance(bounce - brightest) / f32(k - 1u);
+        let peak = luminance(brightest);
+        if (peak > cap) {
+            bounce -= brightest * (1.0 - cap / peak);
         }
     }
     var total = e + sky_light / f32(count);

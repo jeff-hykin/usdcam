@@ -213,12 +213,15 @@ pub struct Bake {
     pub gpu: bool,
     /// Texels the GPU lights a submission (a long one would trip a driver's watchdog).
     pub gpu_texels_per_submit: u32,
+    /// A texel's brightest bounce sample capped at this many times the mean of its others (0: not capped), so a
+    /// bounce ray landing beside a lamp does not show as a speck.
+    pub bounce_clamp: f32,
 }
 
 impl Default for Bake {
     fn default() -> Self {
         let d = crate::bake::Settings::default();
-        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None, stream_pages: false, pages_at_once: d.pages_at_once, texels_at_once: d.texels_at_once, gpu: true, gpu_texels_per_submit: d.gpu_texels_per_submit }
+        Bake { sky_rays: d.sky_rays, bounces: d.bounces, bounce_rays: d.bounce_rays, second_bounce_rays: d.second_bounce_rays, page_size: d.page_size, texels_per_meter: None, lamps_per_texel: None, stream_pages: false, pages_at_once: d.pages_at_once, texels_at_once: d.texels_at_once, gpu: true, gpu_texels_per_submit: d.gpu_texels_per_submit, bounce_clamp: d.bounce_clamp }
     }
 }
 

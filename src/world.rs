@@ -1014,6 +1014,7 @@ pub(crate) fn build(
             // Where the GPU has ray queries: the bake's key says which lit it.
             gpu: b.gpu && crate::bake::gpu_available(),
             gpu_texels_per_submit: b.gpu_texels_per_submit.max(1),
+            bounce_clamp: b.bounce_clamp.max(0.0),
             ..Default::default()
         };
         // moonShadows 3: the moon's light and still geometry's shadow of it baked too, in a slot where it is the brightest.
