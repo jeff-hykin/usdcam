@@ -85,7 +85,7 @@ pub struct Look {
     /// pinhole). Its distance can follow the scene frame to frame (`Camera::set_focus`).
     pub focus: Option<Focus>,
     /// The stage itself in shiny surfaces (car paint, windows, wet ground), from probes captured around the cameras
-    /// as they go (None: they reflect the sky alone).
+    /// as they go (on by default; None: they reflect the sky alone).
     pub reflections: Option<Reflections>,
     /// A fisheye too wide for one pinhole is drawn as cube faces at this times its focal length: a face has the
     /// lens's detail at its middle and up to twice it across at its edges, so below 1 it draws fewer pixels (0.8: 36%
@@ -118,7 +118,7 @@ impl Default for Look {
             cell_size: 64.0,
             indirect_drawing: false,
             focus: None,
-            reflections: None,
+            reflections: Some(Reflections::default()),
             fisheye_face_scale: 0.8,
             bake: Bake::default(),
         }

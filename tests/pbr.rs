@@ -108,7 +108,7 @@ fn a_mirror_shows_the_stage_behind_the_camera_with_reflections_on() {
         [image.data[i], image.data[i + 1], image.data[i + 2]].map(u16::from)
     };
     // The middle of the ball faces the camera, so it mirrors what is behind it: the red wall.
-    let off = middle(Look::default());
+    let off = middle(Look { reflections: None, ..Look::default() });
     let on = middle(Look { reflections: Some(usdcam::look::Reflections::default()), ..Look::default() });
     assert!(on[0] > 80 && on[0] > 3 * on[1].max(on[2]), "with reflections {on:?}");
     assert!(off[0] < on[0] / 2, "without {off:?}, with {on:?}");

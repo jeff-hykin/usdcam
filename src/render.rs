@@ -577,6 +577,11 @@ pub(crate) struct Engine {
     /// `Look::reflections`, and the cubes drawn for it by cell (x, y, height).
     reflections: Option<crate::look::Reflections>,
     probes: HashMap<(i32, i32, i32), Probe>,
+    /// A camera's reflection cube was not on the GPU yet when a frame began (`settle_cubes`).
+    cubes_missing: bool,
+    /// The cameras' environment light before any took a cube (`aim_probes`): what a cube's faces are drawn with, so
+    /// a cube never holds another's reflections (and one drawn is the same whatever was drawn before it).
+    base_environment: Option<Option<EnvironmentMapLight>>,
     /// The cells wanted next (nearest a camera first), and the cube being drawn.
     probe_queue: Vec<((i32, i32, i32), glam::Vec3)>,
     capture: Option<Capture>,
@@ -719,7 +724,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default() };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default() };
         engine.probe_key = options.reflections.and_then(|r| probe_key(&engine.built, &r, options));
         // The materials' textures a batch at a time, then the bake's large images in pieces, before the first frame.
         let staged = std::mem::take(&mut engine.built.staged);
@@ -1121,7 +1126,7 @@ impl Engine {
         let mut last = (usize::MAX, false);
         let mut stalled = 0;
         for round in 0..MAX_REDRAWS {
-            let settling = self.settle_environment() | self.settle_splats() | self.draw_still();
+            let settling = self.settle_environment() | self.settle_splats() | self.draw_still() | self.settle_cubes();
             let waiting = self.waiting_count();
             if !settling && waiting == 0 {
                 return;
@@ -1233,6 +1238,26 @@ impl Engine {
         }
         self.splats_ready = ready;
         true
+    }
+
+    /// Whether the frame is to be drawn again for the cameras' reflection cubes (`aim_probes`): one an active camera
+    /// reflects is not on the GPU yet, or was not when this frame began (Bevy reads a light's images before it
+    /// prepares new ones, so the frame after has it).
+    fn settle_cubes(&mut self) -> bool {
+        let world = self.apps.main.world_mut();
+        let wanted: Vec<AssetId<Image>> = self
+            .cameras
+            .iter()
+            .filter(|&&e| world.get::<Camera>(e).is_some_and(|c| c.is_active))
+            .filter_map(|&e| world.get::<EnvironmentMapLight>(e).map(|l| l.specular_map.id()))
+            .collect();
+        let Some(render) = self.apps.sub_apps.get(&RenderApp.intern()).map(|r| r.world()) else { return false };
+        let images = render.resource::<RenderAssets<GpuImage>>();
+        if wanted.iter().any(|id| images.get(*id).is_none()) {
+            self.cubes_missing = true;
+            return true;
+        }
+        std::mem::take(&mut self.cubes_missing)
     }
 
     /// Whether any active camera has the sky's environment map still to filter.
@@ -1561,6 +1586,15 @@ struct Capture {
     environment: Option<EnvironmentMapLight>,
 }
 
+/// Meters between the heights cubes are drawn at: a camera's cube is drawn at its own height, to this.
+const PROBE_HEIGHT_STEP: f32 = 0.25;
+
+/// The cell (ground cells `spacing` on a side, heights `PROBE_HEIGHT_STEP` apart) whose cube a camera at `eye`
+/// reflects.
+fn probe_cell(eye: Vec3, spacing: f32) -> (i32, i32, i32) {
+    ((eye.x / spacing).floor() as i32, (eye.y / spacing).floor() as i32, (eye.z / PROBE_HEIGHT_STEP).round() as i32)
+}
+
 /// The key the reflection cubes are kept on disk under: the bake's (all the still light was made from), and what
 /// else the cubes are drawn with. None without a bake (nothing says the stage is the same next time).
 fn probe_key(built: &crate::world::Built, r: &crate::look::Reflections, options: &Options) -> Option<u64> {
@@ -1572,7 +1606,7 @@ fn probe_key(built: &crate::world::Built, r: &crate::look::Reflections, options:
 }
 
 /// The format of a cube kept on disk (`cube_levels`'s bytes), in its key.
-const CUBE_FORMAT: u32 = 1;
+const CUBE_FORMAT: u32 = 4;
 
 /// Where a cell's cube is kept (`probe_key`), None when cubes are not kept.
 fn cube_file(key: Option<u64>, cell: (i32, i32, i32), center: glam::Vec3) -> Option<std::path::PathBuf> {
@@ -1608,12 +1642,12 @@ impl Engine {
         let cells = |reach: i32| -> Vec<((i32, i32, i32), glam::Vec3, f32)> {
             let mut out: Vec<((i32, i32, i32), glam::Vec3, f32)> = Vec::new();
             for eye in &eyes {
-                let (cx, cy, cz) = ((eye.x / s).floor() as i32, (eye.y / s).floor() as i32, (eye.z / s).floor() as i32);
+                let (cx, cy, cz) = probe_cell(*eye, s);
                 for dx in -reach..=reach {
                     for dy in -reach..=reach {
                         let key = (cx + dx, cy + dy, cz);
                         if !out.iter().any(|w| w.0 == key) {
-                            let center = glam::Vec3::new((key.0 as f32 + 0.5) * s, (key.1 as f32 + 0.5) * s, (eye.z * 4.0).round() / 4.0);
+                            let center = glam::Vec3::new((key.0 as f32 + 0.5) * s, (key.1 as f32 + 0.5) * s, key.2 as f32 * PROBE_HEIGHT_STEP);
                             let near = eyes.iter().map(|e| e.distance(center)).fold(f32::MAX, f32::min);
                             out.push((key, center, near));
                         }
@@ -1794,7 +1828,10 @@ impl Engine {
         let (near, clear) = (self.near, self.built.clear);
         let sky = self.built.sky.as_ref().map(|s| s.sky.clone());
         let world = self.apps.main.world_mut();
-        let environment = self.cameras.first().and_then(|&e| world.get::<EnvironmentMapLight>(e).cloned());
+        let environment = match &self.base_environment {
+            Some(base) => base.clone(),
+            None => self.cameras.first().and_then(|&e| world.get::<EnvironmentMapLight>(e).cloned()),
+        };
         let mut faces = Vec::new();
         for (k, [right, down, forward]) in CUBE_FACES.iter().enumerate() {
             let handle = ManualTextureViewHandle(PROBE_TARGET - k as u32);
@@ -1861,13 +1898,11 @@ impl Engine {
         image.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
         let world = self.apps.main.world_mut();
         let specular = world.resource_mut::<Assets<Image>>().add(image);
-        // What is not baked takes its diffuse light as the cameras do (the reflections are the specular alone).
+        // What is not baked takes its diffuse light as the cameras do (the reflections are the specular alone): none
+        // more when they have no environment of their own.
         let diffuse = match environment {
             Some(light) => light.diffuse_map,
-            None => {
-                let a = self.built.ambient;
-                EnvironmentMapLight::solid_color(&mut world.resource_mut::<Assets<Image>>(), Color::linear_rgb(a.x, a.y, a.z)).diffuse_map
-            }
+            None => EnvironmentMapLight::solid_color(&mut world.resource_mut::<Assets<Image>>(), Color::BLACK).diffuse_map,
         };
         let s = r.spacing.max(1.0);
         let light = EnvironmentMapLight { diffuse_map: diffuse, specular_map: specular, intensity: 1.0, rotation: Quat::IDENTITY, affects_lightmapped_mesh_diffuse: false };
@@ -1898,9 +1933,22 @@ impl Engine {
             return;
         }
         let world = self.apps.main.world_mut();
+        if self.base_environment.is_none() {
+            // Taken before any camera reflects a cube, and only once the sky's own is made (nothing left filtering).
+            if self.cameras.iter().any(|&c| world.get::<GeneratedEnvironmentMapLight>(c).is_some()) {
+                return;
+            }
+            self.base_environment = Some(self.cameras.first().and_then(|&e| world.get::<EnvironmentMapLight>(e).cloned()));
+        }
         for &(index, eye, _) in views {
             let Some(&camera) = self.cameras.get(index) else { continue };
-            let Some(nearest) = self.probes.values().min_by(|a, b| a.center.distance_squared(eye).total_cmp(&b.center.distance_squared(eye))) else { continue };
+            // Its own cell's cube, else the nearest (ties by cell, so every run picks the same).
+            let s = r.spacing.max(1.0);
+            let own = probe_cell(eye, s);
+            let nearest = self.probes.get(&own).or_else(|| {
+                self.probes.iter().min_by(|a, b| a.1.center.distance_squared(eye).total_cmp(&b.1.center.distance_squared(eye)).then(a.0.cmp(b.0))).map(|(_, p)| p)
+            });
+            let Some(nearest) = nearest else { continue };
             let Some(cube) = world.get::<EnvironmentMapLight>(nearest.entity).map(|l| l.specular_map.clone()) else { continue };
             // The sky's own environment still being filtered (`settle_environment`) keeps its map until it is done.
             if world.get::<GeneratedEnvironmentMapLight>(camera).is_some() {
@@ -1938,12 +1986,18 @@ impl Engine {
                 camera.is_active = true;
             }
         }
-        // Drawn once every pipeline the faces need is made (they are queued by the first draw), or no more are coming.
+        // Drawn once every pipeline the faces need is made (they are queued by the first draw), or none has come for
+        // `STALLED_REDRAWS` draws in a row (one the driver never makes): a cube drawn with pipelines still compiling
+        // leaves things out, and is kept on disk so.
         self.apps.update();
-        let mut last = usize::MAX;
+        let (mut last, mut stalled) = (usize::MAX, 0);
         for _ in 0..MAX_REDRAWS {
             let waiting = self.waiting_count();
-            if waiting == 0 || waiting == last {
+            if waiting == 0 {
+                break;
+            }
+            stalled = if waiting == last { stalled + 1 } else { 0 };
+            if stalled >= STALLED_REDRAWS {
                 break;
             }
             last = waiting;
