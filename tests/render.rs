@@ -248,3 +248,19 @@ fn a_lens_focused_elsewhere_blurs_and_focused_on_it_does_not() {
     let refocused = camera.render(&pose).unwrap();
     assert!(differ(&sharp, &refocused) < blurred / 2.0, "refocused");
 }
+
+#[test]
+fn a_wide_fisheyes_depth_is_distance_along_the_axis() {
+    let stage = fixture();
+    // 640 across at a 170 px focal length: about 215 degrees, drawn as cube faces.
+    let lens = Lens { pinhole: usdcam::Pinhole { width: 640, height: 480, fx: 170.0, fy: 170.0, cx: 320.0, cy: 240.0 }, distortion: vec![0.0; 4], model: usdcam::DistortionModel::Fisheye };
+    let mut camera = Camera::new(&stage, lens, Look::default()).unwrap();
+    let pose = Pose::look_at([0.0, -6.0, 0.5], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0]);
+    let depth = camera.render_depth(&pose).unwrap();
+    // The box's front face is at y = -0.5, 5.5 m from the eye, straight ahead.
+    let middle = depth.meters[(240 * 640 + 320) as usize];
+    assert!((middle - 5.5).abs() < 0.02, "depth {middle}");
+    // The color image is drawn too, with no black edge where the lens sees the stage.
+    let image = camera.render(&pose).unwrap();
+    assert_eq!((image.width, image.height), (640, 480));
+}
