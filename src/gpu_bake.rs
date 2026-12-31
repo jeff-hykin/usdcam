@@ -173,6 +173,8 @@ fn device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::Limits), String> {
                 ..Default::default()
             }))
             .map_err(|e| format!("no bake device: {e}"))?;
+            // An error no scope takes (one bake's out of memory) is logged, not a panic of the thread baking.
+            device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| tracing::error!(%error, "the bake's GPU")));
             Ok((device, queue, limits))
         })
         .clone()
@@ -183,6 +185,8 @@ impl GpuBaker {
     /// placements for its TLAS, too many cut-out masks).
     pub fn new(inputs: &Inputs, light: &Light, reaches: &[f32], settings: &Settings) -> Result<GpuBaker, String> {
         let (device, queue, limits) = device()?;
+        // Out of GPU memory (a large map's cell and its neighbors beside the renderer's meshes): the bake goes to the CPU.
+        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         if inputs.placements.len() as u64 > u64::from(limits.max_tlas_instance_count).min(1 << 24) {
             return Err(format!("{} placements, past the TLAS's {}", inputs.placements.len(), limits.max_tlas_instance_count));
         }
@@ -448,6 +452,9 @@ impl GpuBaker {
             moon_irradiance: moon.map_or([0.0; 3], |m| m.1.to_array()),
             lamp_near: settings.lamp_near,
         };
+        if let Some(error) = pollster::block_on(memory.pop()) {
+            return Err(format!("the bake's acceleration structures: {error}"));
+        }
         Ok(GpuBaker { device, queue, pipeline, probe, layout, tlas, _blases: blases, positions, uvs, placed, materials, lamps, sky, sampler, masks, params, per_submit: settings.gpu_texels_per_submit.max(1) })
     }
 
@@ -466,7 +473,17 @@ impl GpuBaker {
         Ok(self.run(&self.probe, &jobs, &[])?.into_iter().map(|(l, _)| (l.x >= 0.0).then_some((l.x, l.y as u32))).collect())
     }
 
+    /// `run_jobs`, its batch left to the CPU when the GPU runs out of memory.
     fn run(&self, pipeline: &wgpu::ComputePipeline, jobs: &[GpuJob], lamp_ids: &[u32]) -> Result<Vec<(glam::Vec3, [u8; 2 * MAX_SLOTS])>, String> {
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let lit = self.run_jobs(pipeline, jobs, lamp_ids);
+        match pollster::block_on(memory.pop()) {
+            Some(error) => Err(format!("out of GPU memory: {error}")),
+            None => lit,
+        }
+    }
+
+    fn run_jobs(&self, pipeline: &wgpu::ComputePipeline, jobs: &[GpuJob], lamp_ids: &[u32]) -> Result<Vec<(glam::Vec3, [u8; 2 * MAX_SLOTS])>, String> {
         if jobs.is_empty() {
             return Ok(Vec::new());
         }
