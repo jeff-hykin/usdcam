@@ -226,16 +226,23 @@ pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, 
     for m in &scene.meshes {
         bytes(bytemuck::cast_slice(&m.vertices));
     }
+    // Moving bodies are left out of the bake, so where they stand (a robot's start pose) must not change its key.
     for p in &scene.placements {
-        bytes(&[u8::from(still(p.body))]);
-        bytes(bytemuck::cast_slice(&p.transform.to_cols_array()));
-        bytes(&(p.mesh as u64).to_le_bytes());
-        bytes(&p.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
+        let still = still(p.body);
+        bytes(&[u8::from(still)]);
+        if still {
+            bytes(bytemuck::cast_slice(&p.transform.to_cols_array()));
+            bytes(&(p.mesh as u64).to_le_bytes());
+            bytes(&p.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
+        }
     }
     for part in &scene.parts {
-        bytes(&[u8::from(still(part.body))]);
-        bytes(&part.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
-        bytes(bytemuck::cast_slice(&part.vertices));
+        let still = still(part.body);
+        bytes(&[u8::from(still)]);
+        if still {
+            bytes(&part.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
+            bytes(bytemuck::cast_slice(&part.vertices));
+        }
     }
     if let Some((way, irradiance)) = light.moon {
         // The moon's bake has its own version (3: a texel's share of it, its bounce, its picture), so a change to it leaves lamp-only bakes be.

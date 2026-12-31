@@ -178,6 +178,24 @@ fn what_moves_is_not_baked() {
 }
 
 #[test]
+fn where_a_moving_body_stands_does_not_change_the_bake_key() {
+    let (mut scene, lamp) = stage();
+    scene.placements[0].body = Some(3);
+    let sky = |_: Vec3| Vec3::ZERO;
+    let settings = Settings { texels_per_meter: 8.0, page_size: 512, sky_rays: 4, lamp_near: 0.1, bounce_rays: 0, second_bounce_rays: 0, bounces: 2, stream_pages: false, slot_lamps: 4, ..Default::default() };
+    let light = Light { lamps: std::slice::from_ref(&lamp), sky: &sky, moon: None };
+    let still = |body: Option<usize>| body.is_none();
+    let before = usdcam::bake::key(&scene, &still, &light, &settings);
+    scene.placements[0].transform = Mat4::from_translation(Vec3::new(-3., 2., 0.1));
+    assert_eq!(before, usdcam::bake::key(&scene, &still, &light, &settings), "a robot spawned elsewhere must reuse the bake");
+    // A still placement moving does change it.
+    scene.placements[0].body = None;
+    let still_here = usdcam::bake::key(&scene, &still, &light, &settings);
+    scene.placements[0].transform = Mat4::from_translation(Vec3::new(5., 2., 0.1));
+    assert_ne!(still_here, usdcam::bake::key(&scene, &still, &light, &settings));
+}
+
+#[test]
 fn a_cone_lamp_shapes_light_as_a_blender_spot() {
     // Cycles' spot mask (intern/cycles/kernel/light/spot.h): smoothstep((cos - cos_half) / ((1 - cos_half) blend)).
     let cos_half = 60f32.to_radians().cos();
