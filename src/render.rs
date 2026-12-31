@@ -1443,6 +1443,7 @@ impl Engine {
             if !passes.is_empty() {
                 let line = passes.iter().take(14).map(|(ms, name)| format!("{name} {ms:.2}")).collect::<Vec<_>>().join(", ");
                 GPU_TIMES.with(|g| *g.borrow_mut() = Some(line));
+                GPU_PASSES.with(|g| *g.borrow_mut() = passes.iter().map(|(ms, name)| (name.clone(), *ms)).collect());
             }
         }
         FRAME_TIMES.with(|t| {
@@ -1842,6 +1843,8 @@ impl Engine {
 thread_local! {
     /// USDCAM_GPU_TIMING: the passes' GPU times (Bevy's render diagnostics), the largest first, logged with the frame times.
     static GPU_TIMES: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// USDCAM_GPU_TIMING: every pass's smoothed GPU milliseconds a frame, the largest first (`gpu_passes`).
+    static GPU_PASSES: std::cell::RefCell<Vec<(String, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// USDCAM_FRAME_TIMING=1: where a frame's time goes, logged each 300 frames.
     static FRAME_TIMES: std::cell::RefCell<FrameTimes> = std::cell::RefCell::new(FrameTimes::default());
 }
@@ -1892,6 +1895,13 @@ impl Lap {
         FRAME_TIMES.with(|t| t.borrow_mut().last[at] += seconds);
         self.0 = now;
     }
+}
+
+/// With USDCAM_GPU_TIMING (Vulkan, DX12): each render pass's GPU milliseconds a frame (Bevy's smoothed render
+/// diagnostics, nested passes under their parent's path), the largest first, as of the last frame drawn on this
+/// thread; empty when nothing is timed.
+pub fn gpu_passes() -> Vec<(String, f64)> {
+    GPU_PASSES.with(|g| g.borrow().clone())
 }
 
 /// Diagnostics: the milliseconds the last frame drawn on this thread spent in each part (the Bevy update and its
