@@ -319,7 +319,7 @@ pub(crate) fn evict(dir: &Path, keep: &Path) {
     };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages" || x == "cube" || x == "index"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages" || x == "cube" || x == "index" || x == "ready"))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))
@@ -784,6 +784,96 @@ fn read_bake_as(file: &Path, pages: bool) -> Option<crate::bake::Baked> {
     Some(baked)
 }
 
+const READY_MAGIC: &[u8; 8] = b"USDRDY01";
+
+/// A bake's textures as the GPU takes them (`world::build`): its atlas (BC6H or Rgb9e5), its lamp slots' pool and
+/// their grid, kept beside the bake so a start reads them instead of the bake's pages (packing those took seconds).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReadyLightmap {
+    pub bc6h: bool,
+    pub pages: u32,
+    pub pool_height: u32,
+    pub cells: u32,
+    pub census: [[u32; 2]; 5],
+    #[serde(skip)]
+    pub atlas: Vec<u8>,
+    #[serde(skip)]
+    pub pool: Vec<u8>,
+    #[serde(skip)]
+    pub grid: Vec<u8>,
+}
+
+fn ready_file(key: u64, how: u64) -> Option<PathBuf> {
+    Some(directory()?.join(format!("{key:016x}-{how:016x}.ready")))
+}
+
+/// The bake under `key` without its pages and slots, and its textures as packed `how` (`ReadyLightmap`), when both are kept.
+pub(crate) fn ready_lightmap(key: u64, how: u64) -> Option<(crate::bake::Baked, ReadyLightmap)> {
+    read_ready(&ready_file(key, how)?, &directory()?.join(format!("{key:016x}.bake")))
+}
+
+/// `ready_lightmap` from these files.
+fn read_ready(file: &Path, bake: &Path) -> Option<(crate::bake::Baked, ReadyLightmap)> {
+    use std::io::Read;
+    let mut input = std::fs::File::open(&file).ok()?;
+    let mut head = [0u8; 16];
+    input.read_exact(&mut head).ok()?;
+    if &head[..8] != READY_MAGIC {
+        return None;
+    }
+    let mut header = vec![0u8; u64::from_le_bytes(head[8..16].try_into().ok()?) as usize];
+    input.read_exact(&mut header).ok()?;
+    let mut ready: ReadyLightmap = serde_json::from_slice(&header).ok()?;
+    let mut lengths = [0u8; 24];
+    input.read_exact(&mut lengths).ok()?;
+    let length = |i: usize| u64::from_le_bytes(lengths[8 * i..8 * i + 8].try_into().unwrap_or_default()) as usize;
+    let size = std::fs::metadata(file).ok()?.len() as usize;
+    if 16 + header.len() + 24 + length(0) + length(1) + length(2) != size {
+        return None;
+    }
+    let layout = read_bake_as(bake, false)?;
+    for (blob, n) in [(&mut ready.atlas, length(0)), (&mut ready.pool, length(1)), (&mut ready.grid, length(2))] {
+        *blob = vec![0u8; n];
+        input.read_exact(blob).ok()?;
+    }
+    // Touched, so eviction keeps what is used.
+    for f in [file, bake] {
+        let _ = std::fs::File::options().append(true).open(f).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    }
+    Some((layout, ready))
+}
+
+/// Keeps `ready` beside the bake under `key`, as packed `how`.
+pub(crate) fn store_ready_lightmap(key: u64, how: u64, ready: &ReadyLightmap) {
+    let Some(file) = ready_file(key, how) else { return };
+    if let Err(error) = write_ready(&file, ready) {
+        tracing::warn!(%error, file = %file.display(), "the bake's packed textures could not be cached");
+    }
+}
+
+fn write_ready(file: &Path, ready: &ReadyLightmap) -> Result<(), String> {
+    let header = serde_json::to_vec(ready).map_err(|e| e.to_string())?;
+    let dir = file.parent().ok_or("no cache directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let partial = partial_of(file);
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&partial).map_err(|e| e.to_string())?);
+    let mut put = |bytes: &[u8]| out.write_all(bytes).map_err(|e| e.to_string());
+    put(READY_MAGIC)?;
+    put(&(header.len() as u64).to_le_bytes())?;
+    put(&header)?;
+    for blob in [&ready.atlas, &ready.pool, &ready.grid] {
+        put(&(blob.len() as u64).to_le_bytes())?;
+    }
+    for blob in [&ready.atlas, &ready.pool, &ready.grid] {
+        put(blob)?;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+    std::fs::rename(&partial, file).map_err(|e| e.to_string())?;
+    evict(dir, file);
+    Ok(())
+}
+
 fn write_bake(file: &Path, baked: &crate::bake::Baked) -> Result<(), String> {
     let mut head = baked.clone_without_pages();
     if let Some(moon) = &mut head.moon {
@@ -842,6 +932,37 @@ mod tests {
             assert_eq!(back.slots, baked.slots);
             assert_eq!(back.mesh_uvs, baked.mesh_uvs);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bakes_packed_textures_read_back_with_its_layout() {
+        let dir = std::env::temp_dir().join(format!("usdcam-ready-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let baked = crate::bake::Baked {
+            page_size: 4,
+            pages: vec![vec![[half::f16::ONE; 4]; 16]],
+            slots: vec![vec![[1, 2, 3, 4, 5, 6, 7, 8]; 16]],
+            mesh_uvs: vec![Some(vec![[0.25; 2]; 3])],
+            mesh_texels: vec![Some([8.0, 4.0])],
+            placements: Vec::new(),
+            parts: Vec::new(),
+            page_bounds: Vec::new(),
+            moon: None,
+        };
+        let (bake, file) = (dir.join("k.bake"), dir.join("k.ready"));
+        write_bake(&bake, &baked).unwrap();
+        let ready = ReadyLightmap { bc6h: true, pages: 1, pool_height: 2, cells: 3, census: [[1, 2]; 5], atlas: vec![7; 16], pool: vec![9; 8], grid: vec![1, 2, 3] };
+        write_ready(&file, &ready).unwrap();
+        let (layout, back) = read_ready(&file, &bake).expect("reads back");
+        assert!(layout.pages.is_empty() && layout.slots.is_empty());
+        assert_eq!(layout.mesh_uvs, baked.mesh_uvs);
+        assert_eq!((back.bc6h, back.pages, back.pool_height, back.cells, back.census), (true, 1, 2, 3, [[1, 2]; 5]));
+        assert_eq!((back.atlas, back.pool, back.grid), (ready.atlas, ready.pool, ready.grid));
+        // Cut short, it is not read.
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(read_ready(&file, &bake).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

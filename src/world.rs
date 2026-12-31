@@ -720,6 +720,8 @@ fn bc6h_atlas(pages: Vec<Vec<[half::f16; 4]>>, size: u32, across: u32, down: u32
 pub(crate) const SLOT_TILE: u32 = 64;
 /// Tiles a row of the slots' pool holds (shaders/baked_ao.wesl `SLOT_POOL_ACROSS`).
 pub(crate) const SLOT_POOL_ACROSS: u32 = 256;
+/// Changes whenever `pack_lightmap` would pack a bake otherwise (its packed textures kept, `cache::ReadyLightmap`).
+const READY_VERSION: u32 = 1;
 
 /// Linear rgb (non-negative) as wgpu's Rgb9e5Ufloat: three 9-bit mantissas sharing a 5-bit exponent (half the bytes
 /// of Rgba16Float, the same range a light needs).
@@ -738,6 +740,129 @@ fn pack_slot(t: &[u8; 2 * crate::bake::MAX_SLOTS], keep: usize) -> [u8; 4] {
         }
     }
     out
+}
+
+/// The bake's pages and slots as the GPU takes them: the atlas (BC6H or Rgb9e5, a grid of pages `across` wide) and
+/// the lamp slots' pool and grid; each page let go once packed.
+#[allow(clippy::too_many_arguments)]
+fn pack_lightmap(mut pages: Vec<Vec<[half::f16; 4]>>, mut slot_pages: Vec<Vec<[u8; 2 * crate::bake::MAX_SLOTS]>>, size: u32, count: u32, across: u32, down: u32, bc6h: bool, keep: usize) -> crate::cache::ReadyLightmap {
+    let width = across * size;
+    let packed = if bc6h { bc6h_atlas(std::mem::take(&mut pages), size, across, down) } else {
+        let mut packed = vec![0u8; (width * down * size * 4) as usize];
+        // Each page let go once packed, so the bake is never held twice over.
+        for (k, texels) in std::mem::take(&mut pages).into_iter().enumerate() {
+            let (px, py) = (k as u32 % across * size, k as u32 / across * size);
+            for y in 0..size {
+                for x in 0..size {
+                    let t = texels[(y * size + x) as usize];
+                    let at = (((py + y) * width + px + x) * 4) as usize;
+                    packed[at..at + 4].copy_from_slice(&rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]).to_le_bytes());
+                }
+            }
+        }
+        packed
+    };
+    // The lamps each texel is lit by live, laid out alike: two lamps (bytes 0..4 of its slots, then 4..8) in an
+    // rgba8 texel each, read texel by texel (lamp indices do not blend); a 1x1 blank when the bake keeps fewer.
+    // Both filled in one pass, each page of slots let go once read.
+    // The lamps each texel is lit by live, laid out alike: up to four in an rgba8 texel, a byte each (the lamp plus
+    // one in its low seven bits, its top bit set when still geometry leaves it unshadowed), read texel by texel
+    // (lamp indices do not blend). One texture where two (a byte a lamp and a byte its share) took twice the GPU
+    // memory: a street's 16k-square atlas is 1 GB of it. The moon's share is soft, so its byte holds it in 126
+    // steps: low seven bits 65 to 127, then the same with the top bit set.
+    let pack = |t: &[u8; 2 * crate::bake::MAX_SLOTS]| pack_slot(t, keep);
+    // Only the tiles some lamp or the moon reaches go to the GPU, each as narrow as it needs: a tile's lamps (the
+    // most a texel there has: 1, 2 or 4 bytes) and its moon share (a byte) are each a "piece" in some channels of
+    // a SLOT_TILE-square cell of one rgba8 pool, four one-byte pieces or two two-byte pieces sharing a cell (most
+    // of a street's tiles hold only the moon, or a lamp and the moon: a full four bytes everywhere was 1 GB). A
+    // grid two texels a tile (its lamps, then its moon) names each piece: its cell plus one (r, g), its first
+    // channel (b) and its width (a); 0 none. Shaders: baked_ao.wesl.
+    let (tiles_across, tiles_down) = (width / SLOT_TILE, down * size / SLOT_TILE);
+    let mut grid = vec![0u8; (2 * tiles_across * tiles_down * 4) as usize];
+    let mut pool: Vec<u8> = Vec::new();
+    let mut cells = 0u32;
+    // The cell still taking pieces of each width (1 and 2), and its next free channel.
+    let mut open: [Option<(u32, u8)>; 3] = [None; 3];
+    let mut census = [[0u32; 2]; 5];
+    let pool_width = (SLOT_POOL_ACROSS * SLOT_TILE) as usize;
+    for (k, texels) in std::mem::take(&mut slot_pages).into_iter().enumerate() {
+        let (px, py) = (k as u32 % across * size, k as u32 / across * size);
+        for ty in 0..size / SLOT_TILE {
+            for tx in 0..size / SLOT_TILE {
+                let tile: Vec<[u8; 4]> = (0..SLOT_TILE * SLOT_TILE).map(|n| pack(&texels[((ty * SLOT_TILE + n / SLOT_TILE) * size + tx * SLOT_TILE + n % SLOT_TILE) as usize])).collect();
+                let is_moon = |b: u8| (b & 0x7f) > 64;
+                // Each texel's lamps first in its bytes, the moon's byte apart.
+                let split: Vec<([u8; 4], u8)> = tile
+                    .iter()
+                    .map(|t| {
+                        let mut lamps = [0u8; 4];
+                        let mut n = 0;
+                        let mut moon = 0u8;
+                        for &b in t {
+                            if b == 0 {
+                                continue;
+                            }
+                            if is_moon(b) {
+                                moon = b;
+                            } else {
+                                lamps[n] = b;
+                                n += 1;
+                            }
+                        }
+                        (lamps, moon)
+                    })
+                    .collect();
+                let lamps = split.iter().map(|(l, _)| l.iter().filter(|&&b| b != 0).count()).max().unwrap_or(0);
+                let moon = split.iter().any(|(_, m)| *m != 0);
+                if lamps == 0 && !moon {
+                    continue;
+                }
+                census[lamps.min(4)][usize::from(moon)] += 1;
+                let (gx, gy) = (px / SLOT_TILE + tx, py / SLOT_TILE + ty);
+                let pieces = [(if lamps == 0 { 0 } else if lamps == 1 { 1 } else if lamps == 2 { 2 } else { 4 }, 0usize), (u8::from(moon), 1)];
+                for (wide, which) in pieces {
+                    if wide == 0 {
+                        continue;
+                    }
+                    // A cell for it: a new one for a four-byte piece, else the open one of its width (a new one
+                    // once that is full).
+                    let (cell, channel) = match (wide, open[wide as usize % 3]) {
+                        (1 | 2, Some((c, ch))) if ch + wide <= 4 => (c, ch),
+                        _ => {
+                            cells += 1;
+                            (cells - 1, 0)
+                        }
+                    };
+                    if wide < 4 {
+                        open[wide as usize % 3] = if channel + wide < 4 { Some((cell, channel + wide)) } else { None };
+                    }
+                    let (row, col) = (cell / SLOT_POOL_ACROSS, cell % SLOT_POOL_ACROSS);
+                    let need = ((row + 1) * SLOT_TILE) as usize * pool_width * 4;
+                    if pool.len() < need {
+                        pool.resize(need, 0);
+                    }
+                    for (n, (l, m)) in split.iter().enumerate() {
+                        let (r, c) = (n as u32 / SLOT_TILE, n as u32 % SLOT_TILE);
+                        let at = (((row * SLOT_TILE + r) as usize * pool_width) + (col * SLOT_TILE + c) as usize) * 4 + channel as usize;
+                        if which == 0 {
+                            pool[at..at + wide as usize].copy_from_slice(&l[..wide as usize]);
+                        } else {
+                            pool[at] = *m;
+                        }
+                    }
+                    let at = ((gy * 2 * tiles_across + 2 * gx + which as u32) * 4) as usize;
+                    grid[at..at + 2].copy_from_slice(&((cell + 1) as u16).to_le_bytes());
+                    grid[at + 2] = channel;
+                    grid[at + 3] = wide;
+                }
+            }
+        }
+    }
+    if pool.is_empty() {
+        pool = vec![0; 4];
+    }
+    let pool_height = (pool.len() / 4 / pool_width).max(1) as u32;
+    crate::cache::ReadyLightmap { bc6h, pages: count, pool_height, cells, census, atlas: packed, pool, grid }
 }
 
 /// One page's slots packed alone (as the atlas's are, `world::build`): its tiles' grid entries (two a tile, cell
@@ -1558,6 +1683,15 @@ pub(crate) fn build(
     let mut bake_key: Option<u64> = None;
     // A large map's cells each bake their own (`bake_cell`), their pages streamed with the base's.
     let mut cell_bake: Option<CellBake> = None;
+    // The bake's textures as packed on an earlier start (`cache::ReadyLightmap`), and what they were packed with.
+    let mut ready: Option<crate::cache::ReadyLightmap> = None;
+    let keep = 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize;
+    let ready_how = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (READY_VERSION, BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed), keep, SLOT_TILE, SLOT_POOL_ACROSS).hash(&mut h);
+        h.finish()
+    };
     let mut baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
         let started = std::time::Instant::now();
         let sky = bake_sky(scene, options);
@@ -1581,6 +1715,10 @@ pub(crate) fn build(
             let file = crate::cache::streamed_pages(key).unwrap_or_else(|| std::env::temp_dir().join(format!("usdcam-{key:016x}-{}.pages", std::process::id())));
             pages_file = Some(file.clone());
             bake_streamed(scene, &still, &light, &settings, None, key, &file)
+        } else if let Some((layout, packed)) = crate::cache::ready_lightmap(key, ready_how) {
+            // Its textures packed on an earlier start: its pages and slots are not read at all.
+            ready = Some(packed);
+            layout
         } else {
             crate::cache::baked(key, || crate::bake::bake(scene, &still, &light, &settings))
         };
@@ -1604,7 +1742,7 @@ pub(crate) fn build(
     let mut page_streamer: Option<crate::page_stream::PageStreamer> = None;
     let page_bounds = baked.as_ref().map(|b| b.page_bounds.clone()).unwrap_or_default();
     // Read without its pages (`cache::baked_layout`), a streamed bake's count is its bounds'.
-    let page_count = if pages.is_empty() { page_bounds.len() } else { pages.len() };
+    let page_count = ready.as_ref().map_or(if pages.is_empty() { page_bounds.len() } else { pages.len() }, |r| r.pages as usize);
     // A large map's cells bring pages of their own: the atlas is made even when its base bakes none.
     materials.lightmap = (page_count > 0 || cell_bake.is_some()).then(|| {
         let (size, count) = (page_size, page_count as u32);
@@ -1647,131 +1785,24 @@ pub(crate) fn build(
             page_streamer = Some(streamer);
             return crate::render::Lightmap { atlas, slots, more_slots, across: crate::page_stream::across(size), page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None, moon };
         }
-        let packed = if bc6h { bc6h_atlas(std::mem::take(&mut pages), size, across, down) } else {
-            let mut packed = vec![0u8; (width * down * size * 4) as usize];
-            // Each page let go once packed, so the bake is never held twice over.
-            for (k, texels) in std::mem::take(&mut pages).into_iter().enumerate() {
-                let (px, py) = (k as u32 % across * size, k as u32 / across * size);
-                for y in 0..size {
-                    for x in 0..size {
-                        let t = texels[(y * size + x) as usize];
-                        let at = (((py + y) * width + px + x) * 4) as usize;
-                        packed[at..at + 4].copy_from_slice(&rgb9e5([t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]).to_le_bytes());
-                    }
-                }
+        let ready = ready.take().unwrap_or_else(|| {
+            let packed = pack_lightmap(std::mem::take(&mut pages), std::mem::take(&mut slot_pages), size, count, across, down, bc6h, keep);
+            if let Some(key) = bake_key {
+                crate::cache::store_ready_lightmap(key, ready_how, &packed);
             }
             packed
-        };
+        });
+        tracing::info!(cells = ready.cells, of_tiles = (width / SLOT_TILE) * (down * size / SLOT_TILE), megabytes = ready.pool.len() >> 20, census = ?ready.census, "the bake's lamp slots, packed (census: tiles by most lamps a texel, without and with the moon)");
         let mut image = Image::new_uninit(
             Extent3d { width, height: down * size, depth_or_array_layers: 1 },
             TextureDimension::D2,
-            if bc6h { TextureFormat::Bc6hRgbUfloat } else { TextureFormat::Rgb9e5Ufloat },
+            if ready.bc6h { TextureFormat::Bc6hRgbUfloat } else { TextureFormat::Rgb9e5Ufloat },
             RenderAssetUsages::RENDER_WORLD,
         );
-        image.data = Some(packed);
+        image.data = Some(ready.atlas);
         image.sampler = ImageSampler::linear();
-        // The lamps each texel is lit by live, laid out alike: two lamps (bytes 0..4 of its slots, then 4..8) in an
-        // rgba8 texel each, read texel by texel (lamp indices do not blend); a 1x1 blank when the bake keeps fewer.
-        // Both filled in one pass, each page of slots let go once read.
-        // The lamps each texel is lit by live, laid out alike: up to four in an rgba8 texel, a byte each (the lamp plus
-        // one in its low seven bits, its top bit set when still geometry leaves it unshadowed), read texel by texel
-        // (lamp indices do not blend). One texture where two (a byte a lamp and a byte its share) took twice the GPU
-        // memory: a street's 16k-square atlas is 1 GB of it. The moon's share is soft, so its byte holds it in 126
-        // steps: low seven bits 65 to 127, then the same with the top bit set.
-        let keep = 2 * options.grade.bake_lamps_per_texel.clamp(1, crate::bake::MAX_SLOTS as u32) as usize;
-        let pack = |t: &[u8; 2 * crate::bake::MAX_SLOTS]| pack_slot(t, keep);
-        // Only the tiles some lamp or the moon reaches go to the GPU, each as narrow as it needs: a tile's lamps (the
-        // most a texel there has: 1, 2 or 4 bytes) and its moon share (a byte) are each a "piece" in some channels of
-        // a SLOT_TILE-square cell of one rgba8 pool, four one-byte pieces or two two-byte pieces sharing a cell (most
-        // of a street's tiles hold only the moon, or a lamp and the moon: a full four bytes everywhere was 1 GB). A
-        // grid two texels a tile (its lamps, then its moon) names each piece: its cell plus one (r, g), its first
-        // channel (b) and its width (a); 0 none. Shaders: baked_ao.wesl.
         let (tiles_across, tiles_down) = (width / SLOT_TILE, down * size / SLOT_TILE);
-        let mut grid = vec![0u8; (2 * tiles_across * tiles_down * 4) as usize];
-        let mut pool: Vec<u8> = Vec::new();
-        let mut cells = 0u32;
-        // The cell still taking pieces of each width (1 and 2), and its next free channel.
-        let mut open: [Option<(u32, u8)>; 3] = [None; 3];
-        let mut census = [[0u32; 2]; 5];
-        let pool_width = (SLOT_POOL_ACROSS * SLOT_TILE) as usize;
-        for (k, texels) in std::mem::take(&mut slot_pages).into_iter().enumerate() {
-            let (px, py) = (k as u32 % across * size, k as u32 / across * size);
-            for ty in 0..size / SLOT_TILE {
-                for tx in 0..size / SLOT_TILE {
-                    let tile: Vec<[u8; 4]> = (0..SLOT_TILE * SLOT_TILE).map(|n| pack(&texels[((ty * SLOT_TILE + n / SLOT_TILE) * size + tx * SLOT_TILE + n % SLOT_TILE) as usize])).collect();
-                    let is_moon = |b: u8| (b & 0x7f) > 64;
-                    // Each texel's lamps first in its bytes, the moon's byte apart.
-                    let split: Vec<([u8; 4], u8)> = tile
-                        .iter()
-                        .map(|t| {
-                            let mut lamps = [0u8; 4];
-                            let mut n = 0;
-                            let mut moon = 0u8;
-                            for &b in t {
-                                if b == 0 {
-                                    continue;
-                                }
-                                if is_moon(b) {
-                                    moon = b;
-                                } else {
-                                    lamps[n] = b;
-                                    n += 1;
-                                }
-                            }
-                            (lamps, moon)
-                        })
-                        .collect();
-                    let lamps = split.iter().map(|(l, _)| l.iter().filter(|&&b| b != 0).count()).max().unwrap_or(0);
-                    let moon = split.iter().any(|(_, m)| *m != 0);
-                    if lamps == 0 && !moon {
-                        continue;
-                    }
-                    census[lamps.min(4)][usize::from(moon)] += 1;
-                    let (gx, gy) = (px / SLOT_TILE + tx, py / SLOT_TILE + ty);
-                    let pieces = [(if lamps == 0 { 0 } else if lamps == 1 { 1 } else if lamps == 2 { 2 } else { 4 }, 0usize), (u8::from(moon), 1)];
-                    for (wide, which) in pieces {
-                        if wide == 0 {
-                            continue;
-                        }
-                        // A cell for it: a new one for a four-byte piece, else the open one of its width (a new one
-                        // once that is full).
-                        let (cell, channel) = match (wide, open[wide as usize % 3]) {
-                            (1 | 2, Some((c, ch))) if ch + wide <= 4 => (c, ch),
-                            _ => {
-                                cells += 1;
-                                (cells - 1, 0)
-                            }
-                        };
-                        if wide < 4 {
-                            open[wide as usize % 3] = if channel + wide < 4 { Some((cell, channel + wide)) } else { None };
-                        }
-                        let (row, col) = (cell / SLOT_POOL_ACROSS, cell % SLOT_POOL_ACROSS);
-                        let need = ((row + 1) * SLOT_TILE) as usize * pool_width * 4;
-                        if pool.len() < need {
-                            pool.resize(need, 0);
-                        }
-                        for (n, (l, m)) in split.iter().enumerate() {
-                            let (r, c) = (n as u32 / SLOT_TILE, n as u32 % SLOT_TILE);
-                            let at = (((row * SLOT_TILE + r) as usize * pool_width) + (col * SLOT_TILE + c) as usize) * 4 + channel as usize;
-                            if which == 0 {
-                                pool[at..at + wide as usize].copy_from_slice(&l[..wide as usize]);
-                            } else {
-                                pool[at] = *m;
-                            }
-                        }
-                        let at = ((gy * 2 * tiles_across + 2 * gx + which as u32) * 4) as usize;
-                        grid[at..at + 2].copy_from_slice(&((cell + 1) as u16).to_le_bytes());
-                        grid[at + 2] = channel;
-                        grid[at + 3] = wide;
-                    }
-                }
-            }
-        }
-        if pool.is_empty() {
-            pool = vec![0; 4];
-        }
-        let pool_height = (pool.len() / 4 / pool_width).max(1) as u32;
-        tracing::info!(cells, of_tiles = tiles_across * tiles_down, megabytes = pool.len() >> 20, census = ?census, "the bake's lamp slots, packed (census: tiles by most lamps a texel, without and with the moon)");
+        let (pool, grid, pool_height) = (ready.pool, ready.grid, ready.pool_height);
         let slot_image = |(w, h): (u32, u32), texels: Vec<u8>| {
             let mut image = Image::new(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, texels, TextureFormat::Rgba8Unorm, RenderAssetUsages::RENDER_WORLD);
             image.sampler = ImageSampler::nearest();
