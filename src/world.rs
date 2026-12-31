@@ -85,22 +85,27 @@ pub(crate) struct Built {
 /// staging copy as large as itself, and a baked street's (three of 1 GB at once) overran an 8 GB laptop GPU.
 pub(crate) struct Upload {
     pub image: Handle<Image>,
-    pub texels: Vec<u8>,
+    pub texels: crate::cache::Texels,
     /// Bytes a row takes, and rows: of texels, or of blocks for a block-compressed format.
     pub row_bytes: u32,
     pub rows: u32,
 }
 
 /// `image` as Bevy makes it: whole, or empty with its texels kept for `Upload` when at least `piece` bytes.
-fn deferred(mut image: Image, uploads: &mut Vec<(usize, Vec<u8>, u32, u32)>, at: usize, piece: usize) -> Image {
+fn deferred(mut image: Image, uploads: &mut Vec<(usize, crate::cache::Texels, u32, u32)>, at: usize, piece: usize) -> Image {
     if image.data.as_ref().is_some_and(|d| d.len() >= piece) {
         let texels = image.data.take().unwrap_or_default();
-        let size = image.texture_descriptor.size;
-        let rows = size.height / image.texture_descriptor.format.block_dimensions().1.max(1);
-        let row_bytes = texels.len() as u32 / rows.max(1);
-        uploads.push((at, texels, row_bytes, rows));
+        defer(&image, crate::cache::Texels::Bytes(texels), uploads, at);
     }
     image
+}
+
+/// `texels` (of `image`, made empty) kept for `Upload`.
+fn defer(image: &Image, texels: crate::cache::Texels, uploads: &mut Vec<(usize, crate::cache::Texels, u32, u32)>, at: usize) {
+    let size = image.texture_descriptor.size;
+    let rows = size.height / image.texture_descriptor.format.block_dimensions().1.max(1);
+    let row_bytes = texels.len() as u32 / rows.max(1);
+    uploads.push((at, texels, row_bytes, rows));
 }
 
 /// The moon's picture's depths as rg16 float texels: a depth's whole meters (exact to 2047) and the rest, on every core.
@@ -878,7 +883,7 @@ fn pack_lightmap(mut pages: Vec<Vec<[half::f16; 4]>>, mut slot_pages: Vec<Vec<[u
         pool = vec![0; 4];
     }
     let pool_height = (pool.len() / 4 / pool_width).max(1) as u32;
-    crate::cache::ReadyLightmap { bc6h, pages: count, pool_height, cells, census, atlas: packed, pool, grid }
+    crate::cache::ReadyLightmap { bc6h, pages: count, pool_height, cells, census, atlas: crate::cache::Texels::Bytes(packed), pool: crate::cache::Texels::Bytes(pool), grid }
 }
 
 /// One page's slots packed alone (as the atlas's are, `world::build`): its tiles' grid entries (two a tile, cell
@@ -1848,17 +1853,39 @@ pub(crate) fn build(
             if ready.bc6h { TextureFormat::Bc6hRgbUfloat } else { TextureFormat::Rgb9e5Ufloat },
             RenderAssetUsages::RENDER_WORLD,
         );
-        image.data = Some(ready.atlas);
         image.sampler = ImageSampler::linear();
+        let piece = crate::look::Memory::bytes(options.memory.upload_piece_megabytes);
+        let mut pieces = Vec::new();
+        // An atlas still in its file goes up from it (`render::Engine::upload`), never read into memory first.
+        match ready.atlas {
+            crate::cache::Texels::File(file) if file.len >= piece => defer(&image, crate::cache::Texels::File(file), &mut pieces, 0),
+            atlas => match atlas.into_bytes() {
+                Ok(bytes) => image.data = Some(bytes),
+                Err(error) => tracing::warn!(%error, "the bake's packed atlas could not be read: its light is left out"),
+            },
+        }
         let (tiles_across, tiles_down) = (width / SLOT_TILE, down * size / SLOT_TILE);
         let (pool, grid, pool_height) = (ready.pool, ready.grid, ready.pool_height);
-        let slot_image = |(w, h): (u32, u32), texels: Vec<u8>| {
-            let mut image = Image::new(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, texels, TextureFormat::Rgba8Unorm, RenderAssetUsages::RENDER_WORLD);
+        let slot_image = |(w, h): (u32, u32), texels: Option<Vec<u8>>| {
+            let mut image = Image::new_uninit(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, TextureFormat::Rgba8Unorm, RenderAssetUsages::RENDER_WORLD);
+            image.data = texels;
             image.sampler = ImageSampler::nearest();
             image
         };
         let pool_width_px = if pool.len() == 4 { 1 } else { SLOT_POOL_ACROSS * SLOT_TILE };
-        let (slots, more_slots) = (slot_image((pool_width_px, pool_height), pool), slot_image((2 * tiles_across, tiles_down), grid));
+        // The pool (~0.3 GB of a street's) goes up from its file, as the atlas does.
+        let slots = match pool {
+            crate::cache::Texels::File(file) if file.len >= piece => {
+                let image = slot_image((pool_width_px, pool_height), None);
+                defer(&image, crate::cache::Texels::File(file), &mut pieces, 1);
+                image
+            }
+            pool => slot_image((pool_width_px, pool_height), Some(pool.into_bytes().unwrap_or_else(|error| {
+                tracing::warn!(%error, "the bake's lamp slots could not be read: its lamps' light is left out");
+                vec![0; 4 * (pool_width_px * pool_height) as usize]
+            }))),
+        };
+        let more_slots = slot_image((2 * tiles_across, tiles_down), Some(grid));
         let moon_map = baked.as_ref().and_then(|b| b.moon.as_ref());
         let mut lamps: Vec<bevy::math::Vec4> = scene.lamps.iter().take(crate::bake::SLOT_LAMPS).flat_map(crate::render::lamp_entry).collect();
         lamps.resize(3 * crate::bake::SLOT_LAMPS, bevy::math::Vec4::ZERO);
@@ -1871,8 +1898,6 @@ pub(crate) fn build(
             image.sampler = ImageSampler::nearest();
             image
         });
-        let mut pieces = Vec::new();
-        let piece = crate::look::Memory::bytes(options.memory.upload_piece_megabytes);
         let (image, slots, more_slots) = (deferred(image, &mut pieces, 0, piece), deferred(slots, &mut pieces, 1, piece), deferred(more_slots, &mut pieces, 2, piece));
         let moon = moon.map(|m| deferred(m, &mut pieces, 3, piece));
         let mut images = world.resource_mut::<Assets<Image>>();

@@ -1507,6 +1507,7 @@ impl Engine {
         let Some(gpu) = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()) else { return };
         // Each piece copied while the one before it goes up (two staging copies at most), not after it.
         let mut before: Option<wgpu::SubmissionIndex> = None;
+        let (mut spare, mut pieces): ([Option<(wgpu::Buffer, wgpu::SubmissionIndex)>; 2], usize) = ([None, None], 0);
         for u in &uploads {
             let Some(image) = gpu.get(&u.image) else {
                 tracing::warn!("an image to upload in pieces never reached the GPU");
@@ -1517,16 +1518,65 @@ impl Engine {
             while row < u.rows {
                 let rows = rows_per_piece.min(u.rows - row);
                 let start = (row * u.row_bytes) as usize;
+                let length = (rows * u.row_bytes) as usize;
                 let width = image.texture_descriptor.size.width;
                 // A block-compressed image's rows are rows of blocks, each this many texels high.
                 let tall = image.texture_descriptor.format.block_dimensions().1;
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture: &image.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: row * tall, z: 0 }, aspect: wgpu::TextureAspect::All },
-                    &u.texels[start..start + (rows * u.row_bytes) as usize],
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(u.row_bytes), rows_per_image: Some(rows) },
-                    wgpu::Extent3d { width, height: rows * tall, depth_or_array_layers: 1 },
-                );
-                let index = self.queue.submit([]);
+                let to = wgpu::TexelCopyTextureInfo { texture: &image.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: row * tall, z: 0 }, aspect: wgpu::TextureAspect::All };
+                let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(u.row_bytes), rows_per_image: Some(rows) };
+                let extent = wgpu::Extent3d { width, height: rows * tall, depth_or_array_layers: 1 };
+                let index = match &u.texels {
+                    crate::cache::Texels::Bytes(texels) => {
+                        self.queue.write_texture(to, &texels[start..start + length], layout, extent);
+                        self.queue.submit([])
+                    }
+                    // From the file straight into a staging buffer, read on every core (rows a buffer copy can take).
+                    crate::cache::Texels::File(file) if u.row_bytes % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT == 0 => {
+                        // Two staging buffers in turn (making one took ~6 ms a piece, filling it ~1 ms), each free once its piece is up.
+                        let turn = pieces % 2;
+                        pieces += 1;
+                        let staging = match spare[turn].take() {
+                            Some((buffer, used)) if buffer.size() >= length as u64 => {
+                                let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(used), timeout: None });
+                                let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                let flag = Arc::clone(&mapped);
+                                buffer.slice(..length as u64).map_async(wgpu::MapMode::Write, move |done| flag.store(done.is_ok(), std::sync::atomic::Ordering::Release));
+                                let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+                                mapped.load(std::sync::atomic::Ordering::Acquire).then_some(buffer)
+                            }
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| {
+                            let size = (rows_per_piece * u.row_bytes) as u64;
+                            self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("usdcam upload"), size, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true })
+                        });
+                        match staging.slice(..length as u64).get_mapped_range_mut() {
+                            Ok(mut mapped) => {
+                                let mut whole = mapped.slice(..);
+                                // SAFETY: the mapped range is `length` bytes, valid and initialized, alive while `whole` is, and only written (by the file's reads), never read.
+                                let out = unsafe { std::slice::from_raw_parts_mut(whole.as_raw_element_ptr().as_ptr(), whole.len()) };
+                                if let Err(error) = file.read_into(start, out) {
+                                    tracing::warn!(%error, "an image's texels could not be read from their file");
+                                }
+                            }
+                            Err(error) => tracing::warn!(?error, "an upload's staging buffer could not be mapped"),
+                        }
+                        staging.unmap();
+                        let mut encoder = self.device.create_command_encoder(&Default::default());
+                        encoder.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: &staging, layout }, to, extent);
+                        let index = self.queue.submit([encoder.finish()]);
+                        spare[turn] = Some((staging, index.clone()));
+                        index
+                    }
+                    crate::cache::Texels::File(file) => {
+                        let mut texels = vec![0u8; length];
+                        if let Err(error) = file.read_into(start, &mut texels) {
+                            tracing::warn!(%error, "an image's texels could not be read from their file");
+                        }
+                        self.queue.write_texture(to, &texels, layout, extent);
+                        self.queue.submit([])
+                    }
+                };
                 if let Some(previous) = before.replace(index) {
                     let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(previous), timeout: None });
                 }

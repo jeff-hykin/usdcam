@@ -1021,6 +1021,70 @@ fn unpack_layout(bytes: &[u8]) -> Option<crate::bake::Baked> {
 
 const READY_MAGIC: &[u8; 8] = b"USDRDY01";
 
+/// A texture's texels: in memory, or a stretch of a file read only as they go to the GPU (`render::Engine::upload`).
+pub(crate) enum Texels {
+    Bytes(Vec<u8>),
+    File(FileTexels),
+}
+
+/// `len` bytes at `offset` of a file, through its open handle (a file evicted from the cache meanwhile still reads).
+#[derive(Clone)]
+pub(crate) struct FileTexels {
+    pub file: std::sync::Arc<std::fs::File>,
+    pub offset: u64,
+    pub len: usize,
+}
+
+impl Texels {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Texels::Bytes(bytes) => bytes.len(),
+            Texels::File(f) => f.len,
+        }
+    }
+
+    /// In memory (read whole when in a file).
+    pub(crate) fn into_bytes(self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Texels::Bytes(bytes) => Ok(bytes),
+            Texels::File(f) => {
+                let mut bytes = vec![0u8; f.len];
+                f.read_into(0, &mut bytes)?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+impl FileTexels {
+    /// Fill `out` with the bytes from `at` on, in pieces read on every core.
+    pub(crate) fn read_into(&self, at: usize, out: &mut [u8]) -> std::io::Result<()> {
+        use rayon::prelude::*;
+        const PIECE: usize = 4 << 20;
+        out.par_chunks_mut(PIECE).enumerate().try_for_each(|(k, chunk)| read_at(&self.file, chunk, self.offset + (at + k * PIECE) as u64))
+    }
+}
+
+/// Fill `out` from the file at `offset`, without moving a cursor another reader shares.
+fn read_at(file: &std::fs::File, mut out: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    while !out.is_empty() {
+        #[cfg(unix)]
+        let n = file.read_at(out, offset)?;
+        #[cfg(windows)]
+        let n = file.seek_read(out, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        out = &mut out[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
 /// A bake's textures as the GPU takes them (`world::build`): its atlas (BC6H or Rgb9e5), its lamp slots' pool and
 /// their grid, kept beside the bake so a start reads them instead of the bake's pages (packing those took seconds).
 #[derive(Serialize, Deserialize)]
@@ -1030,12 +1094,16 @@ pub(crate) struct ReadyLightmap {
     pub pool_height: u32,
     pub cells: u32,
     pub census: [[u32; 2]; 5],
-    #[serde(skip)]
-    pub atlas: Vec<u8>,
-    #[serde(skip)]
-    pub pool: Vec<u8>,
+    #[serde(skip, default = "no_texels")]
+    pub atlas: Texels,
+    #[serde(skip, default = "no_texels")]
+    pub pool: Texels,
     #[serde(skip)]
     pub grid: Vec<u8>,
+}
+
+fn no_texels() -> Texels {
+    Texels::Bytes(Vec::new())
 }
 
 fn ready_file(key: u64, how: u64) -> Option<PathBuf> {
@@ -1067,10 +1135,13 @@ fn read_ready(file: &Path, bake: &Path) -> Option<(crate::bake::Baked, ReadyLigh
         return None;
     }
     let layout = read_bake_as(bake, false)?;
-    for (blob, n) in [(&mut ready.atlas, length(0)), (&mut ready.pool, length(1)), (&mut ready.grid, length(2))] {
-        *blob = vec![0u8; n];
-        input.read_exact(blob).ok()?;
-    }
+    // The atlas and the slots' pool (most of it: ~0.5 GB of a street's) read only as they go to the GPU; the grid now.
+    let atlas_at = (16 + header.len() + 24) as u64;
+    let handle = std::sync::Arc::new(input);
+    ready.grid = vec![0u8; length(2)];
+    read_at(&handle, &mut ready.grid, atlas_at + (length(0) + length(1)) as u64).ok()?;
+    ready.pool = Texels::File(FileTexels { file: std::sync::Arc::clone(&handle), offset: atlas_at + length(0) as u64, len: length(1) });
+    ready.atlas = Texels::File(FileTexels { file: handle, offset: atlas_at, len: length(0) });
     // Touched, so eviction keeps what is used.
     for f in [file, bake] {
         let _ = std::fs::File::options().append(true).open(f).and_then(|f| f.set_modified(std::time::SystemTime::now()));
@@ -1096,10 +1167,11 @@ fn write_ready(file: &Path, ready: &ReadyLightmap) -> Result<(), String> {
     put(READY_MAGIC)?;
     put(&(header.len() as u64).to_le_bytes())?;
     put(&header)?;
-    for blob in [&ready.atlas, &ready.pool, &ready.grid] {
+    let (Texels::Bytes(atlas), Texels::Bytes(pool)) = (&ready.atlas, &ready.pool) else { return Err("only textures in memory are written".into()) };
+    for blob in [atlas, pool, &ready.grid] {
         put(&(blob.len() as u64).to_le_bytes())?;
     }
-    for blob in [&ready.atlas, &ready.pool, &ready.grid] {
+    for blob in [atlas, pool, &ready.grid] {
         put(blob)?;
     }
     out.flush().map_err(|e| e.to_string())?;
@@ -1186,13 +1258,14 @@ mod tests {
         };
         let (bake, file) = (dir.join("k.bake"), dir.join("k.ready"));
         write_bake(&bake, &baked).unwrap();
-        let ready = ReadyLightmap { bc6h: true, pages: 1, pool_height: 2, cells: 3, census: [[1, 2]; 5], atlas: vec![7; 16], pool: vec![9; 8], grid: vec![1, 2, 3] };
+        let ready = ReadyLightmap { bc6h: true, pages: 1, pool_height: 2, cells: 3, census: [[1, 2]; 5], atlas: Texels::Bytes(vec![7; 16]), pool: Texels::Bytes(vec![9; 8]), grid: vec![1, 2, 3] };
         write_ready(&file, &ready).unwrap();
         let (layout, back) = read_ready(&file, &bake).expect("reads back");
         assert!(layout.pages.is_empty() && layout.slots.is_empty());
         assert_eq!(layout.mesh_uvs, baked.mesh_uvs);
         assert_eq!((back.bc6h, back.pages, back.pool_height, back.cells, back.census), (true, 1, 2, 3, [[1, 2]; 5]));
-        assert_eq!((back.atlas, back.pool, back.grid), (ready.atlas, ready.pool, ready.grid));
+        assert!(matches!(back.atlas, Texels::File(_)), "the atlas is read as it goes to the GPU");
+        assert_eq!((back.atlas.into_bytes().unwrap(), back.pool.into_bytes().unwrap(), back.grid), (vec![7; 16], vec![9; 8], ready.grid));
         // Cut short, it is not read.
         let bytes = std::fs::read(&file).unwrap();
         std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
