@@ -301,6 +301,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var names: array<u32, 16>;
     var count = 0u;
     var listed_table = 0u;
+    // Shadow lookups already made for this fragment (live lamps by place, the moon), which the listed lighting reuses.
+    var held_at: array<vec3<f32>, 2>;
+    var held: array<f32, 2>;
+    var held_count = 0u;
+    var held_moon = -1.0;
     @if(!PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS) {
         @if(BINDLESS)
         let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
@@ -471,7 +476,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                     // Bevy's live shadow holds what moves; the kept still one what does not (a spot lamp's).
                     let normal = normalize(pbr_input.world_normal);
                     let still_lit = kept_still(still, still_sampling, names[j] - 1u, p, normal, place.xyz, aim);
-                    share = covered[j] * live_shadow(place.xyz, pbr_input.world_position, normal, pbr_input.frag_coord, pbr_input.is_orthographic) * still_lit;
+                    let lamp_shadow = live_shadow(place.xyz, pbr_input.world_position, normal, pbr_input.frag_coord, pbr_input.is_orthographic);
+                    if held_count < 2u {
+                        held_at[held_count] = place.xyz;
+                        held[held_count] = lamp_shadow;
+                        held_count++;
+                    }
+                    share = covered[j] * lamp_shadow * still_lit;
                 }
                 lamp_light += power.xyz * (share * shaped * max(dot(pbr_input.N, toward), 0.0) / d2);
             }
@@ -501,7 +512,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                     var moon_lit = moon_share;
                     if view_bindings::lights.n_directional_lights > 0u && (view_bindings::lights.directional_lights[0].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
                         let view_z = dot(vec4<f32>(view_bindings::view.view_from_world[0].z, view_bindings::view.view_from_world[1].z, view_bindings::view.view_from_world[2].z, view_bindings::view.view_from_world[3].z), pbr_input.world_position);
-                        moon_lit *= shadows::fetch_directional_shadow(0u, pbr_input.world_position, normalize(pbr_input.world_normal), view_z, pbr_input.frag_coord.xy);
+                        let moon_shadow = shadows::fetch_directional_shadow(0u, pbr_input.world_position, normalize(pbr_input.world_normal), view_z, pbr_input.frag_coord.xy);
+                        held_moon = moon_shadow;
+                        moon_lit *= moon_shadow;
                     }
                     lamp_light += moon_irradiance.rgb * (facing * moon_lit);
                 }
@@ -633,7 +646,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // its light from the live lamps (the bake lights only the diffuse share): both keep every lamp.
         let opaque = (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS) == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE;
         if baked && opaque && pbr_input.material.metallic <= 0.0 {
-            out.color = apply_pbr_lighting_listed(pbr_input, &names, count, listed_table);
+            out.color = apply_pbr_lighting_listed(pbr_input, &names, count, listed_table, &held_at, &held, held_count, held_moon);
         } else {
             out.color = apply_pbr_lighting(pbr_input);
         }
@@ -643,6 +656,19 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
 }
     return out;
+}
+
+// A live lamp's shadow already looked up for this fragment (by the lamp's place), else -1.
+@if(!PREPASS_PIPELINE)
+fn held_shadow(light_id: u32, held_at: ptr<function, array<vec3<f32>, 2>>, held: ptr<function, array<f32, 2>>, held_count: u32) -> f32 {
+    let at = view_bindings::clustered_lights.data[light_id].position_radius.xyz;
+    for (var k = 0u; k < held_count; k++) {
+        let off = at - (*held_at)[k];
+        if dot(off, off) <= 1e-4 {
+            return (*held)[k];
+        }
+    }
+    return -1.0;
 }
 
 // Bevy 0.20.1's `pbr_functions::apply_pbr_lighting`, copied whole, except that its point and spot lamp loops light only
@@ -676,6 +702,10 @@ fn apply_pbr_lighting_listed(
     names: ptr<function, array<u32, 16>>,
     count: u32,
     table: u32,
+    held_at: ptr<function, array<vec3<f32>, 2>>,
+    held: ptr<function, array<f32, 2>>,
+    held_count: u32,
+    held_moon: f32,
 ) -> vec4<f32> {
     var output_color: vec4<f32> = in.material.base_color;
 
@@ -831,7 +861,10 @@ fn apply_pbr_lighting_listed(
         var shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_point_shadow(light_id, in.world_position, in.world_normal, in.frag_coord.xy);
+            shadow = held_shadow(light_id, held_at, held, held_count);
+            if shadow < 0.0 {
+                shadow = shadows::fetch_point_shadow(light_id, in.world_position, in.world_normal, in.frag_coord.xy);
+            }
         }
 
         @if(CONTACT_SHADOWS && DEPTH_PREPASS)
@@ -889,6 +922,8 @@ fn apply_pbr_lighting_listed(
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::clustered_lights.data[light_id].flags &
                     mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+            shadow = held_shadow(light_id, held_at, held, held_count);
+            if shadow < 0.0 {
             shadow = shadows::fetch_spot_shadow(
                 light_id,
                 in.world_position,
@@ -896,6 +931,7 @@ fn apply_pbr_lighting_listed(
                 view_bindings::clustered_lights.data[light_id].shadow_map_near_z,
                 in.frag_coord.xy,
             );
+            }
         }
 
         @if(CONTACT_SHADOWS && DEPTH_PREPASS)
@@ -957,7 +993,11 @@ fn apply_pbr_lighting_listed(
         var shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+            if i == 0u && held_moon >= 0.0 {
+                shadow = held_moon;
+            } else {
+                shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+            }
             shadow *= in.directional_shadow_factor;
         }
 
