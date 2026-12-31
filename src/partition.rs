@@ -765,8 +765,7 @@ mod tests {
 
     /// The fixture's look baked at night: its lamps on, no sun, a faint sky, linear light.
     fn baked_look(partition: Option<crate::look::Partition>) -> Look {
-        // Rays enough that the bakes' noise (each seeded by its own instances) stays under the comparison's tolerance.
-        // Pages of 512 texels: the atlas a quarter as wide (16 slots across, the tag's widest page bits), each cell's on one.
+        // Rays enough that the bakes' noise stays under the comparison's tolerance; pages of 512 (16 slots across, the widest tag).
         let bake = crate::look::Bake { sky_rays: 1024, bounce_rays: 256, second_bounce_rays: 8, page_size: 512, ..Default::default() };
         Look { partition, reflections: None, scene_lamps: Some(true), tone_map: crate::look::ToneMap::Linear, samples: 1, bake, ..Look::default() }
     }

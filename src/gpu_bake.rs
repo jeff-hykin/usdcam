@@ -147,8 +147,7 @@ pub(crate) fn available() -> bool {
     })
 }
 
-/// The bake's device, its queue and limits, made once a process and shared by every bake (a large map's cells each bake:
-/// a device apiece churned the driver, and NVIDIA's stalled with many made at once).
+/// The bake's device, queue and limits, made once a process for every bake (a device a bake stalled NVIDIA's driver).
 fn device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::Limits), String> {
     static DEVICE: std::sync::OnceLock<Result<(wgpu::Device, wgpu::Queue, wgpu::Limits), String>> = std::sync::OnceLock::new();
     DEVICE
