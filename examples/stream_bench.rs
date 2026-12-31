@@ -70,7 +70,14 @@ fn main() -> Result<(), String> {
     let mut rig = Rig::new(all);
     // The first frame (everything uploaded, every pipeline made) counts toward loading, not the frame times.
     let warm: Vec<Pose> = (0..cameras).map(|_| poses[0]).collect();
-    rig.render(&warm)?;
+    let warmed = rig.render(&warm)?;
+    // The first frame's images too (warm<camera>.png): every camera sees the same pose, so they should match.
+    if let Some(dir) = std::env::var_os("USDCAM_BENCH_CAPTURE").map(std::path::PathBuf::from) {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for (k, image) in warmed.iter().enumerate() {
+            image::save_buffer(dir.join(format!("warm{k}.png")), &image.data, image.width, image.height, image::ColorType::Rgb8).map_err(|e| e.to_string())?;
+        }
+    }
     if let (Some(o), Some(d)) = (other.as_mut(), detached) {
         o.render(&[Pose { eye: poses[0].eye + d, optical: poses[0].optical }])?;
     }

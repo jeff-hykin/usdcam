@@ -121,6 +121,8 @@ pub(crate) struct Lamp {
     pub index: usize,
     pub position: glam::Vec3,
     pub peak: f32,
+    /// Whether anything can cast its live shadow (else it never draws a shadow map).
+    pub casts: bool,
 }
 
 /// A one-sided lamp's light by direction, for a point light's texture (Bevy's `SequenceHorizontal` cubemap: faces
@@ -1943,6 +1945,8 @@ pub(crate) fn build(
 
     // Lights.
     let pi = std::f32::consts::PI;
+    // A live shadow map with nothing to draw is left off: on Metal each camera's empty shadow pass made first frames differ run to run. Layer 0 holds what moves, and still geometry when no lamp keeps it on lamp layers (`Spawn::still_layers`).
+    let layer_0_casts = !moving.is_empty() || !lamps_on || options.grade.night.lamp_shadows == 0;
     let sky = crate::sky::cubemap(world, sky_texture.as_deref());
     let sky_mean = sky.as_ref().map(|d| d.mean);
     let dome = scene.dome.as_ref().map_or(Vec3::ZERO, |d| vec3(d.radiance));
@@ -1963,17 +1967,18 @@ pub(crate) fn build(
         let d = vec3(sun.direction).normalize_or(Vec3::NEG_Z);
         let peak = sun.irradiance.max_element().max(1e-9);
         let (low, high) = scene.bounds;
+        let moon_live = baked.is_some() && matches!(options.grade.night.moon_shadows, 1 | 3);
         world.spawn((
             DirectionalLight {
                 illuminance: pi * peak,
                 color: Color::linear_rgb(sun.irradiance.x / peak, sun.irradiance.y / peak, sun.irradiance.z / peak),
-                shadow_maps_enabled: sun.shadows && if baked.is_some() { options.grade.night.moon_shadows > 0 } else { options.shadows },
+                shadow_maps_enabled: (!moon_live || layer_0_casts) && sun.shadows && if baked.is_some() { options.grade.night.moon_shadows > 0 } else { options.shadows },
                 ..default()
             },
             // The cascades reach across the whole stage and no further: nothing past it casts or catches a shadow. In a
             // baked stage (a moon over a night street) only what moves casts it, within the live-shadow range of the
             // camera: still geometry takes the moon's light live, unshadowed, or (moonShadows 3) its bake's shadow of it.
-            if baked.is_some() && matches!(options.grade.night.moon_shadows, 1 | 3) {
+            if moon_live {
                 CascadeShadowConfigBuilder {
                     num_cascades: options.grade.night.moon_cascades.max(1) as usize,
                     first_cascade_far_bound: options.grade.night.lamp_shadow_range.max(1.0) / 4.0,
@@ -1984,7 +1989,7 @@ pub(crate) fn build(
             } else {
                 CascadeShadowConfigBuilder { maximum_distance: (high - low).length().max(1.0), ..default() }.build()
             },
-            if baked.is_some() && matches!(options.grade.night.moon_shadows, 1 | 3) { RenderLayers::layer(0) } else { RenderLayers::from_layers(&[0, STILL_LAYER]) },
+            if moon_live { RenderLayers::layer(0) } else { RenderLayers::from_layers(&[0, STILL_LAYER]) },
             Transform::IDENTITY.looking_to(d, if d.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z }),
         ));
     }
@@ -2026,6 +2031,8 @@ pub(crate) fn build(
             let at = Transform::from_translation(vec3(l.position)).looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z });
             // Every camera's (layer 0), and its own: its shadow casters are what moves and the still meshes it reaches.
             let layers = RenderLayers::from_layers(&[0, LAMP_LAYERS + index]);
+            // A kept lamp's still meshes stay off its layer (their shadow is in the still picture); its haze needs a shadow map.
+            let casts = layer_0_casts || !spawn.kept(index) || options.grade.night.volumetric > 0.0;
             // A lamp whose cone opens under SPOT_WIDEST is a spot light through the same mask: its shadow is one view,
             // not a point light's six. Its own falloff is 1 inside the cone (inner angle), where the mask holds the shape.
             if !l.omni && l.cone > SPOT_WIDEST.cos() {
@@ -2050,7 +2057,7 @@ pub(crate) fn build(
                 if options.grade.night.volumetric > 0.0 {
                     e.insert(VolumetricLight);
                 }
-                lamps.push(Lamp { entity: e.id(), index, position: l.position, peak });
+                lamps.push(Lamp { entity: e.id(), index, position: l.position, peak, casts });
                 continue;
             }
             let mut e = world.spawn((
@@ -2078,7 +2085,7 @@ pub(crate) fn build(
                 };
                 e.insert(PointLightTexture { image: mask, cubemap_layout: CubemapLayout::SequenceHorizontal });
             }
-            lamps.push(Lamp { entity: e.id(), index, position: l.position, peak });
+            lamps.push(Lamp { entity: e.id(), index, position: l.position, peak, casts });
         }
     }
     let still = still_image.map(|image| {

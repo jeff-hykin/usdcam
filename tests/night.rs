@@ -146,3 +146,28 @@ fn something_at_the_lens_does_not_darken_the_ground_ahead() {
     assert!(kept.abs_diff(clear) <= 3, "with the shell {kept} vs without {clear}");
     assert!(old + 20 < clear, "the shell taken as an occluder (contact_near 0) should darken it: {old} vs {clear}");
 }
+
+#[test]
+fn cameras_at_one_pose_draw_the_same_first_frame_under_a_baked_moon() {
+    // A baked night street under a moon, a lamp drawing its live shadow, nothing moving: every camera at one pose draws the same first frame, rig after rig.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/night_baked.usda");
+    let mut stage = Stage::open(path, &Look::default(), &Default::default()).unwrap();
+    stage.scene.grade.bake = true;
+    stage.scene.grade.night.lamp_shadows = 1;
+    stage.scene.grade.night.moon_shadows = 1;
+    stage.scene.sun = Some(usdcam::scene::Sun { direction: [0.3, 0.2, -1.0].into(), irradiance: [0.05, 0.05, 0.06].into(), shadows: true });
+    let (lens, pose) = view();
+    let look = Look { samples: 1, ..Look::default() };
+    let mut first: Option<Vec<u8>> = None;
+    for _ in 0..3 {
+        let camera = Camera::new(&stage, lens.clone(), look.clone()).unwrap();
+        let mut cameras = camera.others((1..6).map(|_| (lens.clone(), look.clone())).collect(), &usdcam::Agx::builtin()).unwrap();
+        cameras.insert(0, camera);
+        let mut rig = usdcam::Rig::new(cameras);
+        let images = rig.render(&[pose; 6]).unwrap();
+        let reference = first.get_or_insert_with(|| images[0].data.clone());
+        for (k, image) in images.iter().enumerate() {
+            assert!(image.data == *reference, "camera {k}'s first frame differs from the first rig's camera 0");
+        }
+    }
+}

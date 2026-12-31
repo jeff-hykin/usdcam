@@ -1207,7 +1207,7 @@ impl Engine {
                 self.live_lamps = live;
             }
             for (_, entity, index) in order {
-                let wanted = self.live_lamps.contains(&index);
+                let wanted = self.live_lamps.contains(&index) && self.built.lamps.iter().any(|l| l.index == index && l.casts);
                 // Keep the lamp's range fixed: the shadow-range clamp introduced in 0.2.0
                 // triggers intermittent mesh/material corruption on Metal. Full-range shadows cost more draw work.
                 if let Some(mut light) = world.get_mut::<PointLight>(entity) {
