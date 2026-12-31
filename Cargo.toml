@@ -81,6 +81,69 @@ codegen-units = 1
 # The splat plugin with clouds a camera does not see left out of its sort (jeff-hykin's fork of 9.0.1).
 [patch.crates-io]
 bevy_gaussian_splatting = { git = "https://github.com/jeff-hykin/bevy_gaussian_splatting", branch = "cull-offscreen-clouds-9.0.1" }
+# PROTOTYPE (branch jeff/feat/bevy_shader_cache only): Bevy 0.20.1 with an on-disk cache of composed shaders (jeff-hykin/bevy jeff/feat/shader_cache).
+bevy = { path = "/Users/jeffhykin/repos/bevy_shader_cache/." }
+bevy_a11y = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_a11y" }
+bevy_android = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_android" }
+bevy_animation = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_animation" }
+bevy_animation_macros = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_animation/macros" }
+bevy_anti_alias = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_anti_alias" }
+bevy_app = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_app" }
+bevy_asset = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_asset" }
+bevy_asset_macros = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_asset/macros" }
+bevy_audio = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_audio" }
+bevy_camera = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_camera" }
+bevy_clipboard = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_clipboard" }
+bevy_color = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_color" }
+bevy_core_pipeline = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_core_pipeline" }
+bevy_curve = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_curve" }
+bevy_derive = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_derive" }
+bevy_dev_tools = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_dev_tools" }
+bevy_diagnostic = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_diagnostic" }
+bevy_ecs = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_ecs" }
+bevy_ecs_macro_logic = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_ecs/macro_logic" }
+bevy_ecs_macros = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_ecs/macros" }
+bevy_encase_derive = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_encase_derive" }
+bevy_extract = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_extract" }
+bevy_extract_macros = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_extract/macros" }
+bevy_gizmos = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_gizmos" }
+bevy_gizmos_macros = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_gizmos/macros" }
+bevy_gizmos_render = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_gizmos_render" }
+bevy_image = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_image" }
+bevy_input = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_input" }
+bevy_input_focus = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_input_focus" }
+bevy_internal = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_internal" }
+bevy_light = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_light" }
+bevy_log = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_log" }
+bevy_macro_utils = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_macro_utils" }
+bevy_material = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_material" }
+bevy_material_macros = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_material/macros" }
+bevy_math = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_math" }
+bevy_mesh = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_mesh" }
+bevy_pbr = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_pbr" }
+bevy_picking = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_picking" }
+bevy_platform = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_platform" }
+bevy_post_process = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_post_process" }
+bevy_ptr = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_ptr" }
+bevy_reflect = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_reflect" }
+bevy_reflect_derive = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_reflect/derive" }
+bevy_render = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_render" }
+bevy_render_macros = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_render/macros" }
+bevy_shader = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_shader" }
+bevy_shape = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_shape" }
+bevy_sprite = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_sprite" }
+bevy_state = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_state" }
+bevy_state_macros = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_state/macros" }
+bevy_tasks = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_tasks" }
+bevy_text = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_text" }
+bevy_time = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_time" }
+bevy_transform = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_transform" }
+bevy_ui = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_ui" }
+bevy_ui_widgets = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_ui_widgets" }
+bevy_utils = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_utils" }
+bevy_window = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_window" }
+bevy_winit = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_winit" }
+bevy_world_serialization = { path = "/Users/jeffhykin/repos/bevy_shader_cache/crates/bevy_world_serialization" }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

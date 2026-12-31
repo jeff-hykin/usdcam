@@ -755,6 +755,10 @@ fn early_gpu(settings: &WgpuSettings) -> Option<RenderResources> {
 }
 
 fn headless(memory: &crate::look::Memory, parallel_systems: bool, early: Option<RenderResources>) -> Result<SubApps, String> {
+    // PROTOTYPE: the fork's composed-shader cache kept in usdcam's cache (USDCAM_NO_SHADER_CACHE turns it off).
+    if std::env::var_os("USDCAM_NO_SHADER_CACHE").is_none() {
+        let _ = bevy::shader::set_disk_cache(crate::cache::directory().map(|d| d.join("shaders")));
+    }
     let mut app = App::new();
     let settings = wgpu_settings(memory);
     app.add_plugins(
