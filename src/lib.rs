@@ -81,7 +81,8 @@ impl Stage {
         if [".ply", ".splat"].iter().any(|e| path.to_ascii_lowercase().ends_with(e)) {
             return Ok(Stage { scene: Scene::of_splats(&path)?, style: style.clone(), partition: None });
         }
-        let many = || scene::regions(&path).is_ok_and(|r| r.len() >= MANY_REGIONS);
+        // Counted from the cached scene when it is fresh (composing the stage to count them took ~2 s a start).
+        let many = || cache::cached_region_count(&path, "", look.textures, look.sun_strength, style).map_or_else(|| scene::regions(&path).is_ok_and(|r| r.len() >= MANY_REGIONS), |n| n >= MANY_REGIONS);
         if look.partition.is_some() || many() {
             let settings = look.partition.unwrap_or_default();
             match cache::cook(&path, &|_| None, "", look.textures, look.sun_strength, style, &settings) {

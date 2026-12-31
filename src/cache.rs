@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placement, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM15";
+const MAGIC: &[u8; 8] = b"USDCAM16";
 
 /// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another. It holds a few stages' scenes
 /// and bakes (a street's bake is about 3.5 GB): under one bake, each stage written evicts the last one's, and every
@@ -77,6 +77,9 @@ struct Header {
     /// The exposure a large map's region was read with (`scene::load_portion`); None for a whole stage.
     #[serde(default)]
     exposure: Option<f32>,
+    /// How many regions the stage had (`scene::regions`), so a start need not compose it again to count them; None: not counted.
+    #[serde(default)]
+    regions: Option<usize>,
 }
 
 fn file_for(
@@ -118,7 +121,7 @@ fn read_with_exposure(file: &Path) -> Option<(Scene, Vec<String>, f32)> {
 }
 
 fn write_with_exposure(file: &Path, scene: &Scene, layers: &[String], exposure: f32) -> Result<(), String> {
-    write_full(file, scene, layers, Some(exposure))
+    write_full(file, scene, layers, Some(exposure), None)
 }
 
 fn read_full(file: &Path) -> Option<(Scene, Vec<String>, Option<f32>)> {
@@ -220,10 +223,10 @@ fn indexed(vertices: &[Vertex]) -> (Vec<Vertex>, Vec<u32>) {
 }
 
 fn write(file: &Path, scene: &Scene, layers: &[String]) -> Result<(), String> {
-    write_full(file, scene, layers, None)
+    write_full(file, scene, layers, None, None)
 }
 
-fn write_full(file: &Path, scene: &Scene, layers: &[String], exposure: Option<f32>) -> Result<(), String> {
+fn write_full(file: &Path, scene: &Scene, layers: &[String], exposure: Option<f32>, regions: Option<usize>) -> Result<(), String> {
     let indexed: Vec<(Vec<Vertex>, Vec<u32>)> =
         scene.parts.iter().map(|p| indexed(&p.vertices)).collect();
     let shared: Vec<(Vec<Vertex>, Vec<u32>)> =
@@ -237,6 +240,7 @@ fn write_full(file: &Path, scene: &Scene, layers: &[String], exposure: Option<f3
         shadowless: scene.shadowless.iter().cloned().collect(),
         semantics: scene.semantics.clone(),
         exposure,
+        regions,
         materials: scene.materials.clone(),
         parts: indexed
             .iter()
@@ -337,6 +341,12 @@ pub(crate) fn evict(dir: &Path, keep: &Path) {
     }
 }
 
+/// How many regions the stage at `path` had when `load` cached it with these settings, None when it is not cached or a
+/// layer changed since.
+pub fn cached_region_count(path: &str, bodies_key: &str, textures: bool, sun_strength: f32, style: &Style) -> Option<usize> {
+    read_header(&file_for(path, textures, sun_strength, style, bodies_key, "")?)?.regions
+}
+
 /// `scene::load`, from the cache when the stage is unchanged since it was cached. `bodies_key` names what `body_of` answers (two callers whose `body_of` differ must give different keys); "" when it answers None for every path.
 pub fn load(
     path: &str,
@@ -386,7 +396,7 @@ pub fn load(
         (merged.finish(), layers)
     };
     if let Some(file) = &file {
-        if let Err(error) = write(file, &scene, &layers) {
+        if let Err(error) = write_full(file, &scene, &layers, None, Some(regions.len())) {
             tracing::warn!(%error, file = %file.display(), "the loaded scene was not cached");
         }
     }
