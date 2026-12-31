@@ -448,7 +448,13 @@ pub type PageSink<'a> = &'a mut (dyn FnMut(u32, Vec<[half::f16; 4]>, Vec<[u8; 2 
 
 /// `bake`, with `sink` each page lit on its own and handed over (the returned bake then holds no pages or slots), so
 /// a map of hundreds of pages never holds more than one.
-pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings, mut sink: Option<PageSink>) -> Baked {
+pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings, sink: Option<PageSink>) -> Baked {
+    bake_some(scene, still, light, settings, None, sink)
+}
+
+/// `bake_into` lighting only the first `receivers` placements and parts (a cell; its neighbors after it shadow and bounce), no moon picture.
+pub(crate) fn bake_some(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings, receivers: Option<(usize, usize)>, mut sink: Option<PageSink>) -> Baked {
+    let (placements_lit, parts_lit) = receivers.unwrap_or((usize::MAX, usize::MAX));
     let started = std::time::Instant::now();
     let log = |phase: &str| {
         if std::env::var_os("USDCAM_BAKE_LOG").is_some() {
@@ -457,7 +463,7 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
     };
     // Parts in tiles: (part, its triangles in the tile, the tile's triangle soup).
     let mut tiles: Vec<(usize, Vec<u32>, Vec<Vertex>)> = Vec::new();
-    for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| still(p.body) && p.lod.is_none_or(|(_, level)| level == 0) && !p.vertices.is_empty()) {
+    for (i, part) in scene.parts.iter().enumerate().take(parts_lit).filter(|(_, p)| still(p.body) && p.lod.is_none_or(|(_, level)| level == 0) && !p.vertices.is_empty()) {
         let mut by_tile: std::collections::BTreeMap<(i32, i32), Vec<u32>> = std::collections::BTreeMap::new();
         for (t, tri) in part.vertices.chunks_exact(3).enumerate() {
             let p = [0, 1, 2].map(|k| Vec3::from(tri[k].position));
@@ -502,7 +508,7 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
     let mesh_density = |m: usize| density_scale * settings.texels_per_meter * 0.5f32.powi(mesh_level[m]) * mesh_scale[m];
     let mut layouts: Vec<Layout> = Vec::new();
     let mut mesh_layout: Vec<Option<usize>> = vec![None; scene.meshes.len()];
-    for p in scene.placements.iter().filter(|p| still(p.body)) {
+    for p in scene.placements.iter().take(placements_lit).filter(|p| still(p.body)) {
         if mesh_layout[p.mesh].is_none() && !scene.meshes[p.mesh].vertices.is_empty() {
             mesh_layout[p.mesh] = Some(layouts.len());
             layouts.push(layout(&scene.meshes[p.mesh].vertices, GUTTER_TEXELS / mesh_density(p.mesh).max(1e-6)));
@@ -517,7 +523,7 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
         })
         .collect();
     let mut instances: Vec<(Kind, usize, Instance)> = Vec::new();
-    for (i, p) in scene.placements.iter().enumerate() {
+    for (i, p) in scene.placements.iter().enumerate().take(placements_lit) {
         if let (true, Some(l)) = (still(p.body), mesh_layout[p.mesh]) {
             if !coarse_enough(&scene.meshes[p.mesh].vertices, &layouts[l], settings.texels_per_meter * mesh_scale[p.mesh]) {
                 continue;
@@ -948,7 +954,7 @@ pub fn bake_into(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &L
     };
     log("lit every texel");
     // The moon's picture: a plane past the stage's far side from it, square to its light, one ray a texel.
-    let moon = light.moon.filter(|_| !occluders.is_empty()).map(|(way, _)| {
+    let moon = light.moon.filter(|_| !occluders.is_empty() && receivers.is_none()).map(|(way, _)| {
         let way = way.normalize_or(Vec3::NEG_Z);
         let (low, high) = scene.bounds;
         let center = (low + high) / 2.0;
