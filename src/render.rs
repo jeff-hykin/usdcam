@@ -91,6 +91,8 @@ pub struct Options {
     pub parallel_systems: bool,
     /// The render app draws a frame on a thread of its own while the next is made ready (`Look::pipelined_rendering`).
     pub pipelined_rendering: bool,
+    /// Frames drawing at once while drawn behind (`Look::frames_in_flight`).
+    pub frames_in_flight: u32,
     /// Screen tiles lamps are sorted into a view, and their depth slices (`Look::light_clusters`).
     pub light_clusters: [u32; 2],
     /// How the light bake is made (`Look::bake`).
@@ -2708,6 +2710,8 @@ pub struct Renderer {
     /// Whether a frame of its was drawn behind (`Look::pipelined_rendering`): from then on frames come back two calls
     /// after they are started, not one.
     late: bool,
+    /// Frames drawing at once while drawn behind (`Look::frames_in_flight`).
+    in_flight: usize,
     pub adapter: wgpu::AdapterInfo,
 }
 
@@ -2769,7 +2773,7 @@ impl Renderer {
             };
             (output, cameras, e.adapter.clone())
         };
-        Ok(Renderer { engine: std::mem::ManuallyDrop::new(engine), cameras, output: std::mem::ManuallyDrop::new(output), pending: Default::default(), late: false, adapter })
+        Ok(Renderer { engine: std::mem::ManuallyDrop::new(engine), cameras, output: std::mem::ManuallyDrop::new(output), pending: Default::default(), late: false, in_flight: options.frames_in_flight.max(1) as usize, adapter })
     }
 
     /// Another view of the same scene in the same Bevy app: its own lens, target and readback; the scene's entities, meshes, textures and materials shared with this one.
@@ -2821,7 +2825,7 @@ impl Renderer {
         for ((renderer, at), image) in renderers.iter_mut().zip(at).zip(images.iter_mut()) {
             renderer.pending.push_back(at);
             renderer.late |= drawn_behind;
-            match renderer.pending.len() > if renderer.late { 2 } else { 1 } {
+            match renderer.pending.len() > if renderer.late { 1 + renderer.in_flight } else { 1 } {
                 true => {
                     let last = renderer.pending.pop_front().unwrap_or(at);
                     renderer.collect(last, image)?;

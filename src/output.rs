@@ -503,7 +503,7 @@ impl Output {
             Some(y) => y.chroma_at + u64::from(y.chroma_row) * u64::from(size.1 / 2),
             None => u64::from(row) * u64::from(size.1),
         };
-        let readback: Vec<wgpu::Buffer> = (0..3)
+        let readback: Vec<wgpu::Buffer> = (0..2 + options.frames_in_flight.max(1) as usize)
             .map(|_| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("readback"),

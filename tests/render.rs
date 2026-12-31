@@ -155,6 +155,36 @@ fn two_views_in_one_submit_match_their_own_renders() {
 }
 
 #[test]
+fn more_frames_in_flight_hand_back_the_same_frames_later() {
+    let stage = fixture();
+    let look = Look { frames_in_flight: 3, ..Look::default() };
+    let lens = Lens::from_fovy(160, 120, 50.0);
+    let (a, b) = (front(), Pose::look_at([6.0, -1.0, 1.0], [0.0, 0.0, 0.4], [0.0, 0.0, 1.0]));
+    let alone_a = Camera::new(&stage, lens.clone(), Look::default()).unwrap().render(&a).unwrap();
+    let alone_b = Camera::new(&stage, lens.clone(), Look::default()).unwrap().render(&b).unwrap();
+    let first = Camera::new(&stage, lens.clone(), look.clone()).unwrap();
+    let second = first.another(lens, look, &usdcam::Agx::builtin()).unwrap();
+    let mut rig = usdcam::Rig::new(vec![first, second]);
+    // Settled first (frames drawn on the calling thread), then streamed: each frame drawn behind comes back four
+    // calls after it was started (three in flight), the same images as drawn alone.
+    let _ = rig.render(&[a, b]).unwrap();
+    let mut images = vec![Vec::new(), Vec::new()];
+    let poses = [[a, b], [a, b], [b, a], [a, b], [a, b], [a, b], [a, b], [a, b]];
+    let mut handed = Vec::new();
+    for p in poses {
+        if rig.render_into(&p, &mut images).unwrap() {
+            handed.push(images.clone());
+        }
+    }
+    // Eight calls hand back four frames, the first four started; the third was the swapped one.
+    assert_eq!(handed.len(), 4, "frames handed back of eight calls with three in flight");
+    for (k, frame) in handed.iter().enumerate() {
+        let (want0, want1) = if k == 2 { (&alone_b.data, &alone_a.data) } else { (&alone_a.data, &alone_b.data) };
+        assert!(&frame[0] == want0 && &frame[1] == want1, "frame {k} differs from the same pose drawn alone");
+    }
+}
+
+#[test]
 fn streamed_frames_come_back_one_call_later_without_pipelined_rendering() {
     let stage = fixture();
     let look = Look { pipelined_rendering: false, ..Look::default() };
