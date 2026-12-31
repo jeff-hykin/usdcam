@@ -14,10 +14,10 @@
 
 //! What happens to a camera's linear light after Bevy draws it: the stage's tone curve and grade (usdcam's AgX LUT,
 //! its look's contrast and saturation, vignette and night grade), a distorted lens's resample, YUV 4:2:0 on the GPU,
-//! and the readback ring (two buffers: one frame drawn while the last is read).
+//! and the readback ring (three buffers: a frame drawn behind, the one before it on its way, the last read).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use wgpu::util::DeviceExt;
 
@@ -310,7 +310,8 @@ pub(crate) struct Output {
     row: u32,
     readback: Vec<wgpu::Buffer>,
     ready: Vec<Arc<AtomicBool>>,
-    submissions: Vec<Option<wgpu::SubmissionIndex>>,
+    /// The submission each readback buffer's frame went out in (set where it is submitted, maybe the render thread).
+    submissions: Vec<Arc<Mutex<Option<wgpu::SubmissionIndex>>>>,
     next: usize,
 }
 
@@ -502,7 +503,7 @@ impl Output {
             Some(y) => y.chroma_at + u64::from(y.chroma_row) * u64::from(size.1 / 2),
             None => u64::from(row) * u64::from(size.1),
         };
-        let readback: Vec<wgpu::Buffer> = (0..2)
+        let readback: Vec<wgpu::Buffer> = (0..3)
             .map(|_| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("readback"),
@@ -569,7 +570,7 @@ impl Output {
             size,
             row,
             ready: (0..readback.len()).map(|_| Arc::new(AtomicBool::new(false))).collect(),
-            submissions: vec![None; readback.len()],
+            submissions: (0..readback.len()).map(|_| Arc::default()).collect(),
             readback,
             next: 0,
         })
@@ -603,6 +604,8 @@ impl Output {
         let (width, height) = self.size;
         let at = self.next;
         self.next = (self.next + 1) % self.readback.len();
+        self.ready[at].store(false, Ordering::Release);
+        *self.submissions[at].lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some(yuv) = &self.yuv {
             pass(encoder, &yuv.luma_view, &yuv.luma_pipeline, &yuv.bind);
             pass(encoder, &yuv.chroma_view, &yuv.chroma_pipeline, &yuv.bind);
@@ -632,19 +635,28 @@ impl Output {
         at
     }
 
-    /// Readback buffer `at`'s frame went out in `index`: ask for it to be mapped once the GPU is done with it.
-    pub(crate) fn submitted(&mut self, at: usize, index: wgpu::SubmissionIndex) {
-        self.submissions[at] = Some(index);
-        let ready = Arc::clone(&self.ready[at]);
-        ready.store(false, Ordering::Release);
-        self.readback[at].slice(..).map_async(wgpu::MapMode::Read, move |_| ready.store(true, Ordering::Release));
+    /// What to do once readback buffer `at`'s frame went out (in the submission given, on any thread): ask for it to be
+    /// mapped once the GPU is done with it.
+    pub(crate) fn on_submit(&self, at: usize) -> impl FnOnce(wgpu::SubmissionIndex) + Send + 'static {
+        let (buffer, ready, submission) = (self.readback[at].clone(), Arc::clone(&self.ready[at]), Arc::clone(&self.submissions[at]));
+        move |index| {
+            *submission.lock().unwrap_or_else(|p| p.into_inner()) = Some(index);
+            ready.store(false, Ordering::Release);
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |_| ready.store(true, Ordering::Release));
+        }
+    }
+
+    /// Whether readback buffer `at`'s frame has been submitted.
+    pub(crate) fn is_submitted(&self, at: usize) -> bool {
+        self.submissions[at].lock().unwrap_or_else(|p| p.into_inner()).is_some()
     }
 
     /// Wait for readback buffer `at`'s frame alone (not frames submitted after it), until it is mapped.
     pub(crate) fn wait(&self, device: &wgpu::Device, at: usize) -> Result<(), String> {
-        if let Some(index) = &self.submissions[at] {
+        let submission = self.submissions[at].lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(index) = submission {
             device
-                .poll(wgpu::PollType::Wait { submission_index: Some(index.clone()), timeout: None })
+                .poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None })
                 .map_err(|e| e.to_string())?;
         }
         while !self.ready[at].load(Ordering::Acquire) {

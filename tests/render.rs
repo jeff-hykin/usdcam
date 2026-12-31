@@ -139,11 +139,36 @@ fn two_views_in_one_submit_match_their_own_renders() {
         let swapped = rig.render(&[side_pose, front_pose]).unwrap();
         assert_eq!(swapped[0].data.len(), 160 * 120 * 3);
     }
-    // Pipelined, each frame is handed back on the next call.
+    // Streamed, each frame drawn behind (`Look::pipelined_rendering`) is handed back two calls later: the first two
+    // calls hand back none, then each hands back the frame two calls before, the same images.
     let mut images = vec![Vec::new(), Vec::new()];
     assert!(!rig.render_into(&[front_pose, side_pose], &mut images).unwrap());
+    assert!(!rig.render_into(&[front_pose, side_pose], &mut images).unwrap());
+    assert!(rig.render_into(&[side_pose, front_pose], &mut images).unwrap());
+    assert!(images[0] == alone_front.data && images[1] == alone_side.data);
     assert!(rig.render_into(&[front_pose, side_pose], &mut images).unwrap());
     assert!(images[0] == alone_front.data && images[1] == alone_side.data);
+    assert!(rig.render_into(&[front_pose, side_pose], &mut images).unwrap());
+    assert!(images[0] != alone_front.data, "the swapped frame, two calls after it was started");
+    assert!(rig.render_into(&[front_pose, side_pose], &mut images).unwrap());
+    assert!(images[0] == alone_front.data && images[1] == alone_side.data);
+}
+
+#[test]
+fn streamed_frames_come_back_one_call_later_without_pipelined_rendering() {
+    let stage = fixture();
+    let look = Look { pipelined_rendering: false, ..Look::default() };
+    let pose = front();
+    let lens = Lens::from_fovy(160, 120, 50.0);
+    let alone = Camera::new(&stage, lens.clone(), look.clone()).unwrap().render(&pose).unwrap();
+    let first = Camera::new(&stage, lens.clone(), look.clone()).unwrap();
+    let second = first.another(lens, look, &usdcam::Agx::builtin()).unwrap();
+    let mut rig = usdcam::Rig::new(vec![first, second]);
+    let _ = rig.render(&[pose, pose]).unwrap();
+    let mut images = vec![Vec::new(), Vec::new()];
+    assert!(!rig.render_into(&[pose, pose], &mut images).unwrap());
+    assert!(rig.render_into(&[pose, pose], &mut images).unwrap());
+    assert!(images[0] == alone.data && images[1] == alone.data);
 }
 
 #[test]

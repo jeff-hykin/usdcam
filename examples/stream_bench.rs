@@ -108,8 +108,9 @@ fn main() -> Result<(), String> {
         };
         let views: Vec<Pose> = (0..cameras).map(|c| if c % 2 == 0 { ahead } else { behind }).collect();
         let begun = Instant::now();
+        let mut handed = true;
         if pipelined {
-            rig.render_into(&views, &mut images)?;
+            handed = rig.render_into(&views, &mut images)?;
         } else {
             for (rgb, image) in rig.render(&views)?.into_iter().zip(images.iter_mut()) {
                 *image = rgb.data;
@@ -117,7 +118,7 @@ fn main() -> Result<(), String> {
         }
         // Diagnostic capture only: encoding is included in timing, so do not use
         // captured runs as throughput benchmarks.
-        if let Some(dir) = capture.as_ref().filter(|_| !images[0].is_empty()) {
+        if let Some(dir) = capture.as_ref().filter(|_| handed && !images[0].is_empty()) {
             image::save_buffer(dir.join(format!("{i:05}.jpg")), &images[0], 1920, 1080, image::ColorType::Rgb8)
                 .map_err(|e| e.to_string())?;
         }

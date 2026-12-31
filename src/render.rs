@@ -89,6 +89,8 @@ pub struct Options {
     pub indirect_drawing: bool,
     /// Bevy's systems in parallel on its pool threads, not all on the drawing thread (`Look::parallel_systems`).
     pub parallel_systems: bool,
+    /// The render app draws a frame on a thread of its own while the next is made ready (`Look::pipelined_rendering`).
+    pub pipelined_rendering: bool,
     /// Screen tiles lamps are sorted into a view, and their depth slices (`Look::light_clusters`).
     pub light_clusters: [u32; 2],
     /// How the light bake is made (`Look::bake`).
@@ -562,7 +564,7 @@ impl CameraProjection for PinholeProjection {
 
 /// The Bevy app a stage is drawn in, shared by every camera made on it.
 pub(crate) struct Engine {
-    apps: SubApps,
+    apps: Apps,
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter: wgpu::AdapterInfo,
@@ -633,6 +635,10 @@ pub(crate) struct Engine {
     sources: Vec<Option<crate::look::Partition>>,
     /// Whether the frame waits for the bake's pages its cells brought (a view that waits for its cells).
     settling_pages: bool,
+    /// Whether the render app's update may run behind the caller (`Look::pipelined_rendering`), and whether the last
+    /// frame drawn needed no drawing again (nothing settling: the next one may be drawn behind).
+    pipelined: bool,
+    steady: bool,
 }
 
 /// A cell's reflections: the light probe Bevy's shiny surfaces in it read.
@@ -652,6 +658,121 @@ enum Environment {
 impl Environment {
     fn generating(&self) -> bool {
         matches!(self, Environment::Generating)
+    }
+}
+
+/// What the render thread is sent: the render app, and what to do once its update is done (the frame's readback copies).
+type RenderJob = (SubApp, Box<dyn FnOnce() + Send>);
+
+/// Bevy's main and render apps. The render app's update can run on a thread of its own (`draw_behind`) while the
+/// caller makes the next frame ready, as Bevy's `PipelinedRenderingPlugin` moves it; `worlds` waits for it first.
+struct Apps {
+    main: SubApp,
+    /// The render app; None while it draws on `thread`.
+    render: Option<SubApp>,
+    /// Bevy's other sub apps (none so far), updated after the render app as `SubApps::update` does.
+    others: Vec<SubApp>,
+    /// Whether a frame was drawn on the thread and not yet checked for drawing again (`Engine::update`).
+    unchecked: bool,
+    /// The thread the render app's update runs on (made the first time it is used), and its way back.
+    thread: Option<(std::sync::mpsc::Sender<RenderJob>, std::sync::mpsc::Receiver<std::thread::Result<SubApp>>)>,
+}
+
+impl Apps {
+    fn new(apps: SubApps) -> Result<Apps, String> {
+        let SubApps { main, mut sub_apps } = apps;
+        let render = sub_apps.remove(&RenderApp.intern()).ok_or("no render app")?;
+        Ok(Apps { main, render: Some(render), others: sub_apps.into_values().collect(), unchecked: false, thread: None })
+    }
+
+    /// Wait for the render app's update on its thread to be done, if one is drawing (a panic there is raised here).
+    fn join(&mut self) {
+        if self.render.is_some() {
+            return;
+        }
+        let Some((_, back)) = &self.thread else { return };
+        match back.recv() {
+            Ok(Ok(render)) => self.render = Some(render),
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => panic!("usdcam's render thread ended"),
+        }
+    }
+
+    /// The main world and the render world, the render app's update on its thread waited for first.
+    fn worlds(&mut self) -> (&mut World, Option<&mut World>) {
+        self.join();
+        (self.main.world_mut(), self.render.as_mut().map(|r| r.world_mut()))
+    }
+
+    /// Bevy's `SubApps::update`: the main schedule, then the render app extracts and draws, on this thread.
+    fn update(&mut self) {
+        self.main.run_default_schedule();
+        self.extract();
+        self.draw();
+        self.main.world_mut().clear_trackers();
+    }
+
+    /// The render app (and any other) takes what it draws from the main world.
+    fn extract(&mut self) {
+        self.join();
+        let main = self.main.world_mut();
+        for app in self.render.iter_mut().chain(self.others.iter_mut()) {
+            app.extract(main);
+        }
+    }
+
+    /// The render app's update (and any other's) on this thread.
+    fn draw(&mut self) {
+        self.join();
+        for app in self.render.iter_mut().chain(self.others.iter_mut()) {
+            app.update();
+        }
+    }
+
+    /// The render app's update on its thread, then `then` there; the caller goes on until something needs the render
+    /// world (`worlds`, `update`, `extract`, `draw`), which waits for it.
+    fn draw_behind(&mut self, then: Box<dyn FnOnce() + Send>) {
+        self.join();
+        let Some(render) = self.render.take() else { return };
+        let (send, _) = self.thread.get_or_insert_with(|| {
+            let (send, receive) = std::sync::mpsc::channel::<RenderJob>();
+            let (back, returned) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("usdcam render".into())
+                .spawn(move || {
+                    interactive_thread();
+                    while let Ok((mut render, then)) = receive.recv() {
+                        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            render.update();
+                            then();
+                            render
+                        }));
+                        if back.send(drawn).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .expect("usdcam's render thread could not be made");
+            (send, returned)
+        });
+        send.send((render, then)).unwrap_or_else(|_| panic!("usdcam's render thread ended"));
+        self.unchecked = true;
+        for app in &mut self.others {
+            app.update();
+        }
+    }
+}
+
+impl Drop for Apps {
+    fn drop(&mut self) {
+        // The render world is dropped here, where it was made (its non-send data), not on its thread.
+        if self.render.is_none() {
+            if let Some((_, back)) = &self.thread {
+                if let Ok(Ok(render)) = back.recv() {
+                    self.render = Some(render);
+                }
+            }
+        }
     }
 }
 
@@ -826,9 +947,9 @@ impl Engine {
         let early = early_gpu(&wgpu_settings(&options.memory));
         let mut apps = {
             let _made_or_destroyed = GPU_LIFETIME.lock().unwrap_or_else(|p| p.into_inner());
-            headless(&options.memory, options.parallel_systems, early)?
+            Apps::new(headless(&options.memory, options.parallel_systems, early)?)?
         };
-        let render = apps.sub_apps.get(&RenderApp.intern()).ok_or("no render app")?.world();
+        let render = apps.worlds().1.ok_or("no render app")?;
         let device = render.resource::<RenderDevice>().wgpu_device().clone();
         let queue: wgpu::Queue = (**render.resource::<RenderQueue>()).clone();
         let adapter: wgpu::AdapterInfo = (**render.resource::<RenderAdapterInfo>()).clone();
@@ -836,8 +957,8 @@ impl Engine {
         crate::world::BC_TEXTURES.store(device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC), std::sync::atomic::Ordering::Relaxed);
         if options.memory.stream_distance > 0.0 && options.memory.mesh_buffer_megabytes > 0.0 {
             // Streamed geometry frees GPU memory only as whole buffers empty (`look::Memory::mesh_buffer_megabytes`).
-            if let Some(render) = apps.sub_apps.get_mut(&RenderApp.intern()) {
-                if let Some(mut settings) = render.world_mut().get_resource_mut::<bevy::render::mesh::allocator::MeshAllocatorSettings>() {
+            if let Some(render) = apps.worlds().1 {
+                if let Some(mut settings) = render.get_resource_mut::<bevy::render::mesh::allocator::MeshAllocatorSettings>() {
                     let bytes = crate::look::Memory::bytes(options.memory.mesh_buffer_megabytes) as u64;
                     settings.max_slab_size = bytes;
                     settings.large_threshold = bytes;
@@ -856,7 +977,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
         engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
         if let (Some(partition), Some((settings, _))) = (engine.partition.as_mut(), options.partition.as_ref()) {
             if settings.proxies {
@@ -1024,8 +1145,9 @@ impl Engine {
     /// others stay idle.
     /// The GPU memory the images take (Bevy's render targets and shadow maps are not images: the rest of the process's),
     /// grouped by format and size, largest first: what to make smaller.
-    fn log_image_memory(&self) {
-        let Some(gpu) = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()) else { return };
+    fn log_image_memory(&mut self) {
+        let Some(render) = self.apps.worlds().1 else { return };
+        let Some(gpu) = render.get_resource::<RenderAssets<GpuImage>>() else { return };
         let mut groups: HashMap<String, (usize, u64)> = HashMap::new();
         let mut total = 0u64;
         for (_, image) in gpu.iter() {
@@ -1045,11 +1167,16 @@ impl Engine {
         let mut groups: Vec<_> = groups.into_iter().collect();
         groups.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
         let largest: Vec<String> = groups.iter().take(12).map(|(k, (n, b))| format!("{} MB {k} (x{n})", b >> 20)).collect();
-        let meshes = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<bevy::render::mesh::allocator::MeshAllocator>()).map_or(0, |m| m.slabs_size());
+        let meshes = render.get_resource::<bevy::render::mesh::allocator::MeshAllocator>().map_or(0, |m| m.slabs_size());
         tracing::info!(images_megabytes = total >> 20, meshes_megabytes = meshes >> 20, images = gpu.iter().count(), largest = largest.join("; "), "GPU memory of images and meshes");
     }
 
-    fn update(&mut self, views: &[(usize, Vec3, Mat3)], poses: &HashMap<usize, Mat4>) {
+    /// With `behind` (it records this frame's readback copies, to be submitted after the frame), the render app's update
+    /// runs on its thread and this returns while it draws, when the last frame needed no drawing again
+    /// (`Look::pipelined_rendering`); true when it did. A frame drawing behind is checked as the next one begins: one
+    /// that needed drawing again went out as drawn, and the frames after it are drawn here, redrawn as needed, until
+    /// one needs none.
+    fn update(&mut self, views: &[(usize, Vec3, Mat3)], poses: &HashMap<usize, Mat4>, behind: Option<&mut dyn FnMut() -> Box<dyn FnOnce() + Send>>) -> bool {
         // Every camera's eye where it was last drawn: cameras drawn in separate calls (robots in different places)
         // each keep their textures and levels of detail, not only those drawn in this call.
         for &(index, eye, _) in views {
@@ -1115,8 +1242,10 @@ impl Engine {
             cells.update(world, &eyes);
         }
         // The bake's pages nearest the cameras into the atlas (`page_stream`), for a bake larger than it.
-        if let (Some(pages), Some(render)) = (self.built.pages.as_mut(), self.apps.sub_apps.get(&RenderApp.intern())) {
-            pages.update(world, render.world(), &self.device, &self.queue, &eyes);
+        if let Some(pages) = self.built.pages.as_mut() {
+            if let (world, Some(render)) = self.apps.worlds() {
+                pages.update(world, render, &self.device, &self.queue, &eyes);
+            }
         }
         self.hold_unpaged();
         let world = self.apps.main.world_mut();
@@ -1233,18 +1362,27 @@ impl Engine {
         self.plan_probes(views);
         self.step_capture();
         self.aim_probes(views);
-        // Drawn before the frame when it can be (it needs its picture and textures on the GPU, a frame after they are made).
-        let _ = self.draw_still();
-        // Bevy's `SubApps::update`, timed by part (USDCAM_FRAME_TIMING): the main world, extracting, the render world.
+        // Bevy's `SubApps::update`, timed by part (USDCAM_FRAME_TIMING): the main world, extracting, the render world
+        // (drawing behind: waiting for the last frame).
         let started = std::time::Instant::now();
         self.apps.main.run_default_schedule();
         let main = started.elapsed().as_secs_f64();
-        let mut extract = 0.0;
-        for (_, sub_app) in self.apps.sub_apps.iter_mut() {
-            let at = std::time::Instant::now();
-            sub_app.extract(self.apps.main.world_mut());
-            extract += at.elapsed().as_secs_f64();
-            sub_app.update();
+        // The frame drawing behind, done and checked as `update`'s first round would have after it.
+        if std::mem::take(&mut self.apps.unchecked) {
+            let (settling, waiting) = self.settling();
+            self.steady = (!settling && waiting == 0) || self.stalled_at == Some((waiting, self.environment.generating()));
+        }
+        // Drawn before the frame when it can be (it needs its picture and textures on the GPU, a frame after they are made).
+        let _ = self.draw_still();
+        let behind = behind.filter(|_| self.pipelined && self.steady);
+        let at = std::time::Instant::now();
+        let copies = behind.map(|record| record());
+        self.apps.extract();
+        let extract = at.elapsed().as_secs_f64();
+        let drawn_behind = copies.is_some();
+        match copies {
+            Some(copies) => self.apps.draw_behind(copies),
+            None => self.apps.draw(),
         }
         self.apps.main.world_mut().clear_trackers();
         let render = started.elapsed().as_secs_f64() - main - extract;
@@ -1261,6 +1399,9 @@ impl Engine {
         FRAME_TIMES.with(|t| {
             t.borrow_mut().add(4, main).add(5, extract).add(6, render);
         });
+        if drawn_behind {
+            return true;
+        }
         // A frame drawn before every pipeline it needs exists (a shader still loading, a pipeline still compiling)
         // leaves things out, and one drawn before its environment map was made whole lights it otherwise: draw it
         // again until neither is so.
@@ -1268,15 +1409,17 @@ impl Engine {
         // queued on NVIDIA's Vulkan driver) would otherwise have every frame drawn MAX_REDRAWS times.
         let mut last = (usize::MAX, false);
         let mut stalled = 0;
+        self.steady = false;
         for round in 0..MAX_REDRAWS {
-            let settling = self.settle_environment() | self.settle_splats() | self.draw_still() | self.settle_cubes() | self.settle_pages();
-            let waiting = self.waiting_count();
+            let (settling, waiting) = self.settling();
             if !settling && waiting == 0 {
-                return;
+                self.steady = round == 0;
+                return false;
             }
             // Stalled at the same point a frame before: nothing will change by drawing this one again.
             if round == 0 && self.stalled_at == Some((waiting, self.environment.generating())) {
-                return;
+                self.steady = true;
+                return false;
             }
             stalled = if (waiting, self.environment.generating()) == last { stalled + 1 } else { 0 };
             last = (waiting, self.environment.generating());
@@ -1286,11 +1429,19 @@ impl Engine {
                     eprintln!("usdcam: {waiting} pipelines never made (the environment map unfiltered: {}); frames are drawn without them", self.environment.generating());
                     self.stall_warned = true;
                 }
-                return;
+                return false;
             }
             self.apps.update();
         }
         tracing::warn!("pipelines still waiting after {MAX_REDRAWS} redraws of a frame");
+        false
+    }
+
+    /// After a frame is drawn: whether anything settling wants it drawn again (`settle_*`, `draw_still`), and how many
+    /// pipelines are still being made.
+    fn settling(&mut self) -> (bool, usize) {
+        let settling = self.settle_environment() | self.settle_splats() | self.draw_still() | self.settle_cubes() | self.settle_pages();
+        (settling, self.waiting_count())
     }
 
     /// The partition's streaming sources: each camera last drawn at its eye with its own settings, and `also` (a
@@ -1341,13 +1492,12 @@ impl Engine {
             return false;
         }
         let eyes: Vec<glam::Vec3> = self.eyes.iter().flatten().copied().collect();
-        let (Some(pages), Some(render)) = (self.built.pages.as_mut(), self.apps.sub_apps.get(&RenderApp.intern())) else {
+        let (Some(pages), (world, Some(render))) = (self.built.pages.as_mut(), self.apps.worlds()) else {
             self.settling_pages = false;
             return false;
         };
-        let world = self.apps.main.world_mut();
-        pages.update(world, render.world(), &self.device, &self.queue, &eyes);
-        let waiting = pages.settle(world, render.world(), &self.device, &self.queue);
+        pages.update(world, render, &self.device, &self.queue, &eyes);
+        let waiting = pages.settle(world, render, &self.device, &self.queue);
         if !waiting && !pages.busy() {
             self.settling_pages = false;
         }
@@ -1366,7 +1516,7 @@ impl Engine {
     /// GPU. Whether the frame is to be drawn again (one still waits, or was drawn after it).
     fn draw_still(&mut self) -> bool {
         let Some(still) = self.still.as_mut() else { return false };
-        let Some(render) = self.apps.sub_apps.get(&RenderApp.intern()).map(|r| r.world()) else { return false };
+        let Some(render) = self.apps.worlds().1 else { return false };
         still.draw(render, &self.device, &self.queue)
     }
 
@@ -1374,8 +1524,7 @@ impl Engine {
     /// light is made the uniform ambient (as usdcam 0.1 lit a surface) and it is not filtered again every frame; the
     /// frame is drawn again until the frame drawn had that ambient in place. Whether to draw again.
     fn settle_environment(&mut self) -> bool {
-        let render = self.apps.sub_apps.get_mut(&RenderApp.intern()).map(|r| r.world_mut());
-        let Some(render) = render else { return false };
+        let Some(render) = self.apps.worlds().1 else { return false };
         match self.environment {
             Environment::Done => false,
             Environment::Generating => {
@@ -1439,8 +1588,7 @@ impl Engine {
         // and the plugin's sort has what it runs with (its bind groups for each cloud a camera sees, made a frame after the buffers):
         // the clouds, and their position-pass twins while that pass draws.
         let wanted = if depth_active { 2 * self.splats.len() } else { self.splats.len() };
-        let sortable = self.apps.sub_apps.get_mut(&RenderApp.intern()).is_some_and(|r| {
-            let render = r.world_mut();
+        let sortable = self.apps.worlds().1.is_some_and(|render| {
             render.query::<&bevy_gaussian_splatting::sort::radix::RadixBindGroup>().iter(render).count() >= wanted
         });
         let ready = sized && sortable;
@@ -1463,7 +1611,7 @@ impl Engine {
             .filter(|&&e| world.get::<Camera>(e).is_some_and(|c| c.is_active))
             .filter_map(|&e| world.get::<EnvironmentMapLight>(e).map(|l| l.specular_map.id()))
             .collect();
-        let Some(render) = self.apps.sub_apps.get(&RenderApp.intern()).map(|r| r.world()) else { return false };
+        let Some(render) = self.apps.worlds().1 else { return false };
         let images = render.resource::<RenderAssets<GpuImage>>();
         if wanted.iter().any(|id| images.get(*id).is_none()) {
             self.cubes_missing = true;
@@ -1480,11 +1628,11 @@ impl Engine {
 
     /// Whether any of Bevy's pipelines is queued or compiling.
     /// Pipelines still being made.
-    fn waiting_count(&self) -> usize {
+    fn waiting_count(&mut self) -> usize {
         self.apps
-            .sub_apps
-            .get(&RenderApp.intern())
-            .and_then(|r| r.world().get_resource::<PipelineCache>())
+            .worlds()
+            .1
+            .and_then(|r| r.get_resource::<PipelineCache>())
             .map_or(0, |cache| cache.pipelines().filter(|p| matches!(p.state, CachedPipelineState::Queued | CachedPipelineState::Creating(_))).count())
     }
 
@@ -1511,7 +1659,7 @@ impl Engine {
             }
             for _ in 0..MAX_REDRAWS {
                 self.apps.update();
-                let on_gpu = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()).is_some_and(|gpu| ids.iter().all(|id| gpu.get(*id).is_some()));
+                let on_gpu = self.apps.worlds().1.and_then(|r| r.get_resource::<RenderAssets<GpuImage>>()).is_some_and(|gpu| ids.iter().all(|id| gpu.get(*id).is_some()));
                 if on_gpu {
                     break;
                 }
@@ -1528,13 +1676,13 @@ impl Engine {
             return;
         }
         for _ in 0..MAX_REDRAWS {
-            let ready = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()).is_some_and(|gpu| uploads.iter().all(|u| gpu.get(&u.image).is_some()));
+            let ready = self.apps.worlds().1.and_then(|r| r.get_resource::<RenderAssets<GpuImage>>()).is_some_and(|gpu| uploads.iter().all(|u| gpu.get(&u.image).is_some()));
             if ready {
                 break;
             }
             self.apps.update();
         }
-        let Some(gpu) = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()) else { return };
+        let Some(gpu) = self.apps.worlds().1.and_then(|r| r.get_resource::<RenderAssets<GpuImage>>()) else { return };
         // Each piece copied while the one before it goes up (two staging copies at most), not after it.
         let mut before: Option<wgpu::SubmissionIndex> = None;
         let (mut spare, mut pieces): ([Option<(wgpu::Buffer, wgpu::SubmissionIndex)>; 2], usize) = ([None, None], 0);
@@ -1745,7 +1893,7 @@ impl Engine {
                     c.is_active = true;
                 }
             }
-            self.update(&[], &HashMap::new());
+            self.update(&[], &HashMap::new(), None);
             let Some(pass) = &self.depth else { return Ok(None) };
             let mut encoder = self.device.create_command_encoder(&Default::default());
             encoder.copy_texture_to_buffer(
@@ -2075,6 +2223,8 @@ impl Engine {
                     camera.is_active = false;
                 }
             }
+            // The last face's frame submitted first (it may be drawing behind).
+            self.apps.join();
             let (buffer, row) = read_cube(&self.device, &self.queue, &c.texture, c.size);
             let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flag = mapped.clone();
@@ -2411,8 +2561,11 @@ pub struct Renderer {
     /// the lens's optical frame.
     cameras: Vec<(usize, Mat3)>,
     output: std::mem::ManuallyDrop<Output>,
-    /// The readback buffer of the frame `render_into` started last.
-    pending: Option<usize>,
+    /// The readback buffers of the frames `render_into` started and has not handed back, oldest first.
+    pending: std::collections::VecDeque<usize>,
+    /// Whether a frame of its was drawn behind (`Look::pipelined_rendering`): from then on frames come back two calls
+    /// after they are started, not one.
+    late: bool,
     pub adapter: wgpu::AdapterInfo,
 }
 
@@ -2474,7 +2627,7 @@ impl Renderer {
             };
             (output, cameras, e.adapter.clone())
         };
-        Ok(Renderer { engine: std::mem::ManuallyDrop::new(engine), cameras, output: std::mem::ManuallyDrop::new(output), pending: None, adapter })
+        Ok(Renderer { engine: std::mem::ManuallyDrop::new(engine), cameras, output: std::mem::ManuallyDrop::new(output), pending: Default::default(), late: false, adapter })
     }
 
     /// Another view of the same scene in the same Bevy app: its own lens, target and readback; the scene's entities, meshes, textures and materials shared with this one.
@@ -2506,32 +2659,40 @@ impl Renderer {
 
     /// Streaming: draw this pose and hand back the frame drawn on the call before (false on the first call, `rgb` untouched), so the GPU draws one frame while the caller handles the last. `rgb` is reused.
     pub fn render_into(&mut self, eye: Vec3, optical: Mat3, poses: &HashMap<usize, Mat4>, rgb: &mut Vec<u8>) -> Result<bool, String> {
-        let at = Renderer::submit(&mut [&mut *self], &[(eye, optical)], poses)?[0];
-        let Some(last) = self.pending.replace(at) else {
-            return Ok(false);
-        };
-        self.collect(last, rgb)?;
-        Ok(true)
+        Renderer::stream(&mut [&mut *self], &[(eye, optical)], poses, std::slice::from_mut(rgb), false)
     }
 
     /// Streaming several renderers on one engine (the others made with `view`) in one Bevy update and one submit:
     /// start each one's frame from its view and fill `images` (one per renderer, reused) with the frames started on
     /// the call before; false on the first call.
+    /// With `Look::pipelined_rendering` the render app draws a frame on its own thread while the next call makes the
+    /// next frame ready, and frames come back one call later: the frames started two calls before (false once more,
+    /// on the first call drawn behind).
     pub fn render_all_into(renderers: &mut [&mut Renderer], views: &[(Vec3, Mat3)], poses: &HashMap<usize, Mat4>, images: &mut [Vec<u8>]) -> Result<bool, String> {
-        let at = Renderer::submit(renderers, views, poses)?;
+        Renderer::stream(renderers, views, poses, images, true)
+    }
+
+    /// `render_all_into`, the frame drawn behind only when `behind`.
+    fn stream(renderers: &mut [&mut Renderer], views: &[(Vec3, Mat3)], poses: &HashMap<usize, Mat4>, images: &mut [Vec<u8>], behind: bool) -> Result<bool, String> {
+        let (at, drawn_behind) = Renderer::submit_behind(renderers, views, poses, behind)?;
         let mut ready = true;
         for ((renderer, at), image) in renderers.iter_mut().zip(at).zip(images.iter_mut()) {
-            match renderer.pending.replace(at) {
-                Some(last) => renderer.collect(last, image)?,
-                None => ready = false,
+            renderer.pending.push_back(at);
+            renderer.late |= drawn_behind;
+            match renderer.pending.len() > if renderer.late { 2 } else { 1 } {
+                true => {
+                    let last = renderer.pending.pop_front().unwrap_or(at);
+                    renderer.collect(last, image)?;
+                }
+                false => ready = false,
             }
         }
         Ok(ready)
     }
 
-    /// The last frame `render_into` started, waited for (true when there was one).
+    /// The oldest frame `render_into` started and has not handed back, waited for (true when there was one).
     pub fn flush_into(&mut self, rgb: &mut Vec<u8>) -> Result<bool, String> {
-        let Some(last) = self.pending.take() else {
+        let Some(last) = self.pending.pop_front() else {
             return Ok(false);
         };
         self.collect(last, rgb)?;
@@ -2540,8 +2701,14 @@ impl Renderer {
 
     /// Draw `renderers` (all on one engine) from `views` in one Bevy update and one submit of their outputs; each one's readback buffer index.
     pub(crate) fn submit(renderers: &mut [&mut Renderer], views: &[(Vec3, Mat3)], poses: &HashMap<usize, Mat4>) -> Result<Vec<usize>, String> {
+        Ok(Renderer::submit_behind(renderers, views, poses, false)?.0)
+    }
+
+    /// `submit`, and with `behind` the render app's update maybe on its thread (`Engine::update`), each output's
+    /// readback copy submitted there once the frame is: whether it was.
+    fn submit_behind(renderers: &mut [&mut Renderer], views: &[(Vec3, Mat3)], poses: &HashMap<usize, Mat4>, behind: bool) -> Result<(Vec<usize>, bool), String> {
         let Some(first) = renderers.first() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let engine = Arc::clone(&first.engine);
         if renderers.iter().any(|r| !Arc::ptr_eq(&r.engine, &engine)) {
@@ -2550,23 +2717,41 @@ impl Renderer {
         let mut e = locked(&engine);
         let cameras: Vec<(usize, Vec3, Mat3)> = renderers.iter().zip(views).flat_map(|(r, &(eye, optical))| r.cameras.iter().map(move |&(camera, rotation)| (camera, eye, optical * rotation))).collect();
         let started = std::time::Instant::now();
-        e.update(&cameras, poses);
+        let (device, queue) = (e.device.clone(), e.queue.clone());
+        let mut at: Vec<usize> = Vec::new();
+        let mut record = || -> Box<dyn FnOnce() + Send> {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            at = renderers.iter_mut().map(|r| r.output.encode(&queue, &mut encoder)).collect();
+            let submitted: Vec<_> = renderers.iter().zip(&at).map(|(r, &at)| r.output.on_submit(at)).collect();
+            let (commands, queue) = (encoder.finish(), queue.clone());
+            Box::new(move || {
+                let index = queue.submit([commands]);
+                for done in submitted {
+                    done(index.clone());
+                }
+            })
+        };
+        let drawn_behind = e.update(&cameras, poses, behind.then_some(&mut record as &mut dyn FnMut() -> Box<dyn FnOnce() + Send>));
         let updated = started.elapsed().as_secs_f64();
-        let mut encoder = e.device.create_command_encoder(&Default::default());
-        let at: Vec<usize> = renderers.iter_mut().map(|r| r.output.encode(&e.queue, &mut encoder)).collect();
-        let index = e.queue.submit([encoder.finish()]);
+        if !drawn_behind {
+            record()();
+        }
         FRAME_TIMES.with(|t| {
             t.borrow_mut().add(0, updated).add(1, started.elapsed().as_secs_f64() - updated).tick();
         });
-        for (r, &at) in renderers.iter_mut().zip(&at) {
-            r.output.submitted(at, index.clone());
-        }
-        Ok(at)
+        Ok((at, drawn_behind))
     }
 
     /// Wait for readback buffer `at`'s frame and copy it into `out`.
     pub(crate) fn collect(&mut self, at: usize, out: &mut Vec<u8>) -> Result<(), String> {
-        let device = locked(&self.engine).device.clone();
+        // A frame still drawing behind submits its copies when done.
+        let device = {
+            let mut e = locked(&self.engine);
+            if !self.output.is_submitted(at) {
+                e.apps.join();
+            }
+            e.device.clone()
+        };
         let started = std::time::Instant::now();
         self.output.wait(&device, at)?;
         let waited = started.elapsed().as_secs_f64();
@@ -2585,7 +2770,12 @@ impl Renderer {
     /// Depth of field's focus moved to `meters` from the next frame (a lens focusing); nothing without
     /// `Options::focus`.
     pub fn set_focus(&mut self, meters: f32) {
-        let queue = locked(&self.engine).queue.clone();
+        // Not the frame drawing behind (its copy is submitted after this write).
+        let queue = {
+            let mut e = locked(&self.engine);
+            e.apps.join();
+            e.queue.clone()
+        };
         self.output.set_focus(&queue, meters);
     }
 
@@ -2648,8 +2838,8 @@ impl Renderer {
     /// The GPU memory of every image, bytes.
     #[cfg(test)]
     pub(crate) fn image_bytes(&self) -> u64 {
-        let e = locked(&self.engine);
-        let gpu = e.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>());
+        let mut e = locked(&self.engine);
+        let gpu = e.apps.worlds().1.and_then(|r| r.get_resource::<RenderAssets<GpuImage>>());
         gpu.map_or(0, |gpu| gpu.iter().map(|(_, image)| gpu_image_bytes(image)).sum())
     }
 

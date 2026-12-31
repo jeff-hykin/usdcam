@@ -83,6 +83,9 @@ pub struct Look {
     pub indirect_drawing: bool,
     /// Bevy's systems in parallel on its pool threads; off (the default) runs every schedule on the drawing thread, which a busy machine delays less (README).
     pub parallel_systems: bool,
+    /// A camera rig's streamed frames (`Rig::render_into`) drawn by Bevy's render app on a thread of its own while the
+    /// next frame is made ready, as Bevy's pipelined rendering does: frames come back one call later (README).
+    pub pipelined_rendering: bool,
     /// Lamps are sorted into this many screen tiles a view (`[total, depth slices]`), on the drawing thread each frame (README); Bevy's own is [4096, 24].
     pub light_clusters: [u32; 2],
     /// Depth of field: a lens focused at a distance, what is nearer or farther blurred (None: all sharp, as a
@@ -130,6 +133,7 @@ impl Default for Look {
             cell_size: 64.0,
             indirect_drawing: false,
             parallel_systems: false,
+            pipelined_rendering: true,
             light_clusters: [512, 8],
             focus: None,
             reflections: Some(Reflections::default()),
@@ -376,6 +380,7 @@ impl Look {
             cell_size: self.cell_size.max(1.0),
             indirect_drawing: self.indirect_drawing,
             parallel_systems: self.parallel_systems,
+            pipelined_rendering: self.pipelined_rendering,
             light_clusters: self.light_clusters.map(|n| n.max(1)),
             bake: self.bake,
             remap: None,

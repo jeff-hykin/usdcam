@@ -593,13 +593,12 @@ impl Camera<'_> {
 /// Several cameras on one stage drawn together: one Bevy update and one submit for all of them, then each one's readback. Each camera keeps its own view state (culling, readback), so no view sees another's.
 pub struct Rig<'s> {
     pub cameras: Vec<Camera<'s>>,
-    pending: Option<Vec<usize>>,
 }
 
 impl<'s> Rig<'s> {
     /// The cameras, the first made with `Camera::new` and the rest with its `another`.
     pub fn new(cameras: Vec<Camera<'s>>) -> Rig<'s> {
-        Rig { cameras, pending: None }
+        Rig { cameras }
     }
 
     fn submit(&mut self, poses: &[Pose]) -> Result<Vec<usize>, String> {
@@ -633,13 +632,17 @@ impl<'s> Rig<'s> {
     }
 
     /// Streaming: start every camera's frame for `poses` and fill `images` (one per camera, reused) with the frames started on the call before; false on the first call.
+    /// With `Look::pipelined_rendering` (on by default) a frame is drawn on a thread of its own while the next call
+    /// makes the next one ready, and the frames handed back are those started two calls before (one call more
+    /// latency; false once more, on the first call drawn so).
     pub fn render_into(&mut self, poses: &[Pose], images: &mut [Vec<u8>]) -> Result<bool, String> {
-        let at = self.submit(poses)?;
-        let Some(last) = self.pending.replace(at) else {
-            return Ok(false);
-        };
-        self.collect(&last, images)?;
-        Ok(true)
+        if poses.len() != self.cameras.len() {
+            return Err(format!("{} poses for {} cameras", poses.len(), self.cameras.len()));
+        }
+        let views: Vec<(Vec3, Mat3)> = poses.iter().map(|p| (p.eye, p.optical)).collect();
+        let bodies = self.cameras.first().map(|c| c.poses.clone()).unwrap_or_default();
+        let mut renderers: Vec<&mut render::Renderer> = self.cameras.iter_mut().map(|c| &mut c.renderer).collect();
+        render::Renderer::render_all_into(&mut renderers, &views, &bodies, images)
     }
 }
 
