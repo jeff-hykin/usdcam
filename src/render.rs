@@ -848,8 +848,11 @@ fn wgpu_settings(memory: &crate::look::Memory) -> WgpuSettings {
     WgpuSettings {
         backends: Some(wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)),
         power_preference: wgpu::PowerPreference::HighPerformance,
-        // USDCAM_GPU_TIMING: each render pass's GPU time (timestamp queries, Vulkan and DX12).
-        features: if std::env::var_os("USDCAM_GPU_TIMING").is_some() {
+        // USDCAM_GPU_TIMING: each render pass's GPU time (timestamp queries, Vulkan and DX12). Not on Apple GPUs: Metal
+        // samples their timestamps only at pass boundaries, which Bevy's diagnostics do not use, and asking for the
+        // encoder and in-pass timestamps fails to make the device (on a Mac `ioreg -c AGXDeviceUserClient`'s
+        // accumulatedGPUTime gives a process's whole GPU time instead).
+        features: if std::env::var_os("USDCAM_GPU_TIMING").is_some() && !cfg!(target_os = "macos") {
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
         } else {
             wgpu::Features::empty()
@@ -1434,8 +1437,11 @@ impl Engine {
                 .filter_map(|d| Some((d.smoothed()?, d.path().as_str().trim_start_matches("render/").trim_end_matches("/elapsed_gpu").to_string())))
                 .collect();
             passes.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let line = passes.iter().take(14).map(|(ms, name)| format!("{name} {ms:.2}")).collect::<Vec<_>>().join(", ");
-            GPU_TIMES.with(|g| *g.borrow_mut() = Some(line));
+            // Nothing timed (USDCAM_GPU_TIMING unset, or a GPU without the timestamps): nothing to log.
+            if !passes.is_empty() {
+                let line = passes.iter().take(14).map(|(ms, name)| format!("{name} {ms:.2}")).collect::<Vec<_>>().join(", ");
+                GPU_TIMES.with(|g| *g.borrow_mut() = Some(line));
+            }
         }
         FRAME_TIMES.with(|t| {
             t.borrow_mut().add(4, main).add(5, extract).add(6, render);
