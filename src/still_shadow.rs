@@ -38,6 +38,8 @@ pub(crate) enum Corners {
     Own(Arc<Vec<[f32; 5]>>),
     /// A shared mesh's (`StillCasters::meshes`), placed.
     Placed { mesh: usize, transform: Mat4 },
+    /// Triangles of a part of a cell's scene, which the cell keeps while it is in the world.
+    Part { scene: Arc<crate::scene::Scene>, part: usize, triangles: Arc<Vec<u32>> },
 }
 
 #[derive(Clone)]
@@ -543,6 +545,11 @@ fn gather(casters: &StillCasters, lamp: usize, parallel: bool) -> Gathered {
     fn place<'a>(c: &'a Caster, meshes: &[Arc<Vec<[f32; 5]>>]) -> (usize, std::borrow::Cow<'a, [[f32; 5]]>) {
         match &c.corners {
             Corners::Own(corners) => (c.material, std::borrow::Cow::Borrowed(&corners[..])),
+            Corners::Part { scene, part, triangles } => {
+                let vertices = &scene.parts[*part].vertices;
+                let corner = |v: &crate::scene::Vertex| [v.position[0], v.position[1], v.position[2], v.uv[0], v.uv[1]];
+                (c.material, std::borrow::Cow::Owned(triangles.iter().flat_map(|&t| vertices[3 * t as usize..3 * t as usize + 3].iter().map(corner)).collect()))
+            }
             Corners::Placed { mesh, transform } => (
                 c.material,
                 std::borrow::Cow::Owned(

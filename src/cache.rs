@@ -431,6 +431,13 @@ pub struct CellInfo {
 }
 
 impl RegionIndex {
+    /// A hash of every layer's stamp when the map was cooked: what its cooked pieces were made from.
+    pub(crate) fn layers_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.layers.hash(&mut h);
+        h.finish()
+    }
+
     /// Whether every layer is as it was cooked and every piece is still on disk.
     fn fresh(&self) -> bool {
         unchanged(&self.layers) && self.base.exists() && self.cells.iter().all(|c| c.file.exists())

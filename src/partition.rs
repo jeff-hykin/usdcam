@@ -722,12 +722,19 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The fixture with a ground in every cell, a round lamp west of cell 1,1's box (its shadow falls into cell 2,1) and a spot over 2,2.
-    fn baked_fixture(name: &str) -> (std::path::PathBuf, String) {
+    /// The fixture (its road or not) with a ground in every cell, a round lamp west of cell 1,1's box (shadowing into 2,1) and a spot over 2,2.
+    fn baked_fixture(name: &str, road: bool) -> (std::path::PathBuf, String) {
         let dir = std::env::temp_dir().join(format!("usdcam-partition-baked-{name}-{}", std::process::id()));
         let fixture = std::path::Path::new(WORLD).parent().unwrap();
         std::fs::create_dir_all(dir.join("cells")).unwrap();
-        std::fs::copy(WORLD, dir.join("world.usda")).unwrap();
+        let mut world = std::fs::read_to_string(WORLD).unwrap();
+        // Without its road the base bakes nothing: the cells' pages are the atlas's only ones.
+        if !road {
+            let at = world.find("    def Mesh \"Road\"").unwrap();
+            let end = at + world[at..].find("\n    }\n").unwrap() + 7;
+            world.replace_range(at..end, "");
+        }
+        std::fs::write(dir.join("world.usda"), world).unwrap();
         for entry in std::fs::read_dir(fixture.join("cells")).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -759,7 +766,8 @@ mod tests {
     /// The fixture's look baked at night: its lamps on, no sun, a faint sky, linear light.
     fn baked_look(partition: Option<crate::look::Partition>) -> Look {
         // Rays enough that the bakes' noise (each seeded by its own instances) stays under the comparison's tolerance.
-        let bake = crate::look::Bake { sky_rays: 1024, bounce_rays: 256, second_bounce_rays: 8, ..Default::default() };
+        // Pages of 512 texels: the atlas a quarter as wide (16 slots across, the tag's widest page bits), each cell's on one.
+        let bake = crate::look::Bake { sky_rays: 1024, bounce_rays: 256, second_bounce_rays: 8, page_size: 512, ..Default::default() };
         Look { partition, reflections: None, scene_lamps: Some(true), tone_map: crate::look::ToneMap::Linear, samples: 1, bake, ..Look::default() }
     }
 
@@ -795,7 +803,7 @@ mod tests {
     #[test]
     fn a_baked_map_streamed_by_its_cells_draws_as_it_does_read_whole() {
         private_cache();
-        let (dir, world) = baked_fixture("same");
+        let (dir, world) = baked_fixture("same", true);
         let range = crate::look::Partition { loading_range: 60.0, ..streamed(60.0, 1.25, 16.0).partition.unwrap() };
         let streamed_stage = at_night(Stage::open(&world, &baked_look(Some(range)), &Default::default()).unwrap(), 2);
         assert!(streamed_stage.partition.is_some());
@@ -825,7 +833,7 @@ mod tests {
     #[test]
     fn a_lamp_in_one_cell_shadows_and_lights_the_ground_of_the_next_from_its_bake() {
         private_cache();
-        let (dir, world) = baked_fixture("neighbor");
+        let (dir, world) = baked_fixture("neighbor", true);
         // No live lamp shadows: a shadow on cell 2,1's ground is its own bake's, with cell 1,1's box in it.
         let look = baked_look(Some(streamed(60.0, 1.25, 16.0).partition.unwrap()));
         let stage = at_night(Stage::open(&world, &look, &Default::default()).unwrap(), 0);
@@ -850,10 +858,10 @@ mod tests {
     #[test]
     fn a_cells_bake_pages_go_up_as_it_joins_and_are_let_go_as_it_leaves() {
         private_cache();
-        let (dir, world) = baked_fixture("pages");
+        let (dir, world) = baked_fixture("pages", false);
         let look = baked_look(Some(streamed(4.0, 1.25, 16.0).partition.unwrap()));
         let stage = at_night(Stage::open(&world, &look, &Default::default()).unwrap(), 2);
-        let mut camera = Camera::new(&stage, Lens::from_fovy(64, 48, 60.0), look).unwrap();
+        let mut camera = Camera::new(&stage, Lens::from_fovy(64, 48, 60.0), look.clone()).unwrap();
         let far = over(-1000.0, -1000.0);
         for _ in 0..3 {
             camera.render(&far).unwrap();
@@ -882,6 +890,15 @@ mod tests {
         assert_eq!(pages, base_pages);
         assert_eq!(camera.renderer.counts(), base_counts);
         assert_eq!(camera.renderer.image_bytes(), base_bytes);
+        // Back again, and in a camera of a stage opened again: its bake is read back, not made again.
+        camera.render(&near).unwrap();
+        camera.renderer.finish_asked_cells();
+        camera.render(&near).unwrap();
+        let again = at_night(Stage::open(&world, &look, &Default::default()).unwrap(), 2);
+        Camera::new(&again, Lens::from_fovy(64, 48, 60.0), look).unwrap().render(&near).unwrap();
+        assert!(loaded(&camera).contains("/World/c_1_1"));
+        let baked = crate::world::CELLS_BAKED.lock().unwrap().clone();
+        assert!(baked.iter().all(|k| baked.iter().filter(|o| *o == k).count() == 1), "a cell baked twice: {baked:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

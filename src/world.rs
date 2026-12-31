@@ -1021,15 +1021,18 @@ pub(crate) struct CellBaked {
 /// One cell bakes at a time (each bake takes every core and its neighbors' geometry).
 static CELL_BAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A cell's bake key: the base's (lamps, sky, settings) and the cooked files of the base, the cell and its neighbors as on disk.
+/// The keys of the cell bakes made (tests: none is made twice).
+#[cfg(test)]
+pub(crate) static CELLS_BAKED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// A cell's bake key: the base's (lamps, sky, settings), the layers the map was cooked from, and its and its neighbors' files.
 fn cell_bake_key(index: &crate::cache::RegionIndex, cell: usize, bake: &CellBake) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (CELL_BAKE_VERSION, bake.base).hash(&mut h);
+    // Not the files' times: reading a cached file touches it (eviction keeps what is used).
+    (CELL_BAKE_VERSION, bake.base, index.layers_key()).hash(&mut h);
     for file in std::iter::once(&index.base).chain(std::iter::once(&index.cells[cell].file)).chain(index.cells[cell].neighbors.iter().map(|&n| &index.cells[n].file)) {
-        file.hash(&mut h);
-        let meta = std::fs::metadata(file).ok();
-        (meta.as_ref().map(std::fs::Metadata::len), meta.and_then(|m| m.modified().ok())).hash(&mut h);
+        (file, std::fs::metadata(file).map(|m| m.len()).ok()).hash(&mut h);
     }
     h.finish()
 }
@@ -1048,6 +1051,8 @@ pub(crate) fn bake_cell(index: &crate::cache::RegionIndex, cell: usize, own: &Sc
             match crate::cache::baked_layout(key) {
                 Some(layout) => layout,
                 None => {
+                    #[cfg(test)]
+                    CELLS_BAKED.lock().unwrap_or_else(|p| p.into_inner()).push(key);
                     let started = std::time::Instant::now();
                     let mut merged = crate::scene::Merged::new(own.clone(), 1.0);
                     for other in std::iter::once(index.base.clone()).chain(index.cells[cell].neighbors.iter().map(|&n| index.cells[n].file.clone())) {
@@ -1137,6 +1142,8 @@ struct Spawn<'a> {
     reaches: Vec<f32>,
     /// The page streamer's number of each of the bake's pages (`page_stream::PageStreamer::add`); empty when not streamed.
     pages: &'a [usize],
+    /// A cell's scene, kept while it is in the world: its casters name its parts' triangles instead of copying them.
+    kept: Option<&'a std::sync::Arc<Scene>>,
 }
 
 impl Spawn<'_> {
@@ -1273,7 +1280,11 @@ fn part_meshes(spawn: &Spawn, casters: &mut Vec<crate::still_shadow::Caster>) ->
             let tile_casts = casts(&mut tile.triangles.iter().map(|&t| t as usize));
             if spawn.keep_still && tile_casts && spawn.carried_by(part.body).is_none() {
                 let (center, radius) = bounding_sphere(corners_of(&soup), glam::Mat4::IDENTITY);
-                casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))) });
+                let corners = match spawn.kept {
+                    Some(kept) => crate::still_shadow::Corners::Part { scene: kept.clone(), part: i, triangles: std::sync::Arc::new(tile.triangles.clone()) },
+                    None => crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))),
+                };
+                casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners });
             }
             part_meshes.push(PartMesh { mesh, material: part.material, body: part.body, ao: false, corners, slot: Some(tile.slot), casts: tile_casts, lod: part.lod });
         }
@@ -1285,7 +1296,11 @@ fn part_meshes(spawn: &Spawn, casters: &mut Vec<crate::still_shadow::Caster>) ->
             let rest_casts = casts(&mut covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t));
             if spawn.keep_still && rest_casts && spawn.carried_by(part.body).is_none() {
                 let (center, radius) = bounding_sphere(corners_of(&rest), glam::Mat4::IDENTITY);
-                casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut rest.iter()))) });
+                let corners = match spawn.kept {
+                    Some(kept) => crate::still_shadow::Corners::Part { scene: kept.clone(), part: i, triangles: std::sync::Arc::new(covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t as u32).collect()) },
+                    None => crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut rest.iter()))),
+                };
+                casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners });
             }
             part_meshes.push(PartMesh { mesh, material: part.material, body: part.body, ao, corners, slot: None, casts: rest_casts, lod: part.lod });
         }
@@ -1573,7 +1588,7 @@ pub(crate) fn build(
     // A large map's cells bring pages of their own: the atlas is made even when its base bakes none.
     materials.lightmap = (page_count > 0 || cell_bake.is_some()).then(|| {
         let (size, count) = (page_size, page_count as u32);
-        let across = count.min(4);
+        let across = count.clamp(1, 4);
         let down = count.div_ceil(across);
         let width = across * size;
         // BC6H where the GPU takes block-compressed textures: a byte a texel against Rgb9e5's four (a street's atlas
@@ -1779,7 +1794,7 @@ pub(crate) fn build(
     // Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
     let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows)) || (lamps_on && options.grade.night.lamp_shadows > 0);
     let base_pages = page_streamer.as_ref().map_or_else(Vec::new, |p| p.numbers(None));
-    let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, reaches: reaches.clone(), pages: &base_pages };
+    let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, reaches: reaches.clone(), pages: &base_pages, kept: None };
     let mut spawned = Spawned::default();
     let mut lods = lod_groups(scene);
     let parts = part_meshes(&spawn, &mut spawned.casters);
@@ -2168,6 +2183,7 @@ pub(crate) fn prepare_cell(mut scene: Scene, context: &CellContext, index: &crat
     let baked = context.bake.as_ref().and_then(|b| bake_cell(index, cell, &scene, b));
     let (wanted, decoded) = decode_textures(&scene.materials);
     let none = BTreeSet::new();
+    let scene = std::sync::Arc::new(scene);
     let spawn = Spawn {
         scene: &scene,
         moving: &none,
@@ -2181,6 +2197,7 @@ pub(crate) fn prepare_cell(mut scene: Scene, context: &CellContext, index: &crat
         still_casts: context.still_casts,
         reaches: context.reaches.clone(),
         pages: &[],
+        kept: Some(&scene),
     };
     let mut casters = Vec::new();
     let parts = part_meshes(&spawn, &mut casters);
@@ -2190,7 +2207,7 @@ pub(crate) fn prepare_cell(mut scene: Scene, context: &CellContext, index: &crat
     let bytes = parts.iter().map(|p| mesh_bytes(&p.mesh)).sum::<usize>()
         + shared.iter().map(|m| mesh_bytes(&m.live) + m.lit.as_ref().map_or(0, mesh_bytes)).sum::<usize>()
         + decoded.iter().flatten().map(|(image, _)| image.data.as_ref().map_or(0, Vec::len)).sum::<usize>();
-    Prepared { scene: std::sync::Arc::new(scene), textures: wanted.into_iter().zip(decoded).collect(), parts, shared, uses, bytes, baked, casters }
+    Prepared { scene, textures: wanted.into_iter().zip(decoded).collect(), parts, shared, uses, bytes, baked, casters }
 }
 
 impl Lod {
@@ -2328,6 +2345,7 @@ impl Built {
             still_casts: context.still_casts,
             reaches: context.reaches.clone(),
             pages: &numbers,
+            kept: Some(&scene),
         };
         let mut spawned = Spawned::default();
         let mut lods = lod_groups(&scene);
