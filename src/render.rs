@@ -645,6 +645,9 @@ pub(crate) struct Engine {
 struct Probe {
     entity: Entity,
     center: glam::Vec3,
+    /// Its cube was on the GPU when a frame was last drawn (`Engine::note_cubes_drawn`): a camera can take it without
+    /// that frame being drawn again.
+    on_gpu: bool,
 }
 
 /// Where the sky's environment map is in being made (see `Engine::settle_environment`).
@@ -1366,9 +1369,9 @@ impl Engine {
         }
         lap.to(12);
         // The reflections the cameras' surroundings want: the first frame's drawn now, the rest a cube face with each frame.
-        self.plan_probes(views);
+        self.plan_probes(views, behind.is_some());
         self.step_capture();
-        self.aim_probes(views);
+        self.aim_probes(views, behind.is_some());
         lap.to(13);
         // Bevy's `SubApps::update`, timed by part (USDCAM_FRAME_TIMING): the main world, extracting, the render world
         // (drawing behind: waiting for the last frame).
@@ -1378,6 +1381,7 @@ impl Engine {
         lap = Lap::new();
         self.apps.join();
         lap.to(16);
+        self.note_cubes_drawn();
         // The frame drawing behind, done and checked as `update`'s first round would have after it.
         if std::mem::take(&mut self.apps.unchecked) {
             let (settling, waiting) = self.settling();
@@ -1641,6 +1645,18 @@ impl Engine {
             return true;
         }
         std::mem::take(&mut self.cubes_missing)
+    }
+
+    /// The reflection cubes now on the GPU (the frame drawn last prepared them), marked so (`Probe::on_gpu`).
+    fn note_cubes_drawn(&mut self) {
+        if self.probes.values().all(|p| p.on_gpu) {
+            return;
+        }
+        let (world, Some(render)) = self.apps.worlds() else { return };
+        let images = render.resource::<RenderAssets<GpuImage>>();
+        for p in self.probes.values_mut().filter(|p| !p.on_gpu) {
+            p.on_gpu = world.get::<EnvironmentMapLight>(p.entity).is_some_and(|l| images.get(l.specular_map.id()).is_some());
+        }
     }
 
     /// Whether any active camera has the sky's environment map still to filter.
@@ -2132,7 +2148,8 @@ impl Engine {
     /// The cells around the cameras in `views` (`look::Reflections::ahead` cells out) still without a cube, nearest a
     /// camera first. Before any cube is drawn, those next to the cameras are drawn at once (the first frame has them);
     /// the rest a face a frame (`step_capture`).
-    fn plan_probes(&mut self, views: &[(usize, Vec3, Mat3)]) {
+    /// Streaming (`streaming`), the cubes read back are placed one a frame.
+    fn plan_probes(&mut self, views: &[(usize, Vec3, Mat3)], streaming: bool) {
         let Some(r) = self.reflections else { return };
         if views.is_empty() || (self.built.stream.is_some() && !self.textures_settled) {
             return;
@@ -2164,13 +2181,13 @@ impl Engine {
                 let size = r.size.max(4).next_power_of_two();
                 if let Some(bytes) = cube_file(self.probe_key, key, center).and_then(|f| std::fs::read(f).ok()).filter(|b| b.len() == cube_bytes(size)) {
                     let entity = self.place_cube(center, size, bytes, None, r);
-                    self.probes.insert(key, Probe { entity, center });
+                    self.probes.insert(key, Probe { entity, center, on_gpu: false });
                     read += 1;
                     continue;
                 }
                 match self.capture_probe(key, center, r) {
                     Ok(entity) => {
-                        self.probes.insert(key, Probe { entity, center });
+                        self.probes.insert(key, Probe { entity, center, on_gpu: false });
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "reflections not drawn: the stage reflects the sky alone");
@@ -2181,7 +2198,8 @@ impl Engine {
             }
             tracing::info!(drawn = first.len() - read, read_from_disk = read, seconds = started.elapsed().as_secs_f64(), "reflections for the first frame");
         }
-        // The cubes read back from disk, placed as they arrive; one not there (or not whole) is drawn instead.
+        // The cubes read back from disk, placed as they arrive (streaming, one a frame, nearest first: each is a texture
+        // to make and fill on the GPU); one not there (or not whole) is drawn instead.
         let size = r.size.max(4).next_power_of_two();
         let mut missing = Vec::new();
         let mut i = 0;
@@ -2189,12 +2207,17 @@ impl Engine {
             match self.probe_reads[i].2.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => i += 1,
                 done => {
-                    let (key, center, _) = self.probe_reads.swap_remove(i);
+                    let (key, center, _) = self.probe_reads.remove(i);
                     match done.ok().flatten() {
                         Some(bytes) => {
                             let entity = self.place_cube(center, size, bytes, None, r);
-                            self.probes.insert(key, Probe { entity, center });
+                            if let Some(old) = self.probes.insert(key, Probe { entity, center, on_gpu: false }) {
+                                self.apps.main.world_mut().despawn(old.entity);
+                            }
                             tracing::debug!(?key, "a reflection cube read from disk");
+                            if streaming {
+                                break;
+                            }
                         }
                         None => missing.push(key),
                     }
@@ -2204,6 +2227,7 @@ impl Engine {
         self.probe_misses.extend(missing);
         let drawing = self.capture.as_ref().map(|c| c.key);
         let around = cells(r.ahead.max(1) as i32);
+        let near: std::collections::HashSet<(i32, i32, i32)> = around.iter().map(|w| w.0).collect();
         // An out-of-date cube no camera wants now goes (drawn again when one comes back near).
         let far: Vec<(i32, i32, i32)> = self.stale_probes.iter().filter(|k| !around.iter().any(|w| w.0 == **k)).copied().collect();
         for key in far {
@@ -2236,7 +2260,7 @@ impl Engine {
         // The farthest from every camera go past the most kept (never one the cameras want now).
         let most = r.most.max((2 * r.ahead.max(1) as usize + 1).pow(2) * eyes.len().max(1));
         while self.probes.len() > most {
-            let far = self.probes.iter().map(|(k, p)| (*k, eyes.iter().map(|e| e.distance(p.center)).fold(f32::MAX, f32::min))).max_by(|a, b| a.1.total_cmp(&b.1));
+            let far = self.probes.iter().filter(|(k, _)| !near.contains(k)).map(|(k, p)| (*k, eyes.iter().map(|e| e.distance(p.center)).fold(f32::MAX, f32::min))).max_by(|a, b| a.1.total_cmp(&b.1));
             let Some((key, _)) = far else { break };
             if let Some(p) = self.probes.remove(&key) {
                 self.apps.main.world_mut().despawn(p.entity);
@@ -2333,7 +2357,7 @@ impl Engine {
                 let entity = self.place_probe(c, bytes, r);
                 self.cubes_drawn += 1;
                 // The cube it was drawn again for, replaced (reflected until now, so no frame went without one).
-                if let Some(old) = self.probes.insert(key, Probe { entity, center }) {
+                if let Some(old) = self.probes.insert(key, Probe { entity, center, on_gpu: false }) {
                     self.apps.main.world_mut().despawn(old.entity);
                 }
                 if !outdated {
@@ -2460,7 +2484,8 @@ impl Engine {
     /// Each camera in `views` reflecting the cube nearest its eye (`look::Reflections::blend` off): what games call
     /// a camera's nearest probe. A surface then costs what reflecting the sky does, and a camera's reflections change
     /// as it enters a new cell rather than blending across them.
-    fn aim_probes(&mut self, views: &[(usize, Vec3, Mat3)]) {
+    /// Streaming (`streaming`), a camera takes only a cube already on the GPU when any is, so no frame is drawn again for one.
+    fn aim_probes(&mut self, views: &[(usize, Vec3, Mat3)], streaming: bool) {
         let Some(r) = self.reflections else { return };
         if r.blend || self.probes.is_empty() {
             return;
@@ -2478,8 +2503,14 @@ impl Engine {
             // Its own cell's cube, else the nearest (ties by cell, so every run picks the same).
             let s = r.spacing.max(1.0);
             let own = probe_cell(eye, s);
-            let nearest = self.probes.get(&own).or_else(|| {
-                self.probes.iter().min_by(|a, b| a.1.center.distance_squared(eye).total_cmp(&b.1.center.distance_squared(eye)).then(a.0.cmp(b.0))).map(|(_, p)| p)
+            // Of the cubes on the GPU, when any is (one placed since would have the frame drawn again for it).
+            let any_on_gpu = streaming && self.probes.values().any(|p| p.on_gpu);
+            let nearest = self.probes.get(&own).filter(|p| p.on_gpu || !any_on_gpu).or_else(|| {
+                self.probes
+                    .iter()
+                    .filter(|(_, p)| p.on_gpu || !any_on_gpu)
+                    .min_by(|a, b| a.1.center.distance_squared(eye).total_cmp(&b.1.center.distance_squared(eye)).then(a.0.cmp(b.0)))
+                    .map(|(_, p)| p)
             });
             let Some(nearest) = nearest else { continue };
             let Some(cube) = world.get::<EnvironmentMapLight>(nearest.entity).map(|l| l.specular_map.clone()) else { continue };
