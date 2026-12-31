@@ -459,7 +459,7 @@ fn stamped(layers: &[String]) -> Result<Vec<(String, u64, u128)>, String> {
 
 /// Where `cook` keeps the index of the stage at `path` cooked with these settings, None when caching is off.
 pub fn index_file(path: &str, bodies_key: &str, textures: bool, sun_strength: f32, style: &Style, settings: &crate::look::Partition) -> Option<PathBuf> {
-    let proxies = if settings.proxies { format!(":proxies:{}:{}", settings.proxy_across, settings.proxy_texels) } else { String::new() };
+    let proxies = if settings.proxies { format!(":proxies{}:{}:{}", crate::hlod::VERSION, settings.proxy_across, settings.proxy_texels) } else { String::new() };
     Some(file_for(path, textures, sun_strength, style, bodies_key, &format!("index:{}{proxies}", settings.grid_cell))?.with_extension("index"))
 }
 

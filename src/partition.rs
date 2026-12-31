@@ -374,6 +374,14 @@ mod tests {
     fn private_cache() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
+            // Earlier runs' caches (their bakes' pages are hundreds of megabytes) go, those of processes still running kept.
+            for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let pid = name.strip_prefix("usdcam-partition-unit-").and_then(|p| p.parse::<u32>().ok());
+                if pid.is_some_and(|p| p != std::process::id() && std::path::Path::new("/proc").exists() && !std::path::Path::new(&format!("/proc/{p}")).exists()) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
             let dir = std::env::temp_dir().join(format!("usdcam-partition-unit-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::env::set_var("USDCAM_CACHE", &dir);
@@ -898,6 +906,49 @@ mod tests {
         assert!(loaded(&camera).contains("/World/c_1_1"));
         let baked = crate::world::CELLS_BAKED.lock().unwrap().clone();
         assert!(baked.iter().all(|k| baked.iter().filter(|o| *o == k).count() == 1), "a cell baked twice: {baked:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cell_not_in_the_world_draws_its_ground_as_its_proxy() {
+        private_cache();
+        // Each cell on a green ground of 20 cm quads, far finer than its proxy's clusters.
+        let dir = std::env::temp_dir().join(format!("usdcam-partition-ground-{}", std::process::id()));
+        let fixture = std::path::Path::new(WORLD).parent().unwrap();
+        std::fs::create_dir_all(dir.join("cells")).unwrap();
+        std::fs::copy(WORLD, dir.join("world.usda")).unwrap();
+        for entry in std::fs::read_dir(fixture.join("cells")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let mut at = name.trim_end_matches(".usda").split('_').skip(1).map(|n| n.parse::<f32>().unwrap() * 10.0);
+            let (x0, y0) = (at.next().unwrap(), at.next().unwrap());
+            let (n, tile) = (50, 0.2f32);
+            let mut points = Vec::new();
+            for i in 0..n {
+                for j in 0..n {
+                    let (x, y) = (x0 + i as f32 * tile, y0 + j as f32 * tile);
+                    points.extend([(x, y), (x + tile, y), (x + tile, y + tile), (x, y + tile)].map(|(px, py)| format!("({px}, {py}, 0)")));
+                }
+            }
+            let counts = vec!["4"; n * n].join(", ");
+            let indices = (0..4 * n * n).map(|k| k.to_string()).collect::<Vec<_>>().join(", ");
+            let ground = format!("\n    def Mesh \"Ground\"\n    {{\n        int[] faceVertexCounts = [{counts}]\n        int[] faceVertexIndices = [{indices}]\n        point3f[] points = [{}]\n        normal3f[] normals = [(0, 0, 1)] (interpolation = \"constant\")\n        color3f[] primvars:displayColor = [(0.1, 0.6, 0.1)]\n    }}\n", points.join(", "));
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            let end = text.rfind('}').unwrap();
+            std::fs::write(dir.join("cells").join(&name), format!("{}{ground}}}\n", &text[..end])).unwrap();
+        }
+        let world = dir.join("world.usda").to_string_lossy().into_owned();
+        // Off the grid, a range too short for any cell to join, looking at cell 3,3's ground beside its box.
+        let mut look = streamed(1.0, 1.25, 16.0);
+        // Proxies of 2 clusters a side (5 m): 25 times the ground's quads, as the city's are 50 times its street's.
+        look.partition.as_mut().unwrap().proxy_across = 2;
+        let stage = Stage::open(&world, &look, &Default::default()).unwrap();
+        let mut camera = Camera::new(&stage, Lens::from_fovy(33, 33, 10.0), look).unwrap();
+        let image = camera.render(&Pose::look_at([-20.0, 38.0, 30.0], [32.0, 38.0, 0.0], [0.0, 0.0, 1.0])).unwrap();
+        assert!(loaded(&camera).is_empty());
+        let i = ((image.height / 2 * image.width + image.width / 2) * 3) as usize;
+        let [r, g, b] = [0, 1, 2].map(|k| i32::from(image.data[i + k]));
+        assert!(g > r + 20 && g > b + 20, "cell 3,3's ground drawn by its proxy is green: {r} {g} {b}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

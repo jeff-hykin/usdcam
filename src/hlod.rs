@@ -16,7 +16,8 @@
 //! of a cooked map (`cache::cook`) gets a proxy, its still geometry merged into one mesh and simplified (vertex
 //! clustering), colored by one small texture seen from above. The proxies are kept with the index (in the base, never
 //! streamed) and drawn for every cell not in the world; a cell joining hides its proxy on the same frame, and one
-//! leaving shows it again (`partition::Partition`).
+//! leaving shows it again (`partition::Partition`). Its ground is kept whole: clustering drops a street of quads smaller
+//! than a cluster, so each column of the clusters its upward faces cover gets a floor at their lowest height.
 
 use std::collections::HashMap;
 
@@ -34,6 +35,12 @@ pub struct Proxy {
     pub low: [f32; 2],
     pub high: [f32; 2],
 }
+
+/// Changes whenever a proxy would be made otherwise (in a cooked map's index key, `cache::index_file`).
+pub(crate) const VERSION: u32 = 2;
+
+/// A face turned at least this far up (its normal's z) is ground a proxy keeps a floor under.
+const GROUND_FACING: f32 = 0.7;
 
 /// A triangle of what a cell draws: its corners and its color (linear).
 struct Triangle {
@@ -152,6 +159,25 @@ pub fn make(scene: &Scene, across: u32, texels: u32) -> Option<Proxy> {
             (sum / n as f32).to_array()
         }));
     }
+    // Its ground: a floor over each column of clusters an upward face covers, at the lowest such face there.
+    let mut floor: HashMap<(i32, i32), f32> = HashMap::new();
+    for t in &triangles {
+        let [a, b, c] = t.corners;
+        if (b - a).cross(c - a).normalize_or_zero().z.abs() < GROUND_FACING {
+            continue;
+        }
+        let (tl, th) = (key(a.min(b).min(c)), key(a.max(b).max(c)));
+        for x in tl.0..=th.0 {
+            for y in tl.1..=th.1 {
+                let z = floor.entry((x, y)).or_insert(f32::INFINITY);
+                *z = z.min(a.z.min(b.z).min(c.z));
+            }
+        }
+    }
+    for ((x, y), z) in floor {
+        let corner = |dx: i32, dy: i32| [low.x + (x + dx) as f32 * step, low.y + (y + dy) as f32 * step, z];
+        positions.extend([corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 0), corner(1, 1), corner(0, 1)]);
+    }
     // The texture: each texel the color of the highest surface over its middle (from above).
     let size = texels.max(1);
     let (lo, hi) = (low.truncate(), high.truncate().max(low.truncate() + 1e-3));
@@ -193,6 +219,80 @@ pub fn make(scene: &Scene, across: u32, texels: u32) -> Option<Proxy> {
         c.to_array().map(|v| (linear_to_srgb(v) * 255.0).round() as u8)
     });
     Some(Proxy { positions, size, rgb: rgb.collect(), low: lo.to_array(), high: hi.to_array() })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::scene::{Part, Scene, Vertex};
+
+    /// A street of `tile`-meter quads over 0..`side` on both axes at z 0.
+    fn street(side: f32, tile: f32) -> Scene {
+        let up = glam::Vec3::Z;
+        let mut ground = Vec::new();
+        let n = (side / tile) as i32;
+        for i in 0..n {
+            for j in 0..n {
+                let (x, y) = (i as f32 * tile, j as f32 * tile);
+                let p = |dx: f32, dy: f32| Vertex::new(glam::Vec3::new(x + dx, y + dy, 0.0), up, glam::Vec2::ZERO);
+                ground.extend([p(0.0, 0.0), p(tile, 0.0), p(tile, tile), p(0.0, 0.0), p(tile, tile), p(0.0, tile)]);
+            }
+        }
+        let material = crate::scene::Material {
+            color: [0.5; 3],
+            texture: None,
+            roughness: 0.5,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.01,
+            opacity: 1.0,
+            emission: [0.0; 3],
+            texture_scale: [1.0; 4],
+            texture_bias: [0.0; 4],
+            texture_wrap: [crate::scene::Wrap::Repeat; 2],
+            normal_map: None,
+            emission_map: None,
+            occlusion_map: None,
+            roughness_map: None,
+            metallic: None,
+            metallic_map: None,
+            st_transform: None,
+            vertex_color: false,
+            opacity_from_texture: false,
+            alpha_cutoff: None,
+        };
+        Scene {
+            shadowless: Default::default(),
+            materials: vec![material],
+            parts: vec![Part { body: None, material: 0, vertices: ground, prims: Vec::new(), lod: None }],
+            meshes: Vec::new(),
+            placements: Vec::new(),
+            lods: Vec::new(),
+            sun: None,
+            dome: None,
+            lamps: Vec::new(),
+            tone_map: None,
+            scene_lamps: None,
+            grade: Default::default(),
+            bounds: (glam::Vec3::ZERO, glam::Vec3::new(side, side, 0.0)),
+            splats: Vec::new(),
+            semantics: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_street_of_quads_smaller_than_a_cluster_keeps_its_ground() {
+        let side = 100.0;
+        // The city's street: quads of 2 / 17 m (examples/city.rs at detail 17), clusters of 100 / 16 m.
+        let proxy = super::make(&street(side, 0.25), 16, 8).expect("a proxy");
+        // The ground's area covered (each upward triangle's area on the ground), at its height.
+        let area: f32 = proxy
+            .positions
+            .chunks_exact(3)
+            .map(|t| [0, 1, 2].map(|k| glam::Vec3::from_array(t[k])))
+            .filter(|[a, b, c]| (*b - *a).cross(*c - *a).normalize_or_zero().z > 0.7 && a.z.abs() < 1e-3)
+            .map(|[a, b, c]| (b - a).cross(c - a).length() / 2.0)
+            .sum();
+        assert!(area >= side * side * 0.99, "the proxy covers {area} of {} square meters of street", side * side);
+    }
 }
 
 impl Proxy {
