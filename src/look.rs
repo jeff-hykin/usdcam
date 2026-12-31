@@ -123,7 +123,7 @@ impl Default for Look {
     fn default() -> Self {
         Look {
             shadows: true,
-            shadow_size: 4096,
+            shadow_size: 2048,
             samples: 4,
             textures: true,
             tone_map: ToneMap::Stage,
@@ -135,7 +135,7 @@ impl Default for Look {
             lod_hysteresis: 0.15,
             memory: Memory::default(),
             bloom_size: 512,
-            lamp_distance: 0.0,
+            lamp_distance: 40.0,
             lamp_fade: 10.0,
             draw_distance: 0.0,
             cell_size: 64.0,

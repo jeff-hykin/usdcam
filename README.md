@@ -103,7 +103,7 @@ Every memory limit is a field of `Look::memory` (`usdcam::Memory`; sizes in mega
 | `upload_batch_megabytes` | 256 | Textures handed to the GPU an update while loading and streaming. |
 | `upload_piece_megabytes` | 64 | An image at least this large is written to the GPU this much at a time. |
 
-`Look::lamp_distance` (0: off) leaves out lamps farther than that from every camera, as games draw lights only so far: on a map with more lamps than a view needs (a 3 x 3 grid of the street, 198 lamps, 2 cameras on an M5 Max) 150 m took 40 fps to 50. A lamp fades in over `Look::lamp_fade` meters inside that distance (default 10; 0: on at once), so lamps come on gradually as a camera nears rather than popping on.
+`Look::lamp_distance` (default 40; 0: off) leaves out lamps farther than that from every camera, as games draw lights only so far: on a map with more lamps than a view needs (a 3 x 3 grid of the street, 198 lamps, 2 cameras on an M5 Max) 150 m took 40 fps to 50. A lamp fades in over `Look::lamp_fade` meters inside that distance (default 10; 0: on at once), so lamps come on gradually as a camera nears rather than popping on.
 
 `Look::bloom_size` (512) sets the largest picture bloom spreads light in: smaller is cheaper, its glow coarser.
 
