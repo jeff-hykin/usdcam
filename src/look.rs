@@ -81,6 +81,8 @@ pub struct Look {
     /// Draws built on the GPU (Bevy's indirect draws, with GPU culling) rather than batched on the CPU. Off: building
     /// them remade ~1500 GPU buffers a frame (NVIDIA on Linux: 56 -> 67 fps a camera with it off; M5 Max 131 -> 145).
     pub indirect_drawing: bool,
+    /// Bevy's systems in parallel on its pool threads; off (the default) runs every schedule on the drawing thread, which a busy machine delays less (README).
+    pub parallel_systems: bool,
     /// Depth of field: a lens focused at a distance, what is nearer or farther blurred (None: all sharp, as a
     /// pinhole). Its distance can follow the scene frame to frame (`Camera::set_focus`).
     pub focus: Option<Focus>,
@@ -125,6 +127,7 @@ impl Default for Look {
             draw_distance: 0.0,
             cell_size: 64.0,
             indirect_drawing: false,
+            parallel_systems: false,
             focus: None,
             reflections: Some(Reflections::default()),
             fisheye_face_scale: 0.8,
@@ -369,6 +372,7 @@ impl Look {
             draw_distance: self.draw_distance.max(0.0),
             cell_size: self.cell_size.max(1.0),
             indirect_drawing: self.indirect_drawing,
+            parallel_systems: self.parallel_systems,
             bake: self.bake,
             remap: None,
             focus: self.focus,

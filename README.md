@@ -90,6 +90,8 @@ Every memory limit is a field of `Look::memory` (`usdcam::Memory`; sizes in mega
 
 `Look::bloom_size` (512) sets the largest picture bloom spreads light in: smaller is cheaper, its glow coarser.
 
+`Look::parallel_systems` (false) runs Bevy's systems in parallel on its pool threads. Off, every schedule runs on the drawing thread: in parallel the drawing thread spent 70-80% of a frame parked waiting for pool threads to take each system, which a busy machine delays (M5 Max, 2 cameras at 1080p in the dimos M20 sim with 14 people and 6 cars: 56.8 fps a camera, frame interval p95 26 ms, against 53.0-53.5 fps and 30 ms in parallel; paced at 60 Hz alone both draw a frame in 7.6 ms at the median, 15 ms at p95). Images are the same either way.
+
 `Look::bake` (`usdcam::Bake`) sets how the light bake (the stage's `dimos:look:bake`) is made: `sky_rays` (32), `bounces` (2: past the second each path goes on one ray a bounce), `bounce_rays` (8), `second_bounce_rays` (4), `page_size` (4096), and `texels_per_meter` / `lamps_per_texel` over the stage's own. More rays and bounces bake smoother, fuller light and take longer; a bake with other settings is a new bake (cached on its own).
 
 The bake runs on the GPU wherever it has hardware ray queries (`gpu`, on by default: Metal on Apple silicon, Vulkan on recent NVIDIA), and on the CPU otherwise; both give the same light (to within half a percent, checked by `tests/bake.rs`). A street at full quality bakes in about 45 s on an RTX 5060 Ti and 100 s on an M5 Max (its CPU takes several times as long). `bounce_clamp` (4) caps each texel's brightest bounce sample at that many times the mean of its others, so a ray landing beside a lamp does not leave a bright speck.

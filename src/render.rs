@@ -87,6 +87,8 @@ pub struct Options {
     pub cell_size: f32,
     /// Draws built on the GPU (Bevy's indirect draws) rather than batched on the CPU (`Look::indirect_drawing`).
     pub indirect_drawing: bool,
+    /// Bevy's systems in parallel on its pool threads, not all on the drawing thread (`Look::parallel_systems`).
+    pub parallel_systems: bool,
     /// How the light bake is made (`Look::bake`).
     pub bake: crate::look::Bake,
     pub style: Style,
@@ -662,7 +664,7 @@ pub(crate) fn interactive_thread() {
     }
 }
 
-fn headless(memory: &crate::look::Memory) -> Result<SubApps, String> {
+fn headless(memory: &crate::look::Memory, parallel_systems: bool) -> Result<SubApps, String> {
     let mut app = App::new();
     let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
     app.add_plugins(
@@ -723,6 +725,20 @@ fn headless(memory: &crate::look::Memory) -> Result<SubApps, String> {
     if app.get_sub_app(RenderApp).is_none() {
         return Err("no GPU adapter: Bevy's renderer did not start".into());
     }
+    // Every schedule on the drawing thread (`Look::parallel_systems` off): no wait on a pool thread for each system.
+    if !parallel_systems {
+        fn on_this_thread(world: &mut bevy::ecs::world::World) {
+            if let Some(mut schedules) = world.get_resource_mut::<bevy::ecs::schedule::Schedules>() {
+                for (_, schedule) in schedules.iter_mut() {
+                    schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+                }
+            }
+        }
+        on_this_thread(app.world_mut());
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            on_this_thread(render.world_mut());
+        }
+    }
     Ok(std::mem::take(app.sub_apps_mut()))
 }
 
@@ -732,7 +748,7 @@ impl Engine {
         interactive_thread();
         let mut apps = {
             let _made_or_destroyed = GPU_LIFETIME.lock().unwrap_or_else(|p| p.into_inner());
-            headless(&options.memory)?
+            headless(&options.memory, options.parallel_systems)?
         };
         let render = apps.sub_apps.get(&RenderApp.intern()).ok_or("no render app")?.world();
         let device = render.resource::<RenderDevice>().wgpu_device().clone();
