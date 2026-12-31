@@ -138,37 +138,52 @@ pub(crate) struct Inputs<'a> {
     pub far: f32,
 }
 
-/// Whether a GPU here has ray queries.
+/// Whether a GPU here has ray queries (asked once a process).
 pub(crate) fn available() -> bool {
-    pollster::block_on(wgpu::Instance::default().request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }))
-        .is_ok_and(|a| a.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY))
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        pollster::block_on(wgpu::Instance::default().request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }))
+            .is_ok_and(|a| a.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY))
+    })
+}
+
+/// The bake's device, its queue and limits, made once a process and shared by every bake (a large map's cells each bake:
+/// a device apiece churned the driver, and NVIDIA's stalled with many made at once).
+fn device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::Limits), String> {
+    static DEVICE: std::sync::OnceLock<Result<(wgpu::Device, wgpu::Queue, wgpu::Limits), String>> = std::sync::OnceLock::new();
+    DEVICE
+        .get_or_init(|| {
+            let instance = wgpu::Instance::default();
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }))
+                .map_err(|e| format!("no GPU adapter: {e}"))?;
+            if !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+                return Err(format!("{} has no ray queries", adapter.get_info().name));
+            }
+            let limits = wgpu::Limits {
+                max_storage_buffer_binding_size: adapter.limits().max_storage_buffer_binding_size,
+                max_buffer_size: adapter.limits().max_buffer_size,
+                max_texture_array_layers: adapter.limits().max_texture_array_layers,
+                ..wgpu::Limits::default().using_acceleration_structure_values(adapter.limits())
+            };
+            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("usdcam bake"),
+                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                required_limits: limits.clone(),
+                // SAFETY: ray queries are wgpu's experimental feature; the bake's shader is checked by naga as any other.
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                ..Default::default()
+            }))
+            .map_err(|e| format!("no bake device: {e}"))?;
+            Ok((device, queue, limits))
+        })
+        .clone()
 }
 
 impl GpuBaker {
     /// The GPU bake for these occluders and this light, or why there is none (no adapter with ray queries, too many
     /// placements for its TLAS, too many cut-out masks).
     pub fn new(inputs: &Inputs, light: &Light, reaches: &[f32], settings: &Settings) -> Result<GpuBaker, String> {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }))
-            .map_err(|e| format!("no GPU adapter: {e}"))?;
-        if !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-            return Err(format!("{} has no ray queries", adapter.get_info().name));
-        }
-        let limits = wgpu::Limits {
-            max_storage_buffer_binding_size: adapter.limits().max_storage_buffer_binding_size,
-            max_buffer_size: adapter.limits().max_buffer_size,
-            max_texture_array_layers: adapter.limits().max_texture_array_layers,
-            ..wgpu::Limits::default().using_acceleration_structure_values(adapter.limits())
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("usdcam bake"),
-            required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
-            required_limits: limits.clone(),
-            // SAFETY: ray queries are wgpu's experimental feature; the bake's shader is checked by naga as any other.
-            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no bake device: {e}"))?;
+        let (device, queue, limits) = device()?;
         if inputs.placements.len() as u64 > u64::from(limits.max_tlas_instance_count).min(1 << 24) {
             return Err(format!("{} placements, past the TLAS's {}", inputs.placements.len(), limits.max_tlas_instance_count));
         }
