@@ -180,6 +180,16 @@ fn device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::Limits), String> {
         .clone()
 }
 
+/// A buffer holding `bytes`, written through the queue (`create_buffer_init` panics out of memory; this leaves it to the scope).
+fn filled(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    let size = (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).max(wgpu::COPY_BUFFER_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let mut padded = bytes.to_vec();
+    padded.resize(size as usize, 0);
+    queue.write_buffer(&buffer, 0, &padded);
+    buffer
+}
+
 impl GpuBaker {
     /// The GPU bake for these occluders and this light, or why there is none (no adapter with ray queries, too many
     /// placements for its TLAS, too many cut-out masks).
@@ -203,17 +213,13 @@ impl GpuBaker {
                 uvs.extend(uv);
             }
         }
-        let positions = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bake positions"),
-            contents: bytemuck::cast_slice(&positions),
-            usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE,
-        });
-        let uvs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("bake uvs"), contents: bytemuck::cast_slice(&uvs), usage: wgpu::BufferUsages::STORAGE });
+        let positions = filled(&device, &queue, "bake positions", bytemuck::cast_slice(&positions), wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE);
+        let uvs = filled(&device, &queue, "bake uvs", bytemuck::cast_slice(&uvs), wgpu::BufferUsages::STORAGE);
         // Indexed (0, 1, 2, ... from each shape's first vertex), as the ray query prototype that ran on Metal and
         // Vulkan built them.
         let most = inputs.shapes.iter().map(|(t, _)| 3 * t.len() as u32).max().unwrap_or(0);
         let indices: Vec<u32> = (0..most.max(3)).collect();
-        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("bake indices"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::BLAS_INPUT });
+        let indices = filled(&device, &queue, "bake indices", bytemuck::cast_slice(&indices), wgpu::BufferUsages::BLAS_INPUT);
         // A shape any placement of which lets light through somewhere is tested hit by hit (not opaque).
         let mut see_through = vec![false; inputs.shapes.len()];
         for &(shape, material, _) in &inputs.placements {
@@ -286,7 +292,7 @@ impl GpuBaker {
         let storage = |label: &str, bytes: &[u8]| {
             // An empty storage binding is not allowed: one zeroed element stands in.
             let bytes = if bytes.is_empty() { &[0u8; 64][..] } else { bytes };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage: wgpu::BufferUsages::STORAGE })
+            filled(&device, &queue, label, bytes, wgpu::BufferUsages::STORAGE)
         };
         let placed = storage("bake placed", bytemuck::cast_slice(&placed));
         let materials = storage("bake materials", bytemuck::cast_slice(&inputs.materials));
@@ -487,9 +493,9 @@ impl GpuBaker {
         if jobs.is_empty() {
             return Ok(Vec::new());
         }
-        let job_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("bake jobs"), contents: bytemuck::cast_slice(jobs), usage: wgpu::BufferUsages::STORAGE });
+        let job_buffer = filled(&self.device, &self.queue, "bake jobs", bytemuck::cast_slice(jobs), wgpu::BufferUsages::STORAGE);
         let ids: &[u32] = if lamp_ids.is_empty() { &[0] } else { lamp_ids };
-        let id_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("bake lamp ids"), contents: bytemuck::cast_slice(ids), usage: wgpu::BufferUsages::STORAGE });
+        let id_buffer = filled(&self.device, &self.queue, "bake lamp ids", bytemuck::cast_slice(ids), wgpu::BufferUsages::STORAGE);
         let size = (jobs.len() * std::mem::size_of::<GpuLit>()) as u64;
         let out = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("bake lit"), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("bake readback"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
