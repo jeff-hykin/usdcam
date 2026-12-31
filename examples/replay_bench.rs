@@ -226,6 +226,8 @@ fn main() -> Result<(), String> {
     let warm = warm_started.elapsed().as_secs_f64();
 
     let mut times = Vec::with_capacity(timed);
+    // Frames drawn again before they were handed back (and why), which also keeps them from drawing behind.
+    let (mut redrawn, mut why) = (0usize, std::collections::BTreeMap::new());
     let started = Instant::now();
     {
         let mut all: Vec<&mut Renderer> = renderers.iter_mut().collect();
@@ -234,6 +236,11 @@ fn main() -> Result<(), String> {
             let begun = Instant::now();
             Renderer::render_all_into(&mut all, &views_at(&frames[k % frames.len()]), bodies_at(k), &mut images)?;
             times.push(begun.elapsed().as_secs_f64());
+            let (_, redraws, unsteady, _) = usdcam::render::last_frame();
+            redrawn += redraws as usize;
+            for u in unsteady {
+                *why.entry(u).or_insert(0usize) += 1;
+            }
         }
     }
     let wall = started.elapsed().as_secs_f64();
@@ -251,6 +258,7 @@ fn main() -> Result<(), String> {
         percentile(&fps, 0.9),
         timed as f64 / wall
     );
+    println!("redraws {redrawn} over {timed} frames; unsteady by cause {why:?}");
     println!("look {}", serde_json::to_string(&look).unwrap_or_default());
     println!("grade {}", serde_json::to_string(&scene.grade).unwrap_or_default());
     if !passes.is_empty() {
