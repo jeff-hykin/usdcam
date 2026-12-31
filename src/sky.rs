@@ -29,13 +29,18 @@ use crate::scene::Scene;
 /// surfaces would otherwise reflect). None without a textured dome.
 /// Also the texture's mean radiance over the whole sphere (each row weighted by the solid angle it spans), the uniform
 /// ambient usdcam 0.1 lit every surface with.
-pub(crate) fn cubemap(world: &mut World, scene: &Scene) -> Option<Dome> {
-    let texture = SkyTexture::open(scene)?;
+pub(crate) fn cubemap(world: &mut World, texture: Option<&SkyTexture>) -> Option<Dome> {
+    let texture = texture?;
     let look = |d: Vec3| texture.look(d);
     // A face as many texels across as the latlong has per quarter turn.
     let size = (texture.width / 4).clamp(16, 1024);
-    let sky = cube(size, &look, None);
-    let reflected = if texture.ground.is_some() { cube(size, &look, texture.ground) } else { sky.clone() };
+    let (sky, reflected) = match texture.ground {
+        Some(ground) => rayon::join(|| cube(size, &look, None), || cube(size, &look, Some(ground))),
+        None => {
+            let sky = cube(size, &look, None);
+            (sky.clone(), sky)
+        }
+    };
     let mut images = world.resource_mut::<Assets<Image>>();
     Some(Dome { sky: images.add(sky), reflected: images.add(reflected), mean: texture.mean })
 }
@@ -133,8 +138,7 @@ pub(crate) struct Dome {
 }
 
 /// A cubemap of `look` (a direction's radiance), with `ground` below the horizon when given.
-fn cube(size: u32, look: &dyn Fn(Vec3) -> Vec3, ground: Option<Vec3>) -> Image {
-    let mut data: Vec<u8> = Vec::with_capacity((size * size * 6 * 8) as usize);
+fn cube(size: u32, look: &(dyn Fn(Vec3) -> Vec3 + Sync), ground: Option<Vec3>) -> Image {
     // wgpu's cube faces: +X, -X, +Y, -Y, +Z, -Z, each seen from the centre with its own (u, v) axes. Bevy's world is y up; the stage's z is.
     let faces: [(Vec3, Vec3, Vec3); 6] = [
         (Vec3::X, Vec3::NEG_Z, Vec3::NEG_Y),
@@ -144,8 +148,13 @@ fn cube(size: u32, look: &dyn Fn(Vec3) -> Vec3, ground: Option<Vec3>) -> Image {
         (Vec3::Z, Vec3::X, Vec3::NEG_Y),
         (Vec3::NEG_Z, Vec3::NEG_X, Vec3::NEG_Y),
     ];
-    for (forward, right, down) in faces {
-        for y in 0..size {
+    // Each face's rows on their own threads, joined in order.
+    use rayon::prelude::*;
+    let rows: Vec<((Vec3, Vec3, Vec3), u32)> = faces.iter().flat_map(|&f| (0..size).map(move |y| (f, y))).collect();
+    let data: Vec<u8> = rows
+        .into_par_iter()
+        .flat_map_iter(|((forward, right, down), y)| {
+            let mut data = Vec::with_capacity(size as usize * 8);
             for x in 0..size {
                 let (s, t) = ((x as f32 + 0.5) / size as f32 * 2.0 - 1.0, (y as f32 + 0.5) / size as f32 * 2.0 - 1.0);
                 // Bevy samples its cubemaps left-handed (z negated); the world's frame is the stage's (usdcam poses Bevy's camera in it directly).
@@ -159,8 +168,9 @@ fn cube(size: u32, look: &dyn Fn(Vec3) -> Vec3, ground: Option<Vec3>) -> Image {
                     data.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
                 }
             }
-        }
-    }
+            data
+        })
+        .collect();
     let mut cube = Image::new(
         Extent3d { width: size, height: size, depth_or_array_layers: 6 },
         TextureDimension::D2,

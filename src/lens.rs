@@ -229,6 +229,9 @@ pub struct Face {
     pub origin: (u32, u32),
 }
 
+/// Changes whenever a lens's remap (`Remap::with_face_scale`) would differ, so those kept on disk are made again.
+const REMAP_VERSION: u32 = 1;
+
 /// The ideal pinhole drawn is at most this many times the image's size on a side (a fisheye's edge reaches to infinity).
 const MAX_GROWTH: f64 = 3.0;
 
@@ -257,6 +260,65 @@ impl Remap {
     /// a face has the lens's detail at its middle and twice it across at its edges, so below 1 it draws fewer pixels
     /// (0.8: 36% fewer) for a little less detail at the faces' middles.
     pub fn with_face_scale(lens: &Lens, scale: f32) -> Remap {
+        // Kept on disk by the lens (a strongly distorted 1080p lens took ~0.2 s and more a camera, every start).
+        let file = crate::cache::directory().zip(serde_json::to_vec(&(REMAP_VERSION, lens, scale.to_bits())).ok()).map(|(dir, key)| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            dir.join(format!("{:016x}.remap", h.finish()))
+        });
+        if let Some(remap) = file.as_deref().and_then(|f| std::fs::read(f).ok()).and_then(|bytes| Remap::unpack(&bytes)) {
+            return remap;
+        }
+        let remap = Remap::made(lens, scale);
+        if let Some(file) = file {
+            crate::cache::store_file(&file, &remap.pack());
+        }
+        remap
+    }
+
+    /// As bytes (`unpack` reads them back).
+    fn pack(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let pinhole = |out: &mut Vec<u8>, p: &Pinhole| {
+            out.extend_from_slice(&p.width.to_le_bytes());
+            out.extend_from_slice(&p.height.to_le_bytes());
+            out.extend_from_slice(bytemuck::cast_slice(&[p.fx, p.fy, p.cx, p.cy]));
+        };
+        pinhole(&mut out, &self.source);
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&(self.faces.len() as u64).to_le_bytes());
+        for f in &self.faces {
+            out.extend_from_slice(bytemuck::cast_slice(&f.rotation.to_cols_array()));
+            pinhole(&mut out, &f.pinhole);
+            out.extend_from_slice(&f.origin.0.to_le_bytes());
+            out.extend_from_slice(&f.origin.1.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.at.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytemuck::cast_slice(&self.at));
+        out
+    }
+
+    /// `pack`'s bytes back, None when they are not whole.
+    fn unpack(bytes: &[u8]) -> Option<Remap> {
+        let mut r = crate::cache::Unpack::new(bytes);
+        let pinhole = |r: &mut crate::cache::Unpack| Some(Pinhole { width: r.u32()?, height: r.u32()?, fx: r.f32()?, fy: r.f32()?, cx: r.f32()?, cy: r.f32()? });
+        let source = pinhole(&mut r)?;
+        let (width, height) = (r.u32()?, r.u32()?);
+        let faces = (0..r.len()?)
+            .map(|_| {
+                let rotation = glam::Mat3::from_cols_slice(&r.items::<f32>(9)?);
+                Some(Face { rotation, pinhole: pinhole(&mut r)?, origin: (r.u32()?, r.u32()?) })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let n = r.len()?;
+        let at = r.items::<[f32; 2]>(n)?;
+        (r.done() && at.len() == width as usize * height as usize).then_some(Remap { source, faces, width, height, at })
+    }
+
+    /// `with_face_scale`, made.
+    fn made(lens: &Lens, scale: f32) -> Remap {
         if lens.model == DistortionModel::Fisheye {
             let p = &lens.pinhole;
             let corners = [(0.0, 0.0), (f64::from(p.width), 0.0), (0.0, f64::from(p.height)), (f64::from(p.width), f64::from(p.height))];
@@ -487,6 +549,18 @@ mod fisheye_tests {
         assert_eq!(DistortionModel::from_ros("equidistant"), DistortionModel::Fisheye);
         let parsed: Lens = serde_json::from_str(r#"{"width":8,"height":6,"fx":3,"fy":3,"cx":4,"cy":3,"distortion":[0.1],"model":"equidistant"}"#).unwrap();
         assert_eq!(parsed.model, DistortionModel::Fisheye);
+    }
+
+    #[test]
+    fn a_lens_remap_reads_back_as_made() {
+        let wide = Lens { pinhole: Pinhole { width: 320, height: 240, fx: 80.0, fy: 80.0, cx: 160.0, cy: 120.0 }, distortion: vec![0.0; 4], model: DistortionModel::Fisheye };
+        let plumb = Lens { pinhole: Pinhole { width: 320, height: 240, fx: 200.0, fy: 190.0, cx: 161.0, cy: 119.0 }, distortion: vec![-0.2, 0.05, 0.001, 0.0005, -0.01], model: Default::default() };
+        for lens in [wide, plumb] {
+            let made = Remap::made(&lens, 1.0);
+            let back = Remap::unpack(&made.pack()).expect("reads back");
+            assert_eq!(format!("{made:?}"), format!("{back:?}"));
+            assert!(Remap::unpack(&made.pack()[..20]).is_none());
+        }
     }
 
     #[test]

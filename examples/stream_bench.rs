@@ -55,10 +55,7 @@ fn main() -> Result<(), String> {
     }
     let agx = Agx::builtin();
     let first = Camera::with_agx(&stage, lens.clone(), look.clone(), &agx)?;
-    let mut all = vec![];
-    for _ in 1..cameras {
-        all.push(first.another(lens.clone(), look.clone(), &agx)?);
-    }
+    let mut all = first.others((1..cameras).map(|_| (lens.clone(), look.clone())).collect(), &agx)?;
     all.insert(0, first);
     // USDCAM_BENCH_DETACHED=dx,dy,dz: a second robot that far from the first, its one camera drawn in a call of its
     // own (as two robots' rigs are), its frames captured as B_<n>.jpg: what each sees is streamed for it too.

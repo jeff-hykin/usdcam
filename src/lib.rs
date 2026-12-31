@@ -406,6 +406,35 @@ impl<'s> Camera<'s> {
         })
     }
 
+    /// `another` for each of `views` (a lens and look each) at once: their lens remaps and targets made on threads of
+    /// their own (a robot's cameras start together, not one after another).
+    pub fn others(&self, views: Vec<(Lens, Look)>, agx: &Agx) -> Result<Vec<Camera<'s>>, String> {
+        let stage = self.stage;
+        let made: Vec<(Option<std::sync::Arc<lens::Remap>>, render::Options)> = std::thread::scope(|s| {
+            let threads: Vec<_> = views.iter().map(|(lens, look)| s.spawn(move || Camera::options(stage, lens, look))).collect();
+            threads.into_iter().map(|t| t.join().map_err(|_| "a camera's lens remap panicked".to_string())).collect::<Result<_, _>>()
+        })?;
+        let (remaps, options): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+        let renderers = self.renderer.views(&self.stage.scene, agx, options)?;
+        Ok(renderers
+            .into_iter()
+            .zip(remaps)
+            .zip(views)
+            .map(|((renderer, remap), (lens, look))| Camera {
+                stage: self.stage,
+                lens,
+                look,
+                renderer,
+                probe: None,
+                probe_cells: (None, Vec::new()),
+                face_probes: Vec::new(),
+                labels: Labels::default(),
+                remap,
+                poses: HashMap::new(),
+            })
+            .collect())
+    }
+
     pub fn lens(&self) -> &Lens {
         &self.lens
     }

@@ -29,7 +29,7 @@ use bevy::{
     camera::primitives::CubemapLayout,
     light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, FogVolume, GlobalAmbientLight, NotShadowCaster, PointLightShadowMap, PointLightTexture, SpotLight, SpotLightTexture, VolumetricLight},
     math::Affine2,
-    mesh::{Indices, PrimitiveTopology},
+    mesh::{Indices, MeshVertexAttribute, PrimitiveTopology, VertexAttributeValues},
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
@@ -101,6 +101,12 @@ fn deferred(mut image: Image, uploads: &mut Vec<(usize, Vec<u8>, u32, u32)>, at:
         uploads.push((at, texels, row_bytes, rows));
     }
     image
+}
+
+/// The moon's picture's depths as rg16 float texels: a depth's whole meters (exact to 2047) and the rest, on every core.
+fn moon_texels(depth: &[f32]) -> Vec<u8> {
+    use rayon::prelude::*;
+    depth.par_iter().flat_map_iter(|&d| [half::f16::from_f32(d.floor()), half::f16::from_f32(d - d.floor())].into_iter().flat_map(|h| h.to_le_bytes())).collect()
 }
 
 /// A lamp's light, where it is and its intensity (usdcam's units), to choose which few cast shadows.
@@ -212,11 +218,21 @@ fn corners_of(vertices: &[Vertex]) -> impl Iterator<Item = [f32; 3]> + '_ {
 }
 
 pub(crate) fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]>, transform: glam::Mat4) -> (glam::Vec3, f32) {
+    sphere_of_box(bounds_of(positions), transform)
+}
+
+/// The box `positions` fill (min, max; inverted when there are none).
+pub(crate) fn bounds_of(positions: impl Iterator<Item = [f32; 3]>) -> (glam::Vec3, glam::Vec3) {
     let (mut low, mut high) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
     for p in positions {
         low = low.min(glam::Vec3::from(p));
         high = high.max(glam::Vec3::from(p));
     }
+    (low, high)
+}
+
+/// `bounding_sphere` of positions filling the box `(low, high)` (`bounds_of`).
+pub(crate) fn sphere_of_box((low, high): (glam::Vec3, glam::Vec3), transform: glam::Mat4) -> (glam::Vec3, f32) {
     if low.x > high.x {
         return (transform.w_axis.truncate(), 0.0);
     }
@@ -1109,8 +1125,7 @@ fn standard_of(m: &crate::scene::Material, images: &HashMap<Wanted, Handle<Image
 }
 
 /// The sky as the bake sees it (`bake::Light::sky`): the dome's texture by direction (with the look's fill), or its radiance.
-fn bake_sky(scene: &Scene, options: &Options) -> std::sync::Arc<dyn Fn(glam::Vec3) -> glam::Vec3 + Send + Sync> {
-    let texture = crate::sky::SkyTexture::open(scene);
+fn bake_sky(texture: Option<std::sync::Arc<crate::sky::SkyTexture>>, scene: &Scene, options: &Options) -> std::sync::Arc<dyn Fn(glam::Vec3) -> glam::Vec3 + Send + Sync> {
     let dome = scene.dome.as_ref().map_or(glam::Vec3::ZERO, |d| d.radiance);
     let fill = texture.as_ref().map_or(glam::Vec3::ZERO, |t| glam::Vec3::from_array(t.mean.to_array()) * options.grade.ambient_fill);
     let directional = options.grade.directional_sky;
@@ -1324,12 +1339,11 @@ impl Spawn<'_> {
 
     /// Which lamps' shadows a still mesh casts (see `STILL_LAYER`): only when lamps cast shadows at all. Baked, it
     /// casts them for the lamps nearest the camera, whose live shadow stands in for the bake's (a shadowmask).
-    fn still_layers(&self, positions: &mut dyn Iterator<Item = [f32; 3]>, transform: glam::Mat4) -> Option<RenderLayers> {
+    fn still_layers(&self, (center, radius): (glam::Vec3, f32)) -> Option<RenderLayers> {
         if !self.lamps_on || self.options.grade.night.lamp_shadows == 0 {
             return None;
         }
         let mut layers = RenderLayers::layer(STILL_LAYER);
-        let (center, radius) = bounding_sphere(positions, transform);
         // Baked, a lamp's live shadow reaches lampShadowRange from it (the bake's shadow beyond): only what lies
         // within casts it.
         let range = if self.baked.is_some() { self.options.grade.night.lamp_shadow_range } else { f32::INFINITY };
@@ -1394,7 +1408,8 @@ pub(crate) struct PartMesh {
     material: usize,
     body: Option<usize>,
     ao: bool,
-    corners: Vec<[f32; 3]>,
+    /// Its triangles' bounding sphere.
+    sphere: (glam::Vec3, f32),
     slot: Option<crate::bake::Slot>,
     casts: bool,
     lod: Option<(u32, u8)>,
@@ -1423,33 +1438,33 @@ fn part_meshes(spawn: &Spawn, casters: &mut Vec<crate::still_shadow::Caster>) ->
                 covered[t as usize] = true;
             }
             let mesh = mesh_of(&soup, m.normal_map.is_some(), m.vertex_color, Some(&spawn.in_texels(&tile.uvs, &tile.slot)));
-            let corners: Vec<[f32; 3]> = soup.iter().map(|v| v.position).collect();
+            let sphere = bounding_sphere(corners_of(&soup), glam::Mat4::IDENTITY);
             let tile_casts = casts(&mut tile.triangles.iter().map(|&t| t as usize));
             if spawn.keep_still && tile_casts && spawn.carried_by(part.body).is_none() {
-                let (center, radius) = bounding_sphere(corners_of(&soup), glam::Mat4::IDENTITY);
+                let (center, radius) = sphere;
                 let corners = match spawn.kept {
                     Some(kept) => crate::still_shadow::Corners::Part { scene: kept.clone(), part: i, triangles: std::sync::Arc::new(tile.triangles.clone()) },
                     None => crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))),
                 };
                 casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners });
             }
-            part_meshes.push(PartMesh { mesh, material: part.material, body: part.body, ao: false, corners, slot: Some(tile.slot), casts: tile_casts, lod: part.lod });
+            part_meshes.push(PartMesh { mesh, material: part.material, body: part.body, ao: false, sphere, slot: Some(tile.slot), casts: tile_casts, lod: part.lod });
         }
         let rest: Vec<Vertex> = part.vertices.chunks_exact(3).zip(&covered).filter(|(_, c)| !**c).flat_map(|(t, _)| t.iter().copied()).collect();
         if !rest.is_empty() {
             let mesh = mesh_of(&rest, m.normal_map.is_some(), m.vertex_color, None);
             let ao = mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1);
-            let corners: Vec<[f32; 3]> = rest.iter().map(|v| v.position).collect();
+            let sphere = bounding_sphere(corners_of(&rest), glam::Mat4::IDENTITY);
             let rest_casts = casts(&mut covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t));
             if spawn.keep_still && rest_casts && spawn.carried_by(part.body).is_none() {
-                let (center, radius) = bounding_sphere(corners_of(&rest), glam::Mat4::IDENTITY);
+                let (center, radius) = sphere;
                 let corners = match spawn.kept {
                     Some(kept) => crate::still_shadow::Corners::Part { scene: kept.clone(), part: i, triangles: std::sync::Arc::new(covered.iter().enumerate().filter(|(_, c)| !**c).map(|(t, _)| t as u32).collect()) },
                     None => crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut rest.iter()))),
                 };
                 casters.push(crate::still_shadow::Caster { material: part.material, center, radius, corners });
             }
-            part_meshes.push(PartMesh { mesh, material: part.material, body: part.body, ao, corners, slot: None, casts: rest_casts, lod: part.lod });
+            part_meshes.push(PartMesh { mesh, material: part.material, body: part.body, ao, sphere, slot: None, casts: rest_casts, lod: part.lod });
         }
         (part_meshes, casters)
     }).collect();
@@ -1470,9 +1485,9 @@ fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut 
         meshes.iter_mut().map(|m| assets.add(std::mem::replace(&mut m.mesh, Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)))).collect()
     };
     let mut part_lods: Vec<((u32, u8), Entity)> = Vec::new();
-    for (mesh_handle, PartMesh { material, body, ao, corners, slot, casts, lod, .. }) in handles.into_iter().zip(meshes) {
+    for (mesh_handle, PartMesh { material, body, ao, sphere, slot, casts, lod, .. }) in handles.into_iter().zip(meshes) {
         let handle = materials.get(world, spawn.material(material), ao, spawn.carried_by(body).is_none());
-        let still_sphere = spawn.carried_by(body).is_none().then(|| bounding_sphere(corners.iter().copied(), glam::Mat4::IDENTITY));
+        let still_sphere = spawn.carried_by(body).is_none().then_some(sphere);
         let mut e = world.spawn((Mesh3d(mesh_handle.clone()), Transform::IDENTITY));
         spawned.entities.push(e.id());
         if let Some(sphere) = still_sphere {
@@ -1491,7 +1506,7 @@ fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut 
             spawned.carried.push(Carried { body: b, entity: e.id(), local: Mat4::IDENTITY });
         } else {
             // Sized by its own triangles (a baked tile's ~32 m), not its whole part's, which can span the street.
-            if let Some(layers) = spawn.still_layers(&mut corners.into_iter(), glam::Mat4::IDENTITY) {
+            if let Some(layers) = spawn.still_layers(sphere) {
                 e.insert(layers);
             }
             if !spawn.still_casts || !casts {
@@ -1565,6 +1580,9 @@ fn spawn_placements(
     shared_lit: &[Option<Handle<Mesh>>],
 ) {
     let scene = spawn.scene;
+    // Each shared mesh's box once (its placements' spheres are made from it, not from its vertices each).
+    use rayon::prelude::*;
+    let boxes: Vec<(glam::Vec3, glam::Vec3)> = scene.meshes.par_iter().map(|m| bounds_of(corners_of(&m.vertices))).collect();
     for (index, p) in scene.placements.iter().enumerate().filter(|(_, p)| spawn.drawn(p.body) && scene.materials[p.material].opacity > 0.0) {
         let local = mat4(p.transform);
         let slot = spawn.baked.and_then(|b| b.placements[index].as_ref()).filter(|_| spawn.carried_by(p.body).is_none());
@@ -1573,7 +1591,7 @@ fn spawn_placements(
             _ => shared[p.mesh].clone(),
         };
         let handle = materials.get(world, spawn.material(p.material), ao, spawn.carried_by(p.body).is_none());
-        let still_sphere = spawn.carried_by(p.body).is_none().then(|| bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform));
+        let still_sphere = spawn.carried_by(p.body).is_none().then(|| sphere_of_box(boxes[p.mesh], p.transform));
         let mesh_handle = mesh.clone();
         let mut e = world.spawn((Mesh3d(mesh), Transform::from_matrix(local)));
         spawned.entities.push(e.id());
@@ -1587,12 +1605,12 @@ fn spawn_placements(
         if let Some(b) = spawn.carried_by(p.body) {
             spawned.carried.push(Carried { body: b, entity: e.id(), local });
         } else {
-            if let Some(layers) = spawn.still_layers(&mut scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform) {
+            if let Some(layers) = still_sphere.and_then(|sphere| spawn.still_layers(sphere)) {
                 e.insert(layers);
             }
             // Its finest level only (as the bake): a coarser one is hidden while that one is drawn.
             if spawn.keep_still && !scene.shadowless.contains(&p.prim) && p.lod.is_none_or(|(_, level)| level == 0) {
-                let (center, radius) = bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform);
+                let (center, radius) = sphere_of_box(boxes[p.mesh], p.transform);
                 spawned.casters.push(crate::still_shadow::Caster { material: p.material, center, radius, corners: crate::still_shadow::Corners::Placed { mesh: p.mesh, transform: p.transform } });
             }
             if !spawn.still_casts || scene.shadowless.contains(&p.prim) {
@@ -1703,9 +1721,11 @@ pub(crate) fn build(
         (READY_VERSION, BC_TEXTURES.load(std::sync::atomic::Ordering::Relaxed), keep, SLOT_TILE, SLOT_POOL_ACROSS).hash(&mut h);
         h.finish()
     };
+    // The dome's texture, opened once for the bake and the sky (~0.1 s each).
+    let sky_texture = crate::sky::SkyTexture::open(scene).map(std::sync::Arc::new);
     let mut baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
         let started = std::time::Instant::now();
-        let sky = bake_sky(scene, options);
+        let sky = bake_sky(sky_texture.clone(), scene, options);
         let lamps: &[crate::scene::Lamp] = if lamps_on { &scene.lamps } else { &[] };
         let mut settings = bake_settings(options);
         // A large map's bakes streamed in pages half as wide: four times the slots, so the cells near the cameras fit.
@@ -1778,7 +1798,7 @@ pub(crate) fn build(
             lamps.extend(crate::render::moon_entry(scene.sun.as_ref(), options.grade.night.moon_shadows == 3));
             lamps.extend(crate::render::moon_map_entry(moon_map));
             let moon = moon_map.map(|m| {
-                let texels: Vec<u8> = m.depth.iter().flat_map(|&d| [half::f16::from_f32(d.floor()), half::f16::from_f32(d - d.floor())]).flat_map(|h| h.to_le_bytes()).collect();
+                let texels = moon_texels(&m.depth);
                 let mut image = Image::new(Extent3d { width: m.size, height: m.size, depth_or_array_layers: 1 }, TextureDimension::D2, texels, TextureFormat::Rg16Float, RenderAssetUsages::RENDER_WORLD);
                 image.sampler = ImageSampler::nearest();
                 image
@@ -1828,7 +1848,7 @@ pub(crate) fn build(
         lamps.extend(crate::render::moon_map_entry(moon_map));
         // The moon's picture as rg16 float: a depth's whole meters (exact to 2047) and the rest.
         let moon = moon_map.map(|m| {
-            let texels: Vec<u8> = m.depth.iter().flat_map(|&d| [half::f16::from_f32(d.floor()), half::f16::from_f32(d - d.floor())]).flat_map(|h| h.to_le_bytes()).collect();
+            let texels = moon_texels(&m.depth);
             let mut image = Image::new(Extent3d { width: m.size, height: m.size, depth_or_array_layers: 1 }, TextureDimension::D2, texels, TextureFormat::Rg16Float, RenderAssetUsages::RENDER_WORLD);
             image.sampler = ImageSampler::nearest();
             image
@@ -1859,12 +1879,13 @@ pub(crate) fn build(
     let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, reaches: reaches.clone(), pages: &base_pages, kept: None };
     let mut spawned = Spawned::default();
     let mut lods = lod_groups(scene);
-    let parts = part_meshes(&spawn, &mut spawned.casters);
+    let MadeMeshes { parts, casters: part_casters, shared: made_shared } = MadeMeshes::cached(&spawn, bake_key);
+    spawned.casters.extend(part_casters);
     spawn_parts(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned, parts);
     // The base's shared meshes lit live, kept for a large map's cells to share (`Live`).
     let mut base_shared: Vec<((u64, bool, bool), Handle<Mesh>)> = Vec::new();
     let (shared, shared_lit): (Vec<(Handle<Mesh>, bool)>, Vec<Option<Handle<Mesh>>>) = {
-        let made = shared_meshes(&spawn);
+        let made = made_shared;
         let mut assets = world.resource_mut::<Assets<Mesh>>();
         made.into_iter()
             .map(|m| {
@@ -1879,7 +1900,7 @@ pub(crate) fn build(
 
     // Lights.
     let pi = std::f32::consts::PI;
-    let sky = crate::sky::cubemap(world, scene);
+    let sky = crate::sky::cubemap(world, sky_texture.as_deref());
     let sky_mean = sky.as_ref().map(|d| d.mean);
     let dome = scene.dome.as_ref().map_or(Vec3::ZERO, |d| vec3(d.radiance));
     // The dome lights every surface evenly (Bevy's ambient light is radiance, as the dome is): its radiance, times its
@@ -2602,5 +2623,307 @@ mod tests {
         assert!((beside.x - 0.05).abs() < 1e-6, "{beside}");
         assert_eq!(light_at(&scene, glam::Vec3::splat(0.05), false, glam::Vec3::ZERO), glam::Vec3::splat(0.05));
     }
+
+    #[test]
+    fn a_scenes_meshes_read_back_as_made() {
+        let v = |x: f32, y: f32, u: f32| Vertex { position: [x, y, 0.5], normal: [0.0, 0.0, 1.0], uv: [u, x], color: [255, 128, 7, 200] };
+        let soup = vec![v(0.0, 0.0, 0.0), v(1.0, 0.0, 1.0), v(0.0, 1.0, 0.5), v(1.0, 0.0, 1.0), v(1.0, 1.0, 0.25), v(0.0, 1.0, 0.5)];
+        let lightmap: Vec<[f32; 2]> = (0..soup.len()).map(|i| [i as f32 * 3.0, 1.5]).collect();
+        let slot = crate::bake::Slot { page: 2, rect: [0.1, 0.2, 0.3, 0.4], scale_exponent: -3 };
+        let made = MadeMeshes {
+            parts: vec![
+                PartMesh { mesh: mesh_of(&soup, true, true, Some(&lightmap)), material: 3, body: None, ao: false, sphere: (glam::Vec3::new(1.0, 2.0, 3.0), 4.0), slot: Some(slot), casts: true, lod: None },
+                PartMesh { mesh: mesh_of(&soup, false, false, None), material: 1, body: Some(7), ao: true, sphere: (glam::Vec3::ONE, 0.5), slot: None, casts: false, lod: Some((9, 2)) },
+            ],
+            casters: vec![crate::still_shadow::Caster { material: 3, center: glam::Vec3::new(0.5, 0.5, 0.5), radius: 0.75, corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(caster_corners(&mut soup.iter()))) }],
+            shared: vec![SharedMesh { key: (42, true, false), live: mesh_of(&soup, true, false, None), ao: true, lit: Some(mesh_of(&soup, true, false, Some(&lightmap))) }],
+        };
+        let back = MadeMeshes::unpack(&made.pack().expect("packs")).expect("reads back");
+        let same = |a: &Mesh, b: &Mesh| {
+            assert_eq!(a.attributes().count(), b.attributes().count());
+            for (attribute, values) in a.attributes() {
+                assert_eq!(b.attribute(attribute.id).map(|v| v.get_bytes().to_vec()), Some(values.get_bytes().to_vec()), "{}", attribute.name);
+            }
+            assert_eq!(format!("{:?}", a.indices()), format!("{:?}", b.indices()));
+        };
+        assert_eq!(back.parts.len(), 2);
+        for (a, b) in made.parts.iter().zip(&back.parts) {
+            same(&a.mesh, &b.mesh);
+            assert_eq!((a.material, a.body, a.ao, a.sphere, a.slot, a.casts, a.lod), (b.material, b.body, b.ao, b.sphere, b.slot, b.casts, b.lod));
+        }
+        let (crate::still_shadow::Corners::Own(a), crate::still_shadow::Corners::Own(b)) = (&made.casters[0].corners, &back.casters[0].corners) else { panic!("own corners") };
+        assert_eq!((a, made.casters[0].material, made.casters[0].center, made.casters[0].radius), (b, back.casters[0].material, back.casters[0].center, back.casters[0].radius));
+        same(&made.shared[0].live, &back.shared[0].live);
+        same(made.shared[0].lit.as_ref().unwrap(), back.shared[0].lit.as_ref().unwrap());
+        assert_eq!((made.shared[0].key, made.shared[0].ao), (back.shared[0].key, back.shared[0].ao));
+        // Cut short, they are not read.
+        let bytes = made.pack().unwrap();
+        assert!(MadeMeshes::unpack(&bytes[..bytes.len() - 1]).is_none());
+    }
 }
 
+/// Changes whenever the meshes made from the same scene and bake would differ (`MadeMeshes`).
+const MESHES_VERSION: u32 = 1;
+
+/// A scene's geometry as Bevy meshes, made before it is spawned: its parts' (`part_meshes`) and the still shadows'
+/// casters they make, and its shared meshes (`shared_meshes`). Kept on disk (`cache::meshes`), so a start reads them
+/// instead of making them again (indexing, tangents: ~0.2 s for a street on every core).
+struct MadeMeshes {
+    parts: Vec<PartMesh>,
+    casters: Vec<crate::still_shadow::Caster>,
+    shared: Vec<SharedMesh>,
+}
+
+impl MadeMeshes {
+    fn make(spawn: &Spawn) -> MadeMeshes {
+        let mut casters = Vec::new();
+        let parts = part_meshes(spawn, &mut casters);
+        MadeMeshes { parts, casters, shared: shared_meshes(spawn) }
+    }
+
+    /// From the cache under what they are made of (`meshes_key`), else made and kept there.
+    fn cached(spawn: &Spawn, bake_key: Option<u64>) -> MadeMeshes {
+        let Some(key) = crate::cache::directory().map(|_| meshes_key(spawn, bake_key)) else { return MadeMeshes::make(spawn) };
+        if let Some(made) = crate::cache::meshes(key).and_then(|map| MadeMeshes::unpack(&map[16..])) {
+            return made;
+        }
+        let made = MadeMeshes::make(spawn);
+        if let Some(bytes) = made.pack() {
+            crate::cache::store_meshes(key, &bytes);
+        }
+        made
+    }
+
+    /// As bytes (`unpack` reads them), None when a mesh is not one `mesh_of` makes (it is not kept then).
+    fn pack(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let n = |out: &mut Vec<u8>, n: usize| out.extend_from_slice(&(n as u64).to_le_bytes());
+        n(&mut out, self.parts.len());
+        for p in &self.parts {
+            let PartMesh { mesh, material, body, ao, sphere, slot, casts, lod } = p;
+            n(&mut out, *material);
+            n(&mut out, body.map_or(usize::MAX, |b| b));
+            out.extend_from_slice(&[u8::from(*ao), u8::from(*casts), u8::from(slot.is_some()), u8::from(lod.is_some())]);
+            out.extend_from_slice(bytemuck::cast_slice(&[sphere.0.x, sphere.0.y, sphere.0.z, sphere.1]));
+            let s = slot.unwrap_or(crate::bake::Slot { page: 0, rect: [0.0; 4], scale_exponent: 0 });
+            out.extend_from_slice(&s.page.to_le_bytes());
+            out.extend_from_slice(bytemuck::cast_slice(&s.rect));
+            out.push(s.scale_exponent as u8);
+            let (group, level) = lod.unwrap_or_default();
+            out.extend_from_slice(&group.to_le_bytes());
+            out.push(level);
+            pack_mesh(mesh, &mut out)?;
+        }
+        n(&mut out, self.casters.len());
+        for c in &self.casters {
+            let crate::still_shadow::Corners::Own(corners) = &c.corners else { return None };
+            n(&mut out, c.material);
+            out.extend_from_slice(bytemuck::cast_slice(&[c.center.x, c.center.y, c.center.z, c.radius]));
+            n(&mut out, corners.len());
+            out.extend_from_slice(bytemuck::cast_slice(corners));
+        }
+        n(&mut out, self.shared.len());
+        for m in &self.shared {
+            out.extend_from_slice(&m.key.0.to_le_bytes());
+            out.extend_from_slice(&[u8::from(m.key.1), u8::from(m.key.2), u8::from(m.ao), u8::from(m.lit.is_some())]);
+            pack_mesh(&m.live, &mut out)?;
+            if let Some(lit) = &m.lit {
+                pack_mesh(lit, &mut out)?;
+            }
+        }
+        Some(out)
+    }
+
+    /// `pack`'s bytes back, None when they are not whole; the meshes made on every core.
+    fn unpack(bytes: &[u8]) -> Option<MadeMeshes> {
+        use rayon::prelude::*;
+        let mut r = crate::cache::Unpack::new(bytes);
+        let count = r.len()?;
+        let mut parts = Vec::new();
+        for _ in 0..count {
+            let material = r.len()? as usize;
+            let body = match r.len()? {
+                u64::MAX => None,
+                b => Some(b as usize),
+            };
+            let flags = r.take(4)?.to_vec();
+            let s = r.items::<f32>(4)?;
+            let slot = r.slot()?;
+            let lod = (r.u32()?, r.u8()?);
+            let length = r.len()? as usize;
+            let mesh = r.take(length)?;
+            parts.push((material, body, flags, s, slot, lod, mesh));
+        }
+        let count = r.len()?;
+        let mut casters = Vec::new();
+        for _ in 0..count {
+            let material = r.len()? as usize;
+            let s = r.items::<f32>(4)?;
+            let n = r.len()?;
+            let corners = r.items::<[f32; 5]>(n)?;
+            casters.push(crate::still_shadow::Caster { material, center: glam::Vec3::new(s[0], s[1], s[2]), radius: s[3], corners: crate::still_shadow::Corners::Own(std::sync::Arc::new(corners)) });
+        }
+        let count = r.len()?;
+        let mut shared = Vec::new();
+        for _ in 0..count {
+            let key = r.len()?;
+            let flags = r.take(4)?.to_vec();
+            let length = r.len()? as usize;
+            let live = r.take(length)?;
+            let lit = if flags[3] != 0 {
+                let length = r.len()? as usize;
+                Some(r.take(length)?)
+            } else {
+                None
+            };
+            shared.push((key, flags, live, lit));
+        }
+        if !r.done() {
+            return None;
+        }
+        let parts = parts
+            .into_par_iter()
+            .map(|(material, body, flags, s, slot, (group, level), mesh)| {
+                Some(PartMesh {
+                    mesh: unpack_mesh(mesh)?,
+                    material,
+                    body,
+                    ao: flags[0] != 0,
+                    casts: flags[1] != 0,
+                    sphere: (glam::Vec3::new(s[0], s[1], s[2]), s[3]),
+                    slot: (flags[2] != 0).then_some(slot),
+                    lod: (flags[3] != 0).then_some((group, level)),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let shared = shared
+            .into_par_iter()
+            .map(|(key, flags, live, lit)| {
+                Some(SharedMesh {
+                    key: (key, flags[0] != 0, flags[1] != 0),
+                    ao: flags[2] != 0,
+                    live: unpack_mesh(live)?,
+                    lit: match lit {
+                        Some(bytes) => Some(unpack_mesh(bytes)?),
+                        None => None,
+                    },
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(MadeMeshes { parts, casters, shared })
+    }
+}
+
+/// The attributes `mesh_of` gives a mesh, in the order they are kept.
+const KEPT_ATTRIBUTES: [MeshVertexAttribute; 6] = [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL, Mesh::ATTRIBUTE_UV_0, Mesh::ATTRIBUTE_COLOR, Mesh::ATTRIBUTE_UV_1, Mesh::ATTRIBUTE_TANGENT];
+
+/// `mesh` (one `mesh_of` made) as its length and bytes: which attributes it has, its vertex count, each attribute's
+/// values as they lie in memory, then its indices. None for any other mesh.
+fn pack_mesh(mesh: &Mesh, out: &mut Vec<u8>) -> Option<()> {
+    let at = out.len();
+    out.extend_from_slice(&0u64.to_le_bytes());
+    let present: Vec<&VertexAttributeValues> = KEPT_ATTRIBUTES.iter().filter_map(|a| mesh.attribute(a.id)).collect();
+    let mask = KEPT_ATTRIBUTES.iter().enumerate().filter(|(_, a)| mesh.contains_attribute(a.id)).fold(0u8, |m, (i, _)| m | 1 << i);
+    let Some(Indices::U32(indices)) = mesh.indices() else { return None };
+    if present.len() != mesh.attributes().count() || mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+        return None;
+    }
+    out.push(mask);
+    out.extend_from_slice(&(mesh.count_vertices() as u64).to_le_bytes());
+    for values in present {
+        match values {
+            VertexAttributeValues::Float32x2(v) => out.extend_from_slice(bytemuck::cast_slice(v)),
+            VertexAttributeValues::Float32x3(v) => out.extend_from_slice(bytemuck::cast_slice(v)),
+            VertexAttributeValues::Float32x4(v) => out.extend_from_slice(bytemuck::cast_slice(v)),
+            _ => return None,
+        }
+    }
+    out.extend_from_slice(&(indices.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytemuck::cast_slice(indices));
+    let length = (out.len() - at - 8) as u64;
+    out[at..at + 8].copy_from_slice(&length.to_le_bytes());
+    Some(())
+}
+
+/// A mesh `pack_mesh` kept (its bytes after their length), None when they are not one.
+fn unpack_mesh(bytes: &[u8]) -> Option<Mesh> {
+    let mut r = crate::cache::Unpack::new(bytes);
+    let mask = r.u8()?;
+    let vertices = r.len()?;
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+    for (i, attribute) in KEPT_ATTRIBUTES.into_iter().enumerate().filter(|(i, _)| mask & 1 << i != 0) {
+        let values = match i {
+            0 | 1 => VertexAttributeValues::Float32x3(r.items(vertices)?),
+            2 | 4 => VertexAttributeValues::Float32x2(r.items(vertices)?),
+            _ => VertexAttributeValues::Float32x4(r.items(vertices)?),
+        };
+        mesh.insert_attribute(attribute, values);
+    }
+    let n = r.len()?;
+    mesh.insert_indices(Indices::U32(r.items(n)?));
+    r.done().then_some(mesh)
+}
+
+/// What `MadeMeshes` are made of, hashed: the scene's parts and shared meshes (each's vertices on its own thread),
+/// which materials they draw and how, what casts no shadow, which bodies move or are hidden, and the bake's layout (by
+/// its key).
+fn meshes_key(spawn: &Spawn, bake_key: Option<u64>) -> u64 {
+    use rayon::prelude::*;
+    use std::hash::Hasher;
+    let scene = spawn.scene;
+    let hash = |bytes: &[u8]| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        h.write(bytes);
+        h.finish()
+    };
+    // Each part's and mesh's vertices on its own thread, joined in order.
+    let parts: Vec<u64> = scene.parts.par_iter().map(|p| hash(bytemuck::cast_slice(&p.vertices))).collect();
+    let meshes: Vec<u64> = scene.meshes.par_iter().map(|m| hash(bytemuck::cast_slice(&m.vertices))).collect();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let n = |h: &mut std::collections::hash_map::DefaultHasher, v: u64| h.write(&v.to_le_bytes());
+    let text = |h: &mut std::collections::hash_map::DefaultHasher, t: &str| {
+        h.write(t.as_bytes());
+        h.write(&[0]);
+    };
+    n(&mut h, u64::from(MESHES_VERSION));
+    n(&mut h, bake_key.unwrap_or_default());
+    n(&mut h, u64::from(bake_key.is_some()));
+    n(&mut h, u64::from(spawn.baked.map_or(0, |b| b.page_size)));
+    n(&mut h, u64::from(spawn.keep_still));
+    n(&mut h, u64::from(spawn.kept.is_some()));
+    for set in [spawn.hidden, spawn.moving] {
+        n(&mut h, set.len() as u64);
+        for &b in set {
+            n(&mut h, b as u64);
+        }
+    }
+    for m in &scene.materials {
+        n(&mut h, u64::from(m.opacity.to_bits()));
+        n(&mut h, u64::from(m.normal_map.is_some()));
+        n(&mut h, u64::from(m.vertex_color));
+    }
+    for (p, vertices) in scene.parts.iter().zip(parts) {
+        n(&mut h, vertices);
+        n(&mut h, p.material as u64);
+        n(&mut h, p.body.map_or(u64::MAX, |b| b as u64));
+        n(&mut h, p.lod.map_or(u64::MAX, |(g, l)| u64::from(g) << 8 | u64::from(l)));
+        n(&mut h, p.prims.len() as u64);
+        for (path, count) in &p.prims {
+            text(&mut h, path);
+            n(&mut h, u64::from(*count));
+        }
+    }
+    for m in meshes {
+        n(&mut h, m);
+    }
+    for p in &scene.placements {
+        n(&mut h, p.mesh as u64);
+        n(&mut h, p.material as u64);
+    }
+    let mut shadowless: Vec<&String> = scene.shadowless.iter().collect();
+    shadowless.sort();
+    for path in shadowless {
+        text(&mut h, path);
+    }
+    h.finish()
+}

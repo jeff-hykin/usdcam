@@ -1457,6 +1457,8 @@ impl Engine {
             self.apps.update();
         }
         let Some(gpu) = self.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>()) else { return };
+        // Each piece copied while the one before it goes up (two staging copies at most), not after it.
+        let mut before: Option<wgpu::SubmissionIndex> = None;
         for u in &uploads {
             let Some(image) = gpu.get(&u.image) else {
                 tracing::warn!("an image to upload in pieces never reached the GPU");
@@ -1477,9 +1479,14 @@ impl Engine {
                     wgpu::Extent3d { width, height: rows * tall, depth_or_array_layers: 1 },
                 );
                 let index = self.queue.submit([]);
-                let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+                if let Some(previous) = before.replace(index) {
+                    let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(previous), timeout: None });
+                }
                 row += rows;
             }
+        }
+        if let Some(last) = before {
+            let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(last), timeout: None });
         }
     }
 }
@@ -2310,9 +2317,18 @@ impl Renderer {
     }
 
     fn on(engine: Arc<Mutex<Engine>>, _scene: &Scene, agx: &Agx, options: &Options) -> Result<Renderer, String> {
+        let (device, queue) = {
+            let e = locked(&engine);
+            (e.device.clone(), e.queue.clone())
+        };
+        let output = Output::new(&device, &queue, agx, options)?;
+        Renderer::with_output(engine, output, options)
+    }
+
+    /// A renderer drawing into `output` (made for `options`), its cameras added to `engine`.
+    fn with_output(engine: Arc<Mutex<Engine>>, output: Output, options: &Options) -> Result<Renderer, String> {
         let (output, cameras, adapter) = {
             let mut e = locked(&engine);
-            let output = Output::new(&e.device, &e.queue, agx, options)?;
             // A wide fisheye: a camera a face, each drawing its part of the atlas, the first clearing it.
             let faces = options.remap.as_ref().map_or(&[][..], |r| &r.faces[..]);
             let cameras = if faces.is_empty() {
@@ -2336,6 +2352,20 @@ impl Renderer {
     /// Another view of the same scene in the same Bevy app: its own lens, target and readback; the scene's entities, meshes, textures and materials shared with this one.
     pub fn view(&self, scene: &Scene, agx: &Agx, options: Options) -> Result<Renderer, String> {
         Renderer::on(Arc::clone(&self.engine), scene, agx, &options)
+    }
+
+    /// `view` for each of `options` at once: their targets (textures, lens remap, pipelines) made on threads of
+    /// their own, as a robot's cameras start together.
+    pub fn views(&self, _scene: &Scene, agx: &Agx, options: Vec<Options>) -> Result<Vec<Renderer>, String> {
+        let (device, queue) = {
+            let e = locked(&self.engine);
+            (e.device.clone(), e.queue.clone())
+        };
+        let outputs: Vec<Result<Output, String>> = std::thread::scope(|s| {
+            let made: Vec<_> = options.iter().map(|o| s.spawn(|| Output::new(&device, &queue, agx, o))).collect();
+            made.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a camera target's thread panicked".into()))).collect()
+        });
+        outputs.into_iter().zip(&options).map(|(output, o)| Renderer::with_output(Arc::clone(&self.engine), output?, o)).collect()
     }
 
     /// One frame (rows top down) seen from `eye` with the camera's optical axes `optical` (columns x right, y down, z forward in the world), each moving body at `poses` (its world-from-body, by body).

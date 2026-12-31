@@ -448,28 +448,40 @@ pub(crate) fn uv_per_meter(triangles: &mut dyn Iterator<Item = [([f32; 3], [f32;
 pub(crate) fn uses(scene: &crate::scene::Scene, drawn: &dyn Fn(Option<usize>) -> bool, memory: &crate::look::Memory) -> HashMap<usize, Vec<Use>> {
     let st_scale = |m: usize| scene.materials[m].st_transform.map_or(1.0, |[[a, b, _], [d, e, _]]| (a * e - b * d).abs().sqrt());
     let mut out: HashMap<usize, Vec<Use>> = HashMap::new();
-    for part in scene.parts.iter().filter(|p| drawn(p.body)) {
-        let mut cells: HashMap<[i32; 3], Vec<[([f32; 3], [f32; 2]); 3]>> = HashMap::new();
-        for t in part.vertices.chunks_exact(3) {
-            let centroid = (glam::Vec3::from(t[0].position) + glam::Vec3::from(t[1].position) + glam::Vec3::from(t[2].position)) / 3.0;
-            let cell = (centroid / memory.texture_cell).floor().as_ivec3().to_array();
-            cells.entry(cell).or_default().push([(t[0].position, t[0].uv), (t[1].position, t[1].uv), (t[2].position, t[2].uv)]);
-        }
-        for triangles in cells.into_values() {
-            let Some(density) = uv_per_meter(&mut triangles.iter().copied(), glam::Mat4::IDENTITY, st_scale(part.material), memory.texture_densest) else { continue };
-            let (center, radius) = crate::world::bounding_sphere(triangles.iter().flat_map(|t| t.iter().map(|v| v.0)), glam::Mat4::IDENTITY);
-            out.entry(part.material).or_default().push(Use { center, radius, body: part.body, uv_per_meter: density });
-        }
-    }
-    let mesh_density: Vec<Option<f32>> = scene
-        .meshes
-        .iter()
-        .map(|m| uv_per_meter(&mut m.vertices.chunks_exact(3).map(|t| [(t[0].position, t[0].uv), (t[1].position, t[1].uv), (t[2].position, t[2].uv)]), glam::Mat4::IDENTITY, 1.0, memory.texture_densest))
+    // Each part, and each mesh's density and box, on its own thread (~0.1 s a street on one), joined in order.
+    use rayon::prelude::*;
+    let drawn_parts: Vec<&crate::scene::Part> = scene.parts.iter().filter(|p| drawn(p.body)).collect();
+    let part_uses: Vec<Vec<Use>> = drawn_parts
+        .par_iter()
+        .map(|part| {
+            let mut cells: HashMap<[i32; 3], Vec<[([f32; 3], [f32; 2]); 3]>> = HashMap::new();
+            for t in part.vertices.chunks_exact(3) {
+                let centroid = (glam::Vec3::from(t[0].position) + glam::Vec3::from(t[1].position) + glam::Vec3::from(t[2].position)) / 3.0;
+                let cell = (centroid / memory.texture_cell).floor().as_ivec3().to_array();
+                cells.entry(cell).or_default().push([(t[0].position, t[0].uv), (t[1].position, t[1].uv), (t[2].position, t[2].uv)]);
+            }
+            cells
+                .into_values()
+                .filter_map(|triangles| {
+                    let density = uv_per_meter(&mut triangles.iter().copied(), glam::Mat4::IDENTITY, st_scale(part.material), memory.texture_densest)?;
+                    let (center, radius) = crate::world::bounding_sphere(triangles.iter().flat_map(|t| t.iter().map(|v| v.0)), glam::Mat4::IDENTITY);
+                    Some(Use { center, radius, body: part.body, uv_per_meter: density })
+                })
+                .collect()
+        })
         .collect();
+    for (part, uses) in drawn_parts.iter().zip(part_uses) {
+        out.entry(part.material).or_default().extend(uses);
+    }
+    let (mesh_density, boxes): (Vec<Option<f32>>, Vec<(glam::Vec3, glam::Vec3)>) = scene
+        .meshes
+        .par_iter()
+        .map(|m| (uv_per_meter(&mut m.vertices.chunks_exact(3).map(|t| [(t[0].position, t[0].uv), (t[1].position, t[1].uv), (t[2].position, t[2].uv)]), glam::Mat4::IDENTITY, 1.0, memory.texture_densest), crate::world::bounds_of(m.vertices.iter().map(|v| v.position))))
+        .unzip();
     for p in scene.placements.iter().filter(|p| drawn(p.body)) {
         let Some(density) = mesh_density[p.mesh] else { continue };
         let scale = p.transform.determinant().abs().cbrt().max(1e-6);
-        let (center, radius) = crate::world::bounding_sphere(scene.meshes[p.mesh].vertices.iter().map(|v| v.position), p.transform);
+        let (center, radius) = crate::world::sphere_of_box(boxes[p.mesh], p.transform);
         out.entry(p.material).or_default().push(Use { center, radius, body: p.body, uv_per_meter: density / scale * st_scale(p.material) });
     }
     out

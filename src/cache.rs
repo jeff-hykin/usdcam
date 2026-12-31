@@ -323,7 +323,7 @@ pub(crate) fn evict(dir: &Path, keep: &Path) {
     };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages" || x == "cube" || x == "index" || x == "ready"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages" || x == "cube" || x == "index" || x == "ready" || x == "meshes" || x == "remap"))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))
@@ -697,7 +697,7 @@ fn cook_regions(
     Ok(RegionIndex { base: base_file, cells, lamps, semantics, cell_size, layers: stamped(&layers)? })
 }
 
-const BAKE_MAGIC: &[u8; 8] = b"USDBAKE4";
+const BAKE_MAGIC: &[u8; 8] = b"USDBAKE5";
 
 /// A bake (`crate::bake`) kept on disk under `key`, the hash of all it was made from: read back when it is there,
 /// else made by `make` and written.
@@ -762,7 +762,7 @@ fn read_bake_as(file: &Path, pages: bool) -> Option<crate::bake::Baked> {
     let length = u64::from_le_bytes(head[8..16].try_into().ok()?) as usize;
     let mut header = vec![0u8; length];
     input.read_exact(&mut header).ok()?;
-    let mut baked: crate::bake::Baked = serde_json::from_slice(&header).ok()?;
+    let mut baked = unpack_layout(&header)?;
     let texels = (baked.page_size as usize).pow(2);
     // The light's pages (8 bytes a texel), then as many of their slots.
     let slot_bytes = 2 * crate::bake::MAX_SLOTS;
@@ -792,6 +792,213 @@ fn read_bake_as(file: &Path, pages: bool) -> Option<crate::bake::Baked> {
         moon.depth = depth;
     }
     Some(baked)
+}
+
+/// A bake's layout (all but its pages, slots and moon depths) as packed bytes: its arrays as they lie in memory, read
+/// back with a copy each (the JSON it was took ~0.1 s a start to parse, 60 MB for a street).
+fn pack_layout(baked: &crate::bake::Baked) -> Vec<u8> {
+    let crate::bake::Baked { page_size, pages: _, slots: _, mesh_uvs, mesh_texels, placements, parts, moon, page_bounds } = baked;
+    let mut out = Vec::new();
+    let slot = |out: &mut Vec<u8>, s: &crate::bake::Slot| {
+        out.extend_from_slice(&s.page.to_le_bytes());
+        out.extend_from_slice(bytemuck::cast_slice(&s.rect));
+        out.push(s.scale_exponent as u8);
+    };
+    out.extend_from_slice(&page_size.to_le_bytes());
+    out.extend_from_slice(&(mesh_uvs.len() as u64).to_le_bytes());
+    for uvs in mesh_uvs {
+        out.extend_from_slice(&uvs.as_ref().map_or(u64::MAX, |u| u.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytemuck::cast_slice(uvs.as_deref().unwrap_or_default()));
+    }
+    out.extend_from_slice(&(mesh_texels.len() as u64).to_le_bytes());
+    for t in mesh_texels {
+        out.push(u8::from(t.is_some()));
+        out.extend_from_slice(bytemuck::cast_slice(&t.unwrap_or_default()));
+    }
+    out.extend_from_slice(&(placements.len() as u64).to_le_bytes());
+    for p in placements {
+        out.push(u8::from(p.is_some()));
+        slot(&mut out, &p.unwrap_or(crate::bake::Slot { page: 0, rect: [0.0; 4], scale_exponent: 0 }));
+    }
+    out.extend_from_slice(&(parts.len() as u64).to_le_bytes());
+    for tiles in parts {
+        out.extend_from_slice(&(tiles.len() as u64).to_le_bytes());
+        for t in tiles {
+            slot(&mut out, &t.slot);
+            out.extend_from_slice(&(t.triangles.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytemuck::cast_slice(&t.triangles));
+            out.extend_from_slice(&(t.uvs.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytemuck::cast_slice(&t.uvs));
+        }
+    }
+    out.push(u8::from(moon.is_some()));
+    if let Some(m) = moon {
+        let crate::bake::MoonMap { size, cell, origin, u, v, depth: _ } = m;
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&cell.to_le_bytes());
+        for axis in [origin, u, v] {
+            out.extend_from_slice(bytemuck::cast_slice(axis));
+        }
+    }
+    out.extend_from_slice(&(page_bounds.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytemuck::cast_slice(page_bounds));
+    out
+}
+
+/// Reads packed bytes in order (`pack_layout`'s, `world::MadeMeshes`'), None past their end.
+pub(crate) struct Unpack<'a>(&'a [u8]);
+
+impl<'a> Unpack<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Unpack<'a> {
+        Unpack(bytes)
+    }
+
+    /// Whether every byte was read.
+    pub(crate) fn done(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
+    }
+
+    pub(crate) fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    pub(crate) fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    pub(crate) fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    pub(crate) fn len(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    /// `n` items of `T`, copied out (the bytes need not be aligned).
+    pub(crate) fn items<T: bytemuck::Pod>(&mut self, n: u64) -> Option<Vec<T>> {
+        let bytes = self.take(usize::try_from(n).ok()?.checked_mul(std::mem::size_of::<T>())?)?;
+        Some(bytemuck::pod_collect_to_vec(bytes))
+    }
+
+    pub(crate) fn slot(&mut self) -> Option<crate::bake::Slot> {
+        Some(crate::bake::Slot { page: self.u32()?, rect: [self.f32()?, self.f32()?, self.f32()?, self.f32()?], scale_exponent: self.u8()? as i8 })
+    }
+}
+
+const MESHES_MAGIC: &[u8; 8] = b"USDMSH01";
+
+fn meshes_file(key: u64) -> Option<PathBuf> {
+    Some(directory()?.join(format!("{key:016x}.meshes")))
+}
+
+/// A scene's meshes as kept under `key` (`world::MadeMeshes`), after their file's magic and key; None when they are not kept.
+pub(crate) fn meshes(key: u64) -> Option<Vec<u8>> {
+    let file = meshes_file(key)?;
+    let bytes = std::fs::read(&file).ok()?;
+    if bytes.len() < 16 || &bytes[..8] != MESHES_MAGIC || bytes[8..16] != key.to_le_bytes() {
+        return None;
+    }
+    // Touched, so eviction keeps what is used.
+    let _ = std::fs::File::options().append(true).open(&file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    Some(bytes)
+}
+
+/// Writes `bytes` to the cached `file` whole (another file renamed over it), keeping the cache under its cap.
+pub(crate) fn store_file(file: &Path, bytes: &[u8]) {
+    let written = (|| -> Result<(), String> {
+        let dir = file.parent().ok_or("no cache directory")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let partial = partial_of(file);
+        std::fs::write(&partial, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&partial, file).map_err(|e| e.to_string())?;
+        evict(dir, file);
+        Ok(())
+    })();
+    if let Err(error) = written {
+        tracing::warn!(%error, file = %file.display(), "could not be cached");
+    }
+}
+
+/// Keeps a scene's meshes (`world::MadeMeshes`' bytes) under `key`.
+pub(crate) fn store_meshes(key: u64, bytes: &[u8]) {
+    let Some(file) = meshes_file(key) else { return };
+    let written = (|| -> Result<(), String> {
+        let dir = file.parent().ok_or("no cache directory")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let partial = partial_of(&file);
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&partial).map_err(|e| e.to_string())?);
+        for part in [&MESHES_MAGIC[..], &key.to_le_bytes(), bytes] {
+            out.write_all(part).map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        drop(out);
+        std::fs::rename(&partial, &file).map_err(|e| e.to_string())?;
+        evict(dir, &file);
+        Ok(())
+    })();
+    if let Err(error) = written {
+        tracing::warn!(%error, file = %file.display(), "the scene's meshes could not be cached");
+    }
+}
+
+/// `pack_layout`'s bytes back as a layout, None when they are not one.
+fn unpack_layout(bytes: &[u8]) -> Option<crate::bake::Baked> {
+    let mut r = Unpack(bytes);
+    let page_size = r.u32()?;
+    let mesh_uvs = (0..r.len()?)
+        .map(|_| match r.len()? {
+            u64::MAX => Some(None),
+            n => Some(Some(r.items::<[f32; 2]>(n)?)),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mesh_texels = (0..r.len()?)
+        .map(|_| {
+            let present = r.u8()? != 0;
+            let t = [r.f32()?, r.f32()?];
+            Some(present.then_some(t))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let placements = (0..r.len()?)
+        .map(|_| {
+            let present = r.u8()? != 0;
+            let s = r.slot()?;
+            Some(present.then_some(s))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let parts = (0..r.len()?)
+        .map(|_| {
+            (0..r.len()?)
+                .map(|_| {
+                    let slot = r.slot()?;
+                    let n = r.len()?;
+                    let triangles = r.items::<u32>(n)?;
+                    let n = r.len()?;
+                    let uvs = r.items::<[f32; 2]>(n)?;
+                    Some(crate::bake::Tile { triangles, uvs, slot })
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let moon = match r.u8()? {
+        0 => None,
+        _ => Some(crate::bake::MoonMap {
+            size: r.u32()?,
+            cell: r.f32()?,
+            origin: [r.f32()?, r.f32()?, r.f32()?],
+            u: [r.f32()?, r.f32()?, r.f32()?],
+            v: [r.f32()?, r.f32()?, r.f32()?],
+            depth: Vec::new(),
+        }),
+    };
+    let n = r.len()?;
+    let page_bounds = r.items::<[f32; 4]>(n)?;
+    r.0.is_empty().then_some(crate::bake::Baked { page_size, pages: Vec::new(), slots: Vec::new(), mesh_uvs, mesh_texels, placements, parts, moon, page_bounds })
 }
 
 const READY_MAGIC: &[u8; 8] = b"USDRDY01";
@@ -885,11 +1092,7 @@ fn write_ready(file: &Path, ready: &ReadyLightmap) -> Result<(), String> {
 }
 
 fn write_bake(file: &Path, baked: &crate::bake::Baked) -> Result<(), String> {
-    let mut head = baked.clone_without_pages();
-    if let Some(moon) = &mut head.moon {
-        moon.depth = Vec::new();
-    }
-    let header = serde_json::to_vec(&head).map_err(|e| e.to_string())?;
+    let header = pack_layout(baked);
     let dir = file.parent().ok_or("no cache directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let partial = partial_of(file);
@@ -930,10 +1133,10 @@ mod tests {
                 slots: vec![(0..16).map(|i| [i as u8, 1, 2, 3, 4, 5, 6, 7]).collect(), (16..32).map(|i| [i as u8, 4, 5, 6, 7, 8, 9, 10]).collect()],
                 mesh_uvs: vec![Some(vec![[0.25; 2]; 3 + extra])],
                 mesh_texels: vec![Some([8.0, 4.0])],
-                placements: vec![None; extra],
-                parts: Vec::new(),
-                page_bounds: Vec::new(),
-                moon: (extra == 1).then(|| crate::bake::MoonMap { size: 2, cell: 1.0, depth: vec![1.0, 2.0, 3.0, 4.0], ..Default::default() }),
+                placements: (0..extra).map(|i| (i != 1).then_some(crate::bake::Slot { page: i as u32, rect: [0.1, 0.2, 0.3, 0.4], scale_exponent: -2 })).collect(),
+                parts: vec![Vec::new(), (0..extra).map(|i| crate::bake::Tile { triangles: vec![i as u32, 7], uvs: vec![[0.5, 0.25]; 6], slot: crate::bake::Slot { page: 1, rect: [0.0, 0.5, 1.0, 0.75], scale_exponent: 3 } }).collect()],
+                page_bounds: vec![[1.0, 2.0, 3.0, 4.0]; extra],
+                moon: (extra == 1).then(|| crate::bake::MoonMap { size: 2, cell: 1.0, origin: [1.0, 2.0, 3.0], u: [0.0, 1.0, 0.0], v: [1.0, 0.0, 0.0], depth: vec![1.0, 2.0, 3.0, 4.0] }),
             };
             let file = dir.join(format!("{extra}.bake"));
             write_bake(&file, &baked).unwrap();
@@ -941,6 +1144,9 @@ mod tests {
             assert_eq!(back.pages, baked.pages);
             assert_eq!(back.slots, baked.slots);
             assert_eq!(back.mesh_uvs, baked.mesh_uvs);
+            // Every field of its layout, as written.
+            assert_eq!(format!("{:?}", back.clone_without_pages()), format!("{:?}", baked.clone_without_pages()));
+            assert!(unpack_layout(&pack_layout(&baked)[1..]).is_none());
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
