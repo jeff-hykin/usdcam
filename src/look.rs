@@ -73,6 +73,9 @@ pub struct Look {
     /// Lamps farther than this many meters from every camera are left out, as games draw lights only so far (for maps
     /// with more lamps than one view needs; their light on the far ground goes with them); 0: every lamp lights.
     pub lamp_distance: f32,
+    /// Lamps fade in over this many meters inside `lamp_distance` (none at it, full light this far inside it), so a
+    /// lamp comes on gradually as a camera nears instead of all at once; 0: at once.
+    pub lamp_fade: f32,
     /// A draw distance: still geometry farther than this many meters from every camera is not drawn, judged by
     /// square cells of the ground `cell_size` meters on a side, so a frame's work follows what is near the cameras,
     /// not the size of the map; 0: everything is drawn.
@@ -133,6 +136,7 @@ impl Default for Look {
             memory: Memory::default(),
             bloom_size: 512,
             lamp_distance: 0.0,
+            lamp_fade: 10.0,
             draw_distance: 0.0,
             cell_size: 64.0,
             indirect_drawing: false,
@@ -381,6 +385,7 @@ impl Look {
             memory: self.memory,
             bloom_size: self.bloom_size.max(1),
             lamp_distance: self.lamp_distance.max(0.0),
+            lamp_fade: self.lamp_fade.max(0.0),
             draw_distance: self.draw_distance.max(0.0),
             cell_size: self.cell_size.max(1.0),
             indirect_drawing: self.indirect_drawing,

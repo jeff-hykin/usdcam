@@ -171,3 +171,21 @@ fn cameras_at_one_pose_draw_the_same_first_frame_under_a_baked_moon() {
         }
     }
 }
+
+#[test]
+fn a_lamp_fades_in_as_the_camera_nears_inside_the_lamp_distance() {
+    let stage = stage();
+    let (lens, pose) = view();
+    // The camera is about 7.8 m from the lamp (0, 0, 3); it fades in over 4 m inside the lamp distance.
+    let pool = |lamp_distance: f32| {
+        let mut look = Look::default();
+        look.samples = 1;
+        look.lamp_distance = lamp_distance;
+        look.lamp_fade = 4.0;
+        let mut camera = Camera::new(&stage, lens.clone(), look).unwrap();
+        // Toward the pool's edge, where even its full light does not clip to white.
+        at(&camera.render(&pose).unwrap(), &lens, &pose, [-4.5, -2.25, 0.0])
+    };
+    let (out, halfway, full) = (pool(7.0), pool(9.8), pool(13.0));
+    assert!(out + 30 < halfway && halfway + 30 < full, "out {out}, halfway {halfway}, full {full}");
+}

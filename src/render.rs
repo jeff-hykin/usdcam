@@ -82,6 +82,8 @@ pub struct Options {
     pub bloom_size: u32,
     /// Lamps farther than this from every camera are left out (`Look::lamp_distance`); 0: none are.
     pub lamp_distance: f32,
+    /// Lamps fade in over this many meters inside `lamp_distance` (`Look::lamp_fade`).
+    pub lamp_fade: f32,
     /// Still geometry farther than this from every camera is not drawn, by cells `cell_size` on a side (`Look`).
     pub draw_distance: f32,
     pub cell_size: f32,
@@ -588,9 +590,10 @@ pub(crate) struct Engine {
     eyes: Vec<Option<glam::Vec3>>,
     /// How GPU memory is taken, filled and given back (the look's).
     memory: crate::look::Memory,
-    /// `Look::lamp_distance`, and which lamps (by `built.lamps` index) it leaves out now.
+    /// `Look::lamp_distance` and `Look::lamp_fade`, and each lamp's (by `built.lamps` index) share of its light now.
     lamp_distance: f32,
-    lamps_out: Vec<bool>,
+    lamp_fade: f32,
+    lamp_levels: Vec<f32>,
     /// Updates drawn, and the one after which GPU memory is logged next.
     frames: u64,
     memory_log_at: u64,
@@ -1010,7 +1013,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamp_fade: options.lamp_fade, lamp_levels: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
         engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
         if let (Some(partition), Some((settings, _))) = (engine.partition.as_mut(), options.partition.as_ref()) {
             if settings.proxies {
@@ -1312,15 +1315,27 @@ impl Engine {
                 }
             }
         }
-        // Lamps farther than `Look::lamp_distance` from every camera are left out of every view.
+        // Lamps farther than `Look::lamp_distance` from every camera are left out of every view, and fade in over
+        // `Look::lamp_fade` inside it.
         if self.lamp_distance > 0.0 && !eyes.is_empty() {
-            self.lamps_out.resize(self.built.lamps.len(), false);
+            self.lamp_levels.resize(self.built.lamps.len(), 1.0);
             for (i, lamp) in self.built.lamps.iter().enumerate() {
-                let out = eyes.iter().all(|e| e.distance(lamp.position) > self.lamp_distance);
-                if out != self.lamps_out[i] {
-                    self.lamps_out[i] = out;
-                    if let Ok(mut e) = world.get_entity_mut(lamp.entity) {
-                        e.insert(if out { Visibility::Hidden } else { Visibility::Inherited });
+                let nearest = eyes.iter().map(|e| e.distance(lamp.position)).fold(f32::INFINITY, f32::min);
+                let level = lamp_level(nearest, self.lamp_distance, self.lamp_fade);
+                let was = self.lamp_levels[i];
+                if level == was {
+                    continue;
+                }
+                self.lamp_levels[i] = level;
+                if let Ok(mut e) = world.get_entity_mut(lamp.entity) {
+                    if (level == 0.0) != (was == 0.0) {
+                        e.insert(if level == 0.0 { Visibility::Hidden } else { Visibility::Inherited });
+                    }
+                    let lumens = 4.0 * std::f32::consts::PI * std::f32::consts::PI * lamp.peak * level;
+                    if let Some(mut light) = e.get_mut::<PointLight>() {
+                        light.intensity = lumens;
+                    } else if let Some(mut light) = e.get_mut::<SpotLight>() {
+                        light.intensity = lumens;
                     }
                 }
             }
@@ -1331,7 +1346,8 @@ impl Engine {
                 .built
                 .lamps
                 .iter()
-                .map(|l| (l.peak / (l.position - eye).length_squared().max(1e-6), l.entity, l.index))
+                .enumerate()
+                .map(|(i, l)| (l.peak * self.lamp_levels.get(i).copied().unwrap_or(1.0) / (l.position - eye).length_squared().max(1e-6), l.entity, l.index))
                 .collect();
             order.sort_by(|a, b| b.0.total_cmp(&a.0));
             // On baked surfaces these lamps' light takes their live shadow in place of the bake's (a shadowmask).
@@ -2701,6 +2717,34 @@ fn cube_levels(data: &[u8], row: u32, size: u32) -> Vec<u8> {
         }
     }
     bytes
+}
+
+/// A lamp's share of its light with its nearest camera `nearest` meters away: none past `distance`, rising smoothly
+/// (smoothstep) to all of it `fade` meters inside.
+fn lamp_level(nearest: f32, distance: f32, fade: f32) -> f32 {
+    let fade = fade.min(distance);
+    if fade <= 0.0 {
+        return if nearest > distance { 0.0 } else { 1.0 };
+    }
+    let t = ((distance - nearest) / fade).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod lamp_fade_tests {
+    use super::lamp_level;
+
+    #[test]
+    fn a_lamp_fades_in_over_its_fade_inside_the_lamp_distance() {
+        assert_eq!(lamp_level(41.0, 40.0, 10.0), 0.0);
+        assert_eq!(lamp_level(40.0, 40.0, 10.0), 0.0);
+        assert_eq!(lamp_level(35.0, 40.0, 10.0), 0.5);
+        assert_eq!(lamp_level(30.0, 40.0, 10.0), 1.0);
+        assert!(lamp_level(38.0, 40.0, 10.0) < lamp_level(36.0, 40.0, 10.0));
+        // No fade: on at once.
+        assert_eq!(lamp_level(40.5, 40.0, 0.0), 0.0);
+        assert_eq!(lamp_level(39.5, 40.0, 0.0), 1.0);
+    }
 }
 
 fn locked(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
