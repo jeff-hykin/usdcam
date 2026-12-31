@@ -627,6 +627,8 @@ pub(crate) struct Engine {
     partition: Option<crate::partition::Partition>,
     /// Each camera's own partition settings (by camera index): the cameras are the partition's streaming sources.
     sources: Vec<Option<crate::look::Partition>>,
+    /// Whether the frame waits for the bake's pages its cells brought (a view that waits for its cells).
+    settling_pages: bool,
 }
 
 /// A cell's reflections: the light probe Bevy's shiny surfaces in it read.
@@ -760,7 +762,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new() };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamps_out: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false };
         engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
         if let (Some(partition), Some((settings, _))) = (engine.partition.as_mut(), options.partition.as_ref()) {
             if settings.proxies {
@@ -928,21 +930,13 @@ impl Engine {
         let mut total = 0u64;
         for (_, image) in gpu.iter() {
             let d = &image.texture_descriptor;
-            let (bw, bh) = d.format.block_dimensions();
-            let block = u64::from(d.format.block_copy_size(None).unwrap_or(4));
-            let layers = u64::from(d.size.depth_or_array_layers);
-            let bytes: u64 = (0..d.mip_level_count)
-                .map(|m| {
-                    let (w, h) = ((d.size.width >> m).max(1), (d.size.height >> m).max(1));
-                    u64::from(w.div_ceil(bw)) * u64::from(h.div_ceil(bh)) * block * layers
-                })
-                .sum();
+            let bytes = gpu_image_bytes(image);
             total += bytes;
             // Material textures (block-compressed with mips) pooled; any other image by its own format and size.
             let key = if d.mip_level_count > 1 && d.format.is_compressed() {
                 format!("{:?} textures", d.format)
             } else {
-                format!("{:?} {}x{}x{}", d.format, d.size.width, d.size.height, layers)
+                format!("{:?} {}x{}x{}", d.format, d.size.width, d.size.height, d.size.depth_or_array_layers)
             };
             let g = groups.entry(key).or_default();
             g.0 += 1;
@@ -1173,7 +1167,7 @@ impl Engine {
         let mut last = (usize::MAX, false);
         let mut stalled = 0;
         for round in 0..MAX_REDRAWS {
-            let settling = self.settle_environment() | self.settle_splats() | self.draw_still() | self.settle_cubes();
+            let settling = self.settle_environment() | self.settle_splats() | self.draw_still() | self.settle_cubes() | self.settle_pages();
             let waiting = self.waiting_count();
             if !settling && waiting == 0 {
                 return;
@@ -1216,6 +1210,13 @@ impl Engine {
         let before = partition.loaded().0;
         let images = partition.update(self.apps.main.world_mut(), &mut self.built, sources, wait);
         let changed = partition.take_changed();
+        // The cells' still geometry into the kept lamp shadows (`still_shadow`), as they join and leave.
+        for (id, casters) in std::mem::take(&mut self.built.cell_casters) {
+            if let Some(still) = self.still.as_mut() {
+                still.change_cell(id, casters);
+            }
+        }
+        self.settling_pages |= first && self.built.pages.is_some();
         if partition.loaded().0 != before {
             self.memory_logged = false;
             self.memory_log_at = self.frames + 3;
@@ -1229,6 +1230,25 @@ impl Engine {
                 let _ = assets.insert(handle.id(), image);
             }
         }
+    }
+
+    /// A view waiting for its cells waits for their bake's pages too (`PageStreamer::settle`); whether to draw the frame again.
+    fn settle_pages(&mut self) -> bool {
+        if !self.settling_pages {
+            return false;
+        }
+        let eyes: Vec<glam::Vec3> = self.eyes.iter().flatten().copied().collect();
+        let (Some(pages), Some(render)) = (self.built.pages.as_mut(), self.apps.sub_apps.get(&RenderApp.intern())) else {
+            self.settling_pages = false;
+            return false;
+        };
+        let world = self.apps.main.world_mut();
+        pages.update(world, render.world(), &self.device, &self.queue, &eyes);
+        let waiting = pages.settle(world, render.world(), &self.device, &self.queue);
+        if !waiting && !pages.busy() {
+            self.settling_pages = false;
+        }
+        true
     }
 
     /// Draw the kept still shadows a lamp new among the live ones needs, once their picture and textures are on the
@@ -1469,6 +1489,20 @@ impl FrameTimes {
             *self = FrameTimes::default();
         }
     }
+}
+
+/// The GPU memory an image takes, its every level and layer.
+fn gpu_image_bytes(image: &GpuImage) -> u64 {
+    let d = &image.texture_descriptor;
+    let (bw, bh) = d.format.block_dimensions();
+    let block = u64::from(d.format.block_copy_size(None).unwrap_or(4));
+    let layers = u64::from(d.size.depth_or_array_layers);
+    (0..d.mip_level_count)
+        .map(|m| {
+            let (w, h) = ((d.size.width >> m).max(1), (d.size.height >> m).max(1));
+            u64::from(w.div_ceil(bw)) * u64::from(h.div_ceil(bh)) * block * layers
+        })
+        .sum()
 }
 
 /// How many times a frame is drawn again while its pipelines are still being made before it is handed back as it is (a shader that never loads).
@@ -2396,6 +2430,36 @@ impl Renderer {
             + world.resource::<Assets<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>>().len()
             + world.resource::<Assets<ExtendedMaterial<StandardMaterial, StillOcclusionPlain>>>().len();
         [entities, world.resource::<Assets<Mesh>>().len(), world.resource::<Assets<Image>>().len(), materials]
+    }
+
+    /// The bake's pages: how many are streamed from, how many are in a slot, and the slots of those cell `key` brought.
+    #[cfg(test)]
+    pub(crate) fn pages_of(&self, key: &str) -> ((usize, usize), Vec<Option<usize>>) {
+        let e = locked(&self.engine);
+        let Some(pages) = e.built.pages.as_ref() else { return ((0, 0), Vec::new()) };
+        let cell = e.partition.as_ref().and_then(|p| p.cell_number(key));
+        (pages.counts(), cell.map_or_else(Vec::new, |i| pages.of(Some(i)).into_iter().map(|(_, slot)| slot).collect()))
+    }
+
+    /// The bake's pages on their way read and put in now (as a view that waits for its cells has them).
+    #[cfg(test)]
+    pub(crate) fn finish_pages(&self) {
+        let mut e = locked(&self.engine);
+        e.settling_pages = true;
+        for _ in 0..MAX_REDRAWS {
+            if !e.settling_pages {
+                break;
+            }
+            e.settle_pages();
+        }
+    }
+
+    /// The GPU memory of every image, bytes.
+    #[cfg(test)]
+    pub(crate) fn image_bytes(&self) -> u64 {
+        let e = locked(&self.engine);
+        let gpu = e.apps.sub_apps.get(&RenderApp.intern()).and_then(|r| r.world().get_resource::<RenderAssets<GpuImage>>());
+        gpu.map_or(0, |gpu| gpu.iter().map(|(_, image)| gpu_image_bytes(image)).sum())
     }
 
     /// Waits for the cells asked of the partition's worker to be made ready (they join on the next frames).

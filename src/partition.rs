@@ -112,10 +112,11 @@ pub(crate) struct Partition {
     proxies: Vec<Option<Entity>>,
 }
 
-/// Cell `info`'s scene made ready to join the world, None when its file cannot be read.
-fn prepare(info: &crate::cache::CellInfo, context: &CellContext) -> Option<Prepared> {
+/// Cell `i`'s scene made ready to join the world (its light baked first in a baked map), None when its file cannot be read.
+fn prepare(index: &RegionIndex, i: usize, context: &CellContext) -> Option<Prepared> {
+    let info = &index.cells[i];
     match crate::cache::cooked(&info.file) {
-        Some(scene) => Some(crate::world::prepare_cell(scene, context)),
+        Some(scene) => Some(crate::world::prepare_cell(scene, context, index, i)),
         None => {
             tracing::warn!(cell = info.key, file = %info.file.display(), "a cell of a large map could not be read: left out");
             None
@@ -131,7 +132,7 @@ impl Partition {
         let (worker_index, worker_context, worker_queue) = (Arc::clone(&index), context.clone(), Arc::clone(&queue));
         let started = std::thread::Builder::new().name("usdcam cells".into()).spawn(move || {
             while let Some(i) = worker_queue.take() {
-                if give.send((i, prepare(&worker_index.cells[i], &worker_context))).is_err() {
+                if give.send((i, prepare(&worker_index, i, &worker_context))).is_err() {
                     return;
                 }
             }
@@ -238,7 +239,7 @@ impl Partition {
             let made: Vec<(usize, Option<Prepared>)> = std::thread::scope(|s| {
                 let handles: Vec<_> = now
                     .chunks(now.len().div_ceil(threads).max(1))
-                    .map(|chunk| s.spawn(move || chunk.iter().map(|&i| (i, prepare(&index.cells[i], context))).collect::<Vec<_>>()))
+                    .map(|chunk| s.spawn(move || chunk.iter().map(|&i| (i, prepare(index, i, context))).collect::<Vec<_>>()))
                     .collect();
                 handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
             });
@@ -250,7 +251,7 @@ impl Partition {
         } else if !self.worker {
             let away: Vec<usize> = (0..self.states.len()).filter(|&i| wanted(i) && matches!(self.states[i], State::Away)).collect();
             for i in away {
-                let prepared = prepare(&self.index.cells[i], &self.context);
+                let prepared = prepare(&self.index, i, &self.context);
                 self.made(i, prepared);
             }
         } else {
@@ -340,6 +341,12 @@ impl Partition {
             })
             .collect();
         (self.generation, scenes)
+    }
+
+    /// The number of the cell `key` names.
+    #[cfg(test)]
+    pub fn cell_number(&self, key: &str) -> Option<usize> {
+        self.index.cells.iter().position(|c| c.key == key)
     }
 
     /// The keys (`cache::CellInfo::key`) of the cells in the world.
@@ -712,6 +719,169 @@ mod tests {
             camera.render(&over(20.0, 20.0)).unwrap();
         }
         assert_eq!(camera.renderer.counts(), full);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The fixture with a ground in every cell, a round lamp west of cell 1,1's box (its shadow falls into cell 2,1) and a spot over 2,2.
+    fn baked_fixture(name: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("usdcam-partition-baked-{name}-{}", std::process::id()));
+        let fixture = std::path::Path::new(WORLD).parent().unwrap();
+        std::fs::create_dir_all(dir.join("cells")).unwrap();
+        std::fs::copy(WORLD, dir.join("world.usda")).unwrap();
+        for entry in std::fs::read_dir(fixture.join("cells")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (x, y): (f32, f32) = {
+                let mut it = name.trim_end_matches(".usda").split('_').skip(1).map(|n| n.parse::<f32>().unwrap());
+                (it.next().unwrap() * 10.0, it.next().unwrap() * 10.0)
+            };
+            let mut extra = format!(
+                "\n    def Mesh \"Ground\"\n    {{\n        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n        point3f[] points = [({x}, {y}, 0), ({}, {y}, 0), ({}, {}, 0), ({x}, {}, 0)]\n        normal3f[] normals = [(0, 0, 1)] (interpolation = \"constant\")\n        color3f[] primvars:displayColor = [(0.5, 0.5, 0.5)]\n    }}\n",
+                x + 10.0,
+                x + 10.0,
+                y + 10.0,
+                y + 10.0
+            );
+            if name == "c_1_1.usda" {
+                extra += "\n    def SphereLight \"Lamp\"\n    {\n        float inputs:intensity = 300\n        float inputs:radius = 0.05\n        double3 xformOp:translate = (13, 15, 2.8)\n        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }\n";
+            }
+            if name == "c_2_2.usda" {
+                extra += "\n    def DiskLight \"Spot\"\n    {\n        float inputs:intensity = 300\n        bool inputs:normalize = 1\n        float inputs:shaping:cone:angle = 60\n        double3 xformOp:translate = (22, 25, 4)\n        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }\n";
+            }
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            let at = text.rfind('}').unwrap();
+            std::fs::write(dir.join("cells").join(&name), format!("{}{extra}}}\n", &text[..at])).unwrap();
+        }
+        let world = dir.join("world.usda").to_string_lossy().into_owned();
+        (dir, world)
+    }
+
+    /// The fixture's look baked at night: its lamps on, no sun, a faint sky, linear light.
+    fn baked_look(partition: Option<crate::look::Partition>) -> Look {
+        // Rays enough that the bakes' noise (each seeded by its own instances) stays under the comparison's tolerance.
+        let bake = crate::look::Bake { sky_rays: 1024, bounce_rays: 256, second_bounce_rays: 8, ..Default::default() };
+        Look { partition, reflections: None, scene_lamps: Some(true), tone_map: crate::look::ToneMap::Linear, samples: 1, bake, ..Look::default() }
+    }
+
+    /// `stage` as `baked_look` draws it: its light baked, no sun, the dome dimmed.
+    fn at_night(mut stage: Stage, lamp_shadows: u32) -> Stage {
+        stage.scene.grade.bake = true;
+        stage.scene.grade.night.lamp_shadows = lamp_shadows;
+        stage.scene.sun = None;
+        if let Some(dome) = stage.scene.dome.as_mut() {
+            dome.radiance *= 0.05;
+        }
+        stage
+    }
+
+    /// Looking straight down from 4 m over (x, y).
+    fn down_at(x: f32, y: f32) -> Pose {
+        Pose::look_at([x, y, 4.0], [x, y, 0.0], [0.0, 1.0, 0.0])
+    }
+
+    /// The mean of an image's channels; how far its pixels are from another's on the mean; and the most its 8 x 8 blocks' means differ.
+    fn compare(a: &crate::Rgb, b: &crate::Rgb) -> (f32, f32, f32) {
+        let mean = a.data.iter().map(|&x| f32::from(x)).sum::<f32>() / a.data.len() as f32;
+        let mean_diff = a.data.iter().zip(&b.data).map(|(&x, &y)| (f32::from(x) - f32::from(y)).abs()).sum::<f32>() / a.data.len() as f32;
+        let block = |image: &crate::Rgb, bx: u32, by: u32| {
+            let at = |x: u32, y: u32| ((y * image.width + x) * 3) as usize;
+            (0..64).map(|k| image.data[at(bx * 8 + k % 8, by * 8 + k / 8)..at(bx * 8 + k % 8, by * 8 + k / 8) + 3].iter().map(|&c| f32::from(c)).sum::<f32>()).sum::<f32>() / 192.0
+        };
+        let blocks = (0..a.height / 8).flat_map(|by| (0..a.width / 8).map(move |bx| (bx, by)));
+        let worst = blocks.map(|(bx, by)| (block(a, bx, by) - block(b, bx, by)).abs()).fold(0.0, f32::max);
+        (mean, mean_diff, worst)
+    }
+
+    #[test]
+    fn a_baked_map_streamed_by_its_cells_draws_as_it_does_read_whole() {
+        private_cache();
+        let (dir, world) = baked_fixture("same");
+        let range = crate::look::Partition { loading_range: 60.0, ..streamed(60.0, 1.25, 16.0).partition.unwrap() };
+        let streamed_stage = at_night(Stage::open(&world, &baked_look(Some(range)), &Default::default()).unwrap(), 2);
+        assert!(streamed_stage.partition.is_some());
+        let whole_stage = at_night(Stage::open(&world, &baked_look(None), &Default::default()).unwrap(), 2);
+        assert!(whole_stage.partition.is_none());
+        let lens = Lens::from_fovy(320, 240, 70.0);
+        let mut streamed_camera = Camera::new(&streamed_stage, lens.clone(), baked_look(Some(range))).unwrap();
+        let mut whole_camera = Camera::new(&whole_stage, lens, baked_look(None)).unwrap();
+        let poses = [
+            Pose::look_at([5.0, 2.0, 6.0], [20.0, 15.0, 0.0], [0.0, 0.0, 1.0]),
+            Pose::look_at([30.0, 30.0, 5.0], [22.0, 22.0, 0.0], [0.0, 0.0, 1.0]),
+            down_at(20.0, 15.0),
+        ];
+        for (k, pose) in poses.iter().enumerate() {
+            let streamed = streamed_camera.render(pose).unwrap();
+            let whole = whole_camera.render(pose).unwrap();
+            assert_eq!(loaded(&streamed_camera).len(), 16, "every cell in range joins the first frame");
+            let (mean, mean_diff, worst) = compare(&streamed, &whole);
+            eprintln!("view {k}: mean {mean:.1}, streamed vs whole: mean {mean_diff:.2}, worst 8x8 block {worst:.1}");
+            assert!(mean > 10.0, "view {k} is lit: mean {mean}");
+            // The bakes' noise differs (rays seeded by an instance's place in its bake), averaged out in 8 x 8 blocks; a lost shadow is tens.
+            assert!(mean_diff < 1.0 && worst < 12.0, "view {k}: streamed vs whole, mean {mean_diff}, worst block {worst}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lamp_in_one_cell_shadows_and_lights_the_ground_of_the_next_from_its_bake() {
+        private_cache();
+        let (dir, world) = baked_fixture("neighbor");
+        // No live lamp shadows: a shadow on cell 2,1's ground is its own bake's, with cell 1,1's box in it.
+        let look = baked_look(Some(streamed(60.0, 1.25, 16.0).partition.unwrap()));
+        let stage = at_night(Stage::open(&world, &look, &Default::default()).unwrap(), 0);
+        let whole_stage = at_night(Stage::open(&world, &baked_look(None), &Default::default()).unwrap(), 0);
+        let lens = Lens::from_fovy(33, 33, 20.0);
+        let mut camera = Camera::new(&stage, lens.clone(), look).unwrap();
+        let mut whole = Camera::new(&whole_stage, lens, baked_look(None)).unwrap();
+        let middle = |image: &crate::Rgb| {
+            let i = ((image.height / 2 * image.width + image.width / 2) * 3) as usize;
+            image.data[i..i + 3].iter().map(|&c| f32::from(c)).sum::<f32>() / 3.0
+        };
+        // In cell 2,1: behind cell 1,1's box from the lamp, and beside that shadow.
+        let (shadowed, lit) = (down_at(22.0, 15.0), down_at(22.0, 10.5));
+        let (in_shadow, beside) = (middle(&camera.render(&shadowed).unwrap()), middle(&camera.render(&lit).unwrap()));
+        let (whole_shadow, whole_beside) = (middle(&whole.render(&shadowed).unwrap()), middle(&whole.render(&lit).unwrap()));
+        eprintln!("cell 2,1's ground behind cell 1,1's box {in_shadow} (whole {whole_shadow}), beside it {beside} (whole {whole_beside})");
+        assert!(in_shadow < 0.5 * beside, "the box's shadow is in the next cell's bake: {in_shadow} vs {beside}");
+        assert!((in_shadow - whole_shadow).abs() <= 4.0 && (beside - whole_beside).abs() <= 0.05 * whole_beside + 2.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cells_bake_pages_go_up_as_it_joins_and_are_let_go_as_it_leaves() {
+        private_cache();
+        let (dir, world) = baked_fixture("pages");
+        let look = baked_look(Some(streamed(4.0, 1.25, 16.0).partition.unwrap()));
+        let stage = at_night(Stage::open(&world, &look, &Default::default()).unwrap(), 2);
+        let mut camera = Camera::new(&stage, Lens::from_fovy(64, 48, 60.0), look).unwrap();
+        let far = over(-1000.0, -1000.0);
+        for _ in 0..3 {
+            camera.render(&far).unwrap();
+        }
+        assert!(loaded(&camera).is_empty());
+        let (base_pages, _) = camera.renderer.pages_of("/World/c_1_1");
+        let (base_counts, base_bytes) = (camera.renderer.counts(), camera.renderer.image_bytes());
+        // Over cell 1,1: it joins with its pages, each in a slot once they are read in, its instances drawn baked.
+        let near = over(15.0, 15.0);
+        camera.render(&near).unwrap();
+        camera.renderer.finish_asked_cells();
+        camera.render(&near).unwrap();
+        assert!(loaded(&camera).contains("/World/c_1_1"));
+        camera.renderer.finish_pages();
+        camera.render(&near).unwrap();
+        let (pages, slots) = camera.renderer.pages_of("/World/c_1_1");
+        assert!(!slots.is_empty() && slots.iter().all(Option::is_some), "{slots:?}");
+        assert!(pages.0 > base_pages.0 && pages.1 > base_pages.1, "{pages:?} vs {base_pages:?}");
+        // Far again: every cell leaves, and its pages, slots, entities, meshes, images and GPU memory with it.
+        for _ in 0..3 {
+            camera.render(&far).unwrap();
+        }
+        assert!(loaded(&camera).is_empty());
+        let (pages, slots) = camera.renderer.pages_of("/World/c_1_1");
+        assert!(slots.is_empty());
+        assert_eq!(pages, base_pages);
+        assert_eq!(camera.renderer.counts(), base_counts);
+        assert_eq!(camera.renderer.image_bytes(), base_bytes);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

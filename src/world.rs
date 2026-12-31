@@ -77,6 +77,8 @@ pub(crate) struct Built {
     pub pages: Option<crate::page_stream::PageStreamer>,
     /// What a large map's cells are added to the world with and taken away by (`add_cell`, `remove_cell`).
     pub live: Live,
+    /// The still geometry of cells that joined (Some) or left (None) since it was last taken, for the kept lamp shadows.
+    pub cell_casters: Vec<(usize, Option<crate::still_shadow::CellCasters>)>,
 }
 
 /// An image made empty whose texels are written in pieces (`render::Engine::upload`): Bevy uploads each image from one
@@ -961,6 +963,123 @@ fn standard_of(m: &crate::scene::Material, images: &HashMap<Wanted, Handle<Image
     }
 }
 
+/// The sky as the bake sees it (`bake::Light::sky`): the dome's texture by direction (with the look's fill), or its radiance.
+fn bake_sky(scene: &Scene, options: &Options) -> std::sync::Arc<dyn Fn(glam::Vec3) -> glam::Vec3 + Send + Sync> {
+    let texture = crate::sky::SkyTexture::open(scene);
+    let dome = scene.dome.as_ref().map_or(glam::Vec3::ZERO, |d| d.radiance);
+    let fill = texture.as_ref().map_or(glam::Vec3::ZERO, |t| glam::Vec3::from_array(t.mean.to_array()) * options.grade.ambient_fill);
+    let directional = options.grade.directional_sky;
+    std::sync::Arc::new(move |d: glam::Vec3| -> glam::Vec3 {
+        match &texture {
+            Some(t) if directional => glam::Vec3::from_array(t.reflected(Vec3::from_array(d.to_array())).to_array()) + fill,
+            Some(t) => glam::Vec3::from_array(t.mean.to_array()) + fill,
+            None => dome,
+        }
+    })
+}
+
+/// The look's bake settings (`Look::bake`, the stage's density and lamps a texel).
+fn bake_settings(options: &Options) -> crate::bake::Settings {
+    let b = &options.bake;
+    crate::bake::Settings {
+        texels_per_meter: b.texels_per_meter.unwrap_or(options.grade.bake_texels_per_meter).max(0.01),
+        slot_lamps: b.lamps_per_texel.unwrap_or(options.grade.bake_lamps_per_texel).clamp(1, crate::bake::MAX_SLOTS as u32),
+        sky_rays: b.sky_rays.max(1),
+        bounces: b.bounces.max(1),
+        bounce_rays: b.bounce_rays,
+        second_bounce_rays: b.second_bounce_rays,
+        page_size: b.page_size.max(64),
+        stream_pages: b.stream_pages,
+        pages_at_once: b.pages_at_once.max(1),
+        texels_at_once: b.texels_at_once.max(1),
+        // Where the GPU has ray queries: the bake's key says which lit it.
+        gpu: b.gpu && crate::bake::gpu_available(),
+        gpu_texels_per_submit: b.gpu_texels_per_submit.max(1),
+        bounce_clamp: b.bounce_clamp.max(0.0),
+        ..Default::default()
+    }
+}
+
+/// How a large map's cells bake their light (`bake_cell`): as the base was, with the map's lamps.
+#[derive(Clone)]
+pub(crate) struct CellBake {
+    settings: crate::bake::Settings,
+    lamps: Vec<crate::scene::Lamp>,
+    sky: std::sync::Arc<dyn Fn(glam::Vec3) -> glam::Vec3 + Send + Sync>,
+    moon: Option<(glam::Vec3, glam::Vec3)>,
+    /// The base's bake key: a cell's is made from it.
+    base: u64,
+}
+
+/// A cell's bake: its layout (`bake::Baked` of its own placements, parts and meshes) and its pages, ready to stream.
+pub(crate) struct CellBaked {
+    layout: crate::bake::Baked,
+    file: std::path::PathBuf,
+    pages: Vec<crate::page_stream::Page>,
+}
+
+/// One cell bakes at a time (each bake takes every core and its neighbors' geometry).
+static CELL_BAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A cell's bake key: the base's (lamps, sky, settings) and the cooked files of the base, the cell and its neighbors as on disk.
+fn cell_bake_key(index: &crate::cache::RegionIndex, cell: usize, bake: &CellBake) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (CELL_BAKE_VERSION, bake.base).hash(&mut h);
+    for file in std::iter::once(&index.base).chain(std::iter::once(&index.cells[cell].file)).chain(index.cells[cell].neighbors.iter().map(|&n| &index.cells[n].file)) {
+        file.hash(&mut h);
+        let meta = std::fs::metadata(file).ok();
+        (meta.as_ref().map(std::fs::Metadata::len), meta.and_then(|m| m.modified().ok())).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Changes whenever a cell's bake would differ for the same inputs (with `bake::VERSION`, in the base's key).
+const CELL_BAKE_VERSION: u32 = 1;
+
+/// Cell `cell` (`own`) baked against the base and its neighbors so light crosses its borders, from the cache when it can be.
+pub(crate) fn bake_cell(index: &crate::cache::RegionIndex, cell: usize, own: &Scene, bake: &CellBake) -> Option<CellBaked> {
+    let key = cell_bake_key(index, cell, bake);
+    let file = crate::cache::streamed_pages(key).unwrap_or_else(|| std::env::temp_dir().join(format!("usdcam-cell-{key:016x}-{}.pages", std::process::id())));
+    let layout = match crate::cache::baked_layout(key) {
+        Some(layout) => layout,
+        None => {
+            let _one = CELL_BAKING.lock().unwrap_or_else(|p| p.into_inner());
+            match crate::cache::baked_layout(key) {
+                Some(layout) => layout,
+                None => {
+                    let started = std::time::Instant::now();
+                    let mut merged = crate::scene::Merged::new(own.clone(), 1.0);
+                    for other in std::iter::once(index.base.clone()).chain(index.cells[cell].neighbors.iter().map(|&n| index.cells[n].file.clone())) {
+                        match crate::cache::cooked(&other) {
+                            Some(mut scene) => {
+                                // Its lamps are the index's, and its objects (named by the index's ids) are not the bake's.
+                                scene.lamps.clear();
+                                scene.semantics = Default::default();
+                                merged.add(scene, 1.0);
+                            }
+                            None => tracing::warn!(file = %other.display(), "a cell's neighbor could not be read: its bake goes without it"),
+                        }
+                    }
+                    let around = merged.finish();
+                    let light = crate::bake::Light { lamps: &bake.lamps, sky: &*bake.sky, moon: bake.moon };
+                    let layout = bake_streamed(&around, &|_| true, &light, &bake.settings, Some((own.placements.len(), own.parts.len())), key, &file);
+                    tracing::info!(cell = index.cells[cell].key, seconds = started.elapsed().as_secs_f64(), pages = layout.page_bounds.len(), "baked a cell's light with its neighbors");
+                    layout
+                }
+            }
+        }
+    };
+    let pages = crate::page_stream::read_pages(&file)?;
+    Some(CellBaked { layout: crate::bake::Baked { mesh_uvs: truncated(layout.mesh_uvs, own.meshes.len()), mesh_texels: truncated(layout.mesh_texels, own.meshes.len()), ..layout }, file, pages })
+}
+
+/// The first `n` of `v`.
+fn truncated<T>(mut v: Vec<T>, n: usize) -> Vec<T> {
+    v.truncate(n);
+    v
+}
+
 /// A large map's bake (`bake::Settings::stream_pages`): its layout as cached under `key`, else baked with each page
 /// written to `file` ready to upload as soon as it is lit, so the bake holds one page at most.
 fn bake_streamed(
@@ -968,6 +1087,7 @@ fn bake_streamed(
     still: &dyn Fn(Option<usize>) -> bool,
     light: &crate::bake::Light,
     settings: &crate::bake::Settings,
+    receivers: Option<(usize, usize)>,
     key: u64,
     file: &std::path::Path,
 ) -> crate::bake::Baked {
@@ -981,7 +1101,12 @@ fn bake_streamed(
                 tracing::error!(%error, file = %file.display(), "a baked page could not be written to stream from");
             }
         };
-        let baked = crate::bake::bake_into(scene, still, light, settings, Some(&mut sink));
+        let mut baked = crate::bake::bake_some(scene, still, light, settings, receivers, Some(&mut sink));
+        // A cell's bake keeps the layout of its own placements, parts and meshes (they come first), not its neighbors'.
+        if let Some((placements, parts)) = receivers {
+            baked.placements.truncate(placements);
+            baked.parts.truncate(parts);
+        }
         match writer.and_then(|w| w.finish()) {
             Ok(()) => crate::cache::store_bake(key, &baked),
             Err(error) => tracing::error!(%error, file = %file.display(), "the bake's pages could not be written to stream from"),
@@ -1010,6 +1135,8 @@ struct Spawn<'a> {
     still_casts: bool,
     /// How far each lamp reaches (`lamp_reach`).
     reaches: Vec<f32>,
+    /// The page streamer's number of each of the bake's pages (`page_stream::PageStreamer::add`); empty when not streamed.
+    pages: &'a [usize],
 }
 
 impl Spawn<'_> {
@@ -1084,14 +1211,14 @@ fn caster_corners(vertices: &mut dyn Iterator<Item = &Vertex>) -> Vec<[f32; 5]> 
 
 /// A baked instance's tag: its page and its texels' corner there (see `render::BAKED_TAG`); streamed (`page_stream`),
 /// its page's slot now (or lit live while out).
-fn tag(e: &mut EntityWorldMut, slot: &crate::bake::Slot, page_size: f32, streamer: Option<&mut crate::page_stream::PageStreamer>) {
+fn tag(e: &mut EntityWorldMut, slot: &crate::bake::Slot, page_size: f32, streamer: Option<(&mut crate::page_stream::PageStreamer, &[usize])>) {
     let (x, y) = ((slot.rect[0] * page_size).round() as u32, (slot.rect[1] * page_size).round() as u32);
     let exponent = (i32::from(slot.scale_exponent) + 4).clamp(0, 7) as u32;
     let rest = x << 4 | y << 16 | exponent << 28;
     match streamer {
-        Some(streamer) => {
-            streamer.pages[slot.page as usize].instances.push((e.id(), rest));
-            e.insert(bevy::mesh::MeshTag::new(streamer.tag(slot.page as usize, rest)));
+        Some((streamer, numbers)) => {
+            let tag = numbers.get(slot.page as usize).map_or(0, |&n| streamer.instance(n, e.id(), rest));
+            e.insert(bevy::mesh::MeshTag::new(tag));
         }
         None => {
             e.insert(bevy::mesh::MeshTag::new(crate::render::BAKED_TAG | slot.page | rest));
@@ -1204,8 +1331,8 @@ fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut 
                 // the GPU (Bevy's GPU preprocessing), instead of tested on the CPU against every view each frame.
                 e.insert((NotShadowCaster, NoCpuCulling));
             }
-            if let Some(slot) = &slot {
-                tag(&mut e, slot, spawn.page_size(), streamer.as_deref_mut());
+            if let (Some(slot), true) = (&slot, spawn.baked.is_some()) {
+                tag(&mut e, slot, spawn.page_size(), streamer.as_deref_mut().map(|s| (s, spawn.pages)));
             }
         }
     }
@@ -1303,7 +1430,7 @@ fn spawn_placements(
                 e.insert((NotShadowCaster, NoCpuCulling));
             }
             if let (Some(slot), Some(_)) = (slot, &shared_lit[p.mesh]) {
-                tag(&mut e, slot, spawn.page_size(), streamer.as_deref_mut());
+                tag(&mut e, slot, spawn.page_size(), streamer.as_deref_mut().map(|s| (s, spawn.pages)));
             }
         }
         if let Some((group, level)) = p.lod {
@@ -1394,47 +1521,31 @@ pub(crate) fn build(
     // A streamed bake's pages ready to upload, on disk (`page_stream::PagesWriter`).
     let mut pages_file: Option<std::path::PathBuf> = None;
     let mut bake_key: Option<u64> = None;
+    // A large map's cells each bake their own (`bake_cell`), their pages streamed with the base's.
+    let mut cell_bake: Option<CellBake> = None;
     let mut baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
         let started = std::time::Instant::now();
-        let texture = crate::sky::SkyTexture::open(scene);
-        let dome = scene.dome.as_ref().map_or(glam::Vec3::ZERO, |d| d.radiance);
-        let fill = texture.as_ref().map_or(glam::Vec3::ZERO, |t| glam::Vec3::from_array(t.mean.to_array()) * options.grade.ambient_fill);
-        let sky = |d: glam::Vec3| -> glam::Vec3 {
-            match &texture {
-                Some(t) if options.grade.directional_sky => glam::Vec3::from_array(t.reflected(Vec3::from_array(d.to_array())).to_array()) + fill,
-                Some(t) => glam::Vec3::from_array(t.mean.to_array()) + fill,
-                None => dome,
-            }
-        };
+        let sky = bake_sky(scene, options);
         let lamps: &[crate::scene::Lamp] = if lamps_on { &scene.lamps } else { &[] };
-        let b = &options.bake;
-        let settings = crate::bake::Settings {
-            texels_per_meter: b.texels_per_meter.unwrap_or(options.grade.bake_texels_per_meter).max(0.01),
-            slot_lamps: b.lamps_per_texel.unwrap_or(options.grade.bake_lamps_per_texel).clamp(1, crate::bake::MAX_SLOTS as u32),
-            sky_rays: b.sky_rays.max(1),
-            bounces: b.bounces.max(1),
-            bounce_rays: b.bounce_rays,
-            second_bounce_rays: b.second_bounce_rays,
-            page_size: b.page_size.max(64),
-            stream_pages: b.stream_pages,
-            pages_at_once: b.pages_at_once.max(1),
-            texels_at_once: b.texels_at_once.max(1),
-            // Where the GPU has ray queries: the bake's key says which lit it.
-            gpu: b.gpu && crate::bake::gpu_available(),
-            gpu_texels_per_submit: b.gpu_texels_per_submit.max(1),
-            bounce_clamp: b.bounce_clamp.max(0.0),
-            ..Default::default()
-        };
+        let mut settings = bake_settings(options);
+        // A large map's bakes streamed in pages half as wide: four times the slots, so the cells near the cameras fit.
+        if options.partition.is_some() {
+            settings.stream_pages = true;
+            settings.page_size = settings.page_size.min(2048);
+        }
         // moonShadows 3: the moon's light and still geometry's shadow of it baked too, in a slot where it is the brightest.
         let moon = scene.sun.as_ref().filter(|s| s.shadows && options.grade.night.moon_shadows == 3).map(|s| (s.direction.normalize_or(glam::Vec3::NEG_Z), s.irradiance));
-        let light = crate::bake::Light { lamps, sky: &sky, moon };
+        let light = crate::bake::Light { lamps, sky: &*sky, moon };
         let key = crate::bake::key(scene, &still, &light, &settings);
         bake_key = Some(key);
+        if options.partition.is_some() {
+            cell_bake = Some(CellBake { settings, lamps: lamps.to_vec(), sky: sky.clone(), moon, base: key });
+        }
         // Streamed, a bake whose pages are on disk already is read without them (a large map's are gigabytes).
         let baked = if settings.stream_pages {
             let file = crate::cache::streamed_pages(key).unwrap_or_else(|| std::env::temp_dir().join(format!("usdcam-{key:016x}-{}.pages", std::process::id())));
             pages_file = Some(file.clone());
-            bake_streamed(scene, &still, &light, &settings, key, &file)
+            bake_streamed(scene, &still, &light, &settings, None, key, &file)
         } else {
             crate::cache::baked(key, || crate::bake::bake(scene, &still, &light, &settings))
         };
@@ -1459,7 +1570,8 @@ pub(crate) fn build(
     let page_bounds = baked.as_ref().map(|b| b.page_bounds.clone()).unwrap_or_default();
     // Read without its pages (`cache::baked_layout`), a streamed bake's count is its bounds'.
     let page_count = if pages.is_empty() { page_bounds.len() } else { pages.len() };
-    materials.lightmap = (page_count > 0).then(|| {
+    // A large map's cells bring pages of their own: the atlas is made even when its base bakes none.
+    materials.lightmap = (page_count > 0 || cell_bake.is_some()).then(|| {
         let (size, count) = (page_size, page_count as u32);
         let across = count.min(4);
         let down = count.div_ceil(across);
@@ -1498,7 +1610,7 @@ pub(crate) fn build(
             let [atlas, slots, more_slots] = handles;
             (streamer.atlas, streamer.pool, streamer.grid) = (atlas.clone(), slots.clone(), more_slots.clone());
             page_streamer = Some(streamer);
-            return crate::render::Lightmap { atlas, slots, more_slots, across: crate::page_stream::ACROSS, page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None, moon };
+            return crate::render::Lightmap { atlas, slots, more_slots, across: crate::page_stream::across(size), page: size, lamps, shadow_range: options.grade.night.lamp_shadow_range, still: None, moon };
         }
         let packed = if bc6h { bc6h_atlas(std::mem::take(&mut pages), size, across, down) } else {
             let mut packed = vec![0u8; (width * down * size * 4) as usize];
@@ -1666,7 +1778,8 @@ pub(crate) fn build(
     // A still mesh casts no shadow at all when no light it could shadow draws one (no shadowed sun, shadowless lamps):
     // Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
     let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows)) || (lamps_on && options.grade.night.lamp_shadows > 0);
-    let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, reaches: reaches.clone() };
+    let base_pages = page_streamer.as_ref().map_or_else(Vec::new, |p| p.numbers(None));
+    let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, reaches: reaches.clone(), pages: &base_pages };
     let mut spawned = Spawned::default();
     let mut lods = lod_groups(scene);
     let parts = part_meshes(&spawn, &mut spawned.casters);
@@ -1828,25 +1941,12 @@ pub(crate) fn build(
         }
     }
     let still = still_image.map(|image| {
-        let looks = materials
-            .standards
-            .iter()
-            .map(|m| crate::still_shadow::CasterLook {
-                texture: m.base_color_texture.clone(),
-                alpha: m.base_color.alpha(),
-                // As Bevy's shadow pass discards: below the cutoff when masked, nearly clear when blended.
-                cutoff: match m.alpha_mode {
-                    AlphaMode::Opaque => -1.0,
-                    AlphaMode::Mask(cut) => cut,
-                    _ => 0.05,
-                },
-                uv: [m.uv_transform.matrix2.x_axis.to_array(), m.uv_transform.matrix2.y_axis.to_array(), m.uv_transform.translation.to_array()],
-            })
-            .collect();
+        let looks = materials.standards.iter().map(caster_look).collect();
         let meshes = scene.meshes.iter().map(|m| std::sync::Arc::new(caster_corners(&mut m.vertices.iter()))).collect();
         let casters = crate::still_shadow::StillCasters {
             casters,
             meshes,
+            cells: Vec::new(),
             looks,
             lamps: scene.lamps.clone(),
             range: options.grade.night.lamp_shadow_range,
@@ -1881,7 +1981,7 @@ pub(crate) fn build(
     // Meshes kept to share hold their GPU memory, which geometry streaming lets go: none are shared with it.
     let sharing = geometry.is_none();
     let live = Live {
-        context: CellContext { options: options.clone(), lamps: scene.lamps.clone(), reaches, lamps_on, keep_still, still_casts, streaming },
+        context: CellContext { options: options.clone(), lamps: scene.lamps.clone(), reaches, lamps_on, keep_still, still_casts, streaming, bake: cell_bake },
         material_at: scene.materials.iter().enumerate().map(|(i, m)| (crate::scene::material_key(m), i)).collect(),
         material_keys: scene.materials.iter().map(crate::scene::material_key).collect(),
         // The base's are kept: a user each that never goes.
@@ -1895,7 +1995,22 @@ pub(crate) fn build(
         free_lods: Vec::new(),
         cells: HashMap::new(),
     };
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), bake_key, still, uploads, staged, stream, geometry, cells, pages: page_streamer, live }
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), bake_key, still, uploads, staged, stream, geometry, cells, pages: page_streamer, live, cell_casters: Vec::new() }
+}
+
+/// How a material lets a lamp's light through, as the kept still shadows draw it.
+fn caster_look(m: &StandardMaterial) -> crate::still_shadow::CasterLook {
+    crate::still_shadow::CasterLook {
+        texture: m.base_color_texture.clone(),
+        alpha: m.base_color.alpha(),
+        // As Bevy's shadow pass discards: below the cutoff when masked, nearly clear when blended.
+        cutoff: match m.alpha_mode {
+            AlphaMode::Opaque => -1.0,
+            AlphaMode::Mask(cut) => cut,
+            _ => 0.05,
+        },
+        uv: [m.uv_transform.matrix2.x_axis.to_array(), m.uv_transform.matrix2.y_axis.to_array(), m.uv_transform.translation.to_array()],
+    }
 }
 
 /// A texture the world's materials read: how many materials read it, and where its image is.
@@ -1922,6 +2037,8 @@ pub(crate) struct CellContext {
     still_casts: bool,
     /// Whether textures stream (`stream`).
     streaming: bool,
+    /// How each cell bakes its own light, None when the map is not baked.
+    bake: Option<CellBake>,
 }
 
 /// What a world keeps to add a large map's cells while it is drawn and take them away again (`Built::add_cell`,
@@ -2033,6 +2150,10 @@ pub(crate) struct Prepared {
     shared: Vec<SharedMesh>,
     /// Where each of its materials is drawn, for the texture streamer (empty when textures do not stream).
     uses: HashMap<usize, Vec<crate::stream::Use>>,
+    /// Its own bake (`bake_cell`), None when the map is not baked or its bake could not be had (it is lit live).
+    baked: Option<CellBaked>,
+    /// Its still geometry casting the kept lamp shadows (its scene's materials and meshes).
+    casters: Vec<crate::still_shadow::Caster>,
     /// About the bytes it brings: its meshes' and textures'.
     pub bytes: usize,
 }
@@ -2041,10 +2162,10 @@ fn mesh_bytes(mesh: &Mesh) -> usize {
     mesh.get_vertex_size() as usize * mesh.count_vertices() + mesh.indices().map_or(0, |i| i.len() * 4)
 }
 
-/// A large map's cell (`cache::cooked`) made ready to add to the world: its textures decoded and its meshes built,
-/// work that is not the drawing thread's. Its own lamps are left out (the map's index holds them, lit by the base).
-pub(crate) fn prepare_cell(mut scene: Scene, context: &CellContext) -> Prepared {
+/// Cell `cell` (`scene`) made ready off the drawing thread: baked in a baked map, its textures decoded, its meshes built, no lamps.
+pub(crate) fn prepare_cell(mut scene: Scene, context: &CellContext, index: &crate::cache::RegionIndex, cell: usize) -> Prepared {
     scene.lamps.clear();
+    let baked = context.bake.as_ref().and_then(|b| bake_cell(index, cell, &scene, b));
     let (wanted, decoded) = decode_textures(&scene.materials);
     let none = BTreeSet::new();
     let spawn = Spawn {
@@ -2052,23 +2173,24 @@ pub(crate) fn prepare_cell(mut scene: Scene, context: &CellContext) -> Prepared 
         moving: &none,
         hidden: &none,
         options: &context.options,
-        baked: None,
+        baked: baked.as_ref().map(|b| &b.layout),
         lamps: &context.lamps,
         lamps_on: context.lamps_on,
         material_at: None,
-        // A cell casts no kept still shadow (`still_shadow` holds the base's).
-        keep_still: false,
+        keep_still: context.keep_still,
         still_casts: context.still_casts,
         reaches: context.reaches.clone(),
+        pages: &[],
     };
-    let parts = part_meshes(&spawn, &mut Vec::new());
+    let mut casters = Vec::new();
+    let parts = part_meshes(&spawn, &mut casters);
     let shared = shared_meshes(&spawn);
     let streamed = decoded.iter().any(|d| d.as_ref().is_some_and(|(_, file)| file.is_some()));
     let uses = if context.streaming && streamed { crate::stream::uses(&scene, &|_| true, &context.options.memory) } else { HashMap::new() };
     let bytes = parts.iter().map(|p| mesh_bytes(&p.mesh)).sum::<usize>()
-        + shared.iter().map(|m| mesh_bytes(&m.live)).sum::<usize>()
+        + shared.iter().map(|m| mesh_bytes(&m.live) + m.lit.as_ref().map_or(0, mesh_bytes)).sum::<usize>()
         + decoded.iter().flatten().map(|(image, _)| image.data.as_ref().map_or(0, Vec::len)).sum::<usize>();
-    Prepared { scene: std::sync::Arc::new(scene), textures: wanted.into_iter().zip(decoded).collect(), parts, shared, uses, bytes }
+    Prepared { scene: std::sync::Arc::new(scene), textures: wanted.into_iter().zip(decoded).collect(), parts, shared, uses, bytes, baked, casters }
 }
 
 impl Lod {
@@ -2079,8 +2201,8 @@ impl Lod {
 }
 
 impl Built {
-    /// Adds a large map's cell (made ready by `prepare_cell`) to the world as cell `id`, drawn lit live (no bake of its
-    /// own): its materials and textures shared with the base and other cells by value, its shared meshes by their
+    /// Adds a large map's cell (made ready by `prepare_cell`) to the world as cell `id`, lit by its own bake in a baked
+    /// map: its materials and textures shared with the base and other cells by value, its shared meshes by their
     /// vertices, its entities under one root entity, its lod groups after the world's, and its meshes and textures
     /// given to the streams and the draw distance keeping them. The images it brings, their handles reserved, are
     /// handed back for Bevy (`render::Engine::stage`, or straight into its assets).
@@ -2088,7 +2210,7 @@ impl Built {
         if self.live.cells.contains_key(&id) {
             return Vec::new();
         }
-        let Prepared { scene, textures, parts, shared, uses, .. } = prepared;
+        let Prepared { scene, textures, parts, shared, uses, baked, casters, .. } = prepared;
         let mut staged = Vec::new();
         for (w, decoded) in textures {
             if self.live.textures.contains_key(&w) {
@@ -2156,7 +2278,10 @@ impl Built {
             live.material_users[i] += 1;
         }
         // Its shared meshes, each the world's with the same vertices or a new one.
+        let mut shared = shared;
         let mut shared_keys: Vec<(u64, bool, bool)> = Vec::new();
+        // Its lightmapped meshes are its own (in its own bake's texels).
+        let lit: Vec<Option<Handle<Mesh>>> = shared.iter_mut().map(|m| m.lit.take().map(|lit| world.resource_mut::<Assets<Mesh>>().add(lit))).collect();
         let handles: Vec<(Handle<Mesh>, bool)> = shared
             .into_iter()
             .map(|m| {
@@ -2180,7 +2305,13 @@ impl Built {
                 (handle, m.ao)
             })
             .collect();
-        let unlit = vec![None; handles.len()];
+        // Its bake's pages streamed with the rest (`page_stream`), taken away with it.
+        let mut baked = baked;
+        let numbers = match (baked.as_mut(), self.pages.as_mut()) {
+            (Some(b), Some(pages)) => pages.add(Some(id), &b.file, std::mem::take(&mut b.pages)),
+            _ => Vec::new(),
+        };
+        let baked = baked.filter(|_| self.pages.is_some());
         let made_before: std::collections::HashSet<(usize, bool, bool)> = live.materials.made.keys().copied().collect();
         let none = BTreeSet::new();
         let context = &live.context;
@@ -2189,18 +2320,30 @@ impl Built {
             moving: &none,
             hidden: &none,
             options: &context.options,
-            baked: None,
+            baked: baked.as_ref().map(|b| &b.layout),
             lamps: &context.lamps,
             lamps_on: context.lamps_on,
             material_at: Some(&material_at),
             keep_still: context.keep_still,
             still_casts: context.still_casts,
             reaches: context.reaches.clone(),
+            pages: &numbers,
         };
         let mut spawned = Spawned::default();
         let mut lods = lod_groups(&scene);
-        spawn_parts(world, &spawn, &mut live.materials, None, &mut lods, &mut spawned, parts);
-        spawn_placements(world, &spawn, &mut live.materials, None, &mut lods, &mut spawned, &handles, &unlit);
+        spawn_parts(world, &spawn, &mut live.materials, self.pages.as_mut(), &mut lods, &mut spawned, parts);
+        spawn_placements(world, &spawn, &mut live.materials, self.pages.as_mut(), &mut lods, &mut spawned, &handles, &lit);
+        // Its still geometry into the kept lamp shadows, its materials and meshes the world's.
+        if context.keep_still {
+            let looks = material_at.iter().map(|&i| (i, caster_look(&live.materials.standards[i]))).collect();
+            let mut cast: Vec<crate::still_shadow::Caster> = casters;
+            cast.extend(std::mem::take(&mut spawned.casters));
+            for c in &mut cast {
+                c.material = material_at[c.material];
+            }
+            let meshes = scene.meshes.iter().map(|m| std::sync::Arc::new(caster_corners(&mut m.vertices.iter()))).collect();
+            self.cell_casters.push((id, Some(crate::still_shadow::CellCasters { casters: cast, meshes, looks, bounds: scene.bounds })));
+        }
         // The Bevy materials it made first follow their streamed textures.
         if let Some(stream) = self.stream.as_mut() {
             for (&(i, _, _), handle) in live.materials.made.iter().filter(|(k, _)| !made_before.contains(k)) {
@@ -2256,6 +2399,12 @@ impl Built {
     /// no other cell (nor the base) draws. Whether it was there.
     pub fn remove_cell(&mut self, world: &mut World, id: usize) -> bool {
         let Some(cell) = self.live.cells.remove(&id) else { return false };
+        if let Some(pages) = self.pages.as_mut() {
+            pages.remove(Some(id));
+        }
+        if self.live.context.keep_still {
+            self.cell_casters.push((id, None));
+        }
         if let Some(geometry) = self.geometry.as_mut() {
             geometry.remove(&cell.entities);
         }

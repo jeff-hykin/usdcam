@@ -84,7 +84,7 @@ struct BakedOcclusionIndices {
 
 // A mesh instance's tag when it is baked (render.rs BAKED_TAG): this bit, its page (bits 0..4), its texels' corner
 // in that page (x bits 4..16, y bits 16..28) and 2 to (bits 28..31 less 4) times its second uv set is its texels
-// from that corner.
+// from that corner. An atlas of more than 4 pages across gives the page more bits and the corner fewer.
 const BAKED_TAG: u32 = 0x80000000u;
 
 // How open the way straight up from `p` is (1: nothing within the ray, 0: something), as Bevy's contact shadow
@@ -314,9 +314,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let grid = occlusion_array[occlusion_indices[slot2].material].contact.zw;
             @else
             let grid = occlusion_uniform.contact.zw;
-            let page = tag & 0xfu;
             let across = max(u32(grid.x), 1u);
-            let corner = vec2<f32>(f32(page % across), f32(page / across)) * grid.y + vec2<f32>(f32((tag >> 4u) & 0xfffu), f32((tag >> 16u) & 0xfffu));
+            // Past 4 slots across (smaller pages), the page takes more bits and its corner fewer (page_stream.rs `Slots::tag`).
+            let page_bits = select(4u, 2u * countTrailingZeros(across), across > 4u);
+            let corner_bits = select(12u, (28u - page_bits) / 2u, across > 4u);
+            let corner_mask = (1u << corner_bits) - 1u;
+            let page = tag & ((1u << page_bits) - 1u);
+            let corner = vec2<f32>(f32(page % across), f32(page / across)) * grid.y + vec2<f32>(f32((tag >> page_bits) & corner_mask), f32((tag >> (page_bits + corner_bits)) & corner_mask));
             @if(BINDLESS)
             let texture = bindless_textures_2d[occlusion_indices[slot2].lightmap_texture];
             @else

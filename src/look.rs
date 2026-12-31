@@ -100,8 +100,8 @@ pub struct Look {
     /// fuller light and take longer.
     pub bake: Bake,
     /// World-partition streaming of a large map (`Partition`): set, the stage is cooked into cells on disk and only
-    /// those near the cameras are held. None: a stage of many regions streams with the defaults unless it bakes its
-    /// light (a cell has no bake of its own yet); any other is read whole.
+    /// those near the cameras are held (a baked map's cells each with a bake of their own). None: a stage of many
+    /// regions streams with the defaults; any other is read whole.
     pub partition: Option<Partition>,
 }
 

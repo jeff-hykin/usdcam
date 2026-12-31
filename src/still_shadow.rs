@@ -32,6 +32,7 @@ use rayon::prelude::*;
 pub(crate) const STILL_SLOTS: usize = 4;
 
 /// A still mesh's triangles that cast lamp shadows: corners as x, y, z, u, v (the world's, uv as the mesh's).
+#[derive(Clone)]
 pub(crate) enum Corners {
     /// Its own (a baked part's tile, or the rest of a part).
     Own(Arc<Vec<[f32; 5]>>),
@@ -39,6 +40,7 @@ pub(crate) enum Corners {
     Placed { mesh: usize, transform: Mat4 },
 }
 
+#[derive(Clone)]
 pub(crate) struct Caster {
     pub material: usize,
     pub center: Vec3,
@@ -58,10 +60,21 @@ pub(crate) struct CasterLook {
     pub uv: [[f32; 2]; 3],
 }
 
+/// A cell's still geometry casting kept lamp shadows: its casters (placed ones name its `meshes`), its materials' looks, its bounds.
+pub(crate) struct CellCasters {
+    pub casters: Vec<Caster>,
+    pub meshes: Vec<Arc<Vec<[f32; 5]>>>,
+    pub looks: Vec<(usize, CasterLook)>,
+    pub bounds: (Vec3, Vec3),
+}
+
 /// The still geometry that casts lamp shadows, and the lamps.
+#[derive(Clone)]
 pub(crate) struct StillCasters {
     pub casters: Vec<Caster>,
     pub meshes: Vec<Arc<Vec<[f32; 5]>>>,
+    /// The cells in the world, each its casters and its own meshes (`CellCasters`).
+    pub cells: Vec<(usize, Arc<Vec<Caster>>, Arc<Vec<Arc<Vec<[f32; 5]>>>>)>,
     pub looks: Vec<CasterLook>,
     pub lamps: Vec<crate::scene::Lamp>,
     /// How far from a lamp its live shadow reaches (look `lampShadowRange`).
@@ -99,6 +112,8 @@ pub(crate) struct StillShadows {
     /// The lamps drawing live shadows, and whether the picture's state row is to be written again.
     live: Vec<usize>,
     state_stale: bool,
+    /// Lamps whose casters changed while they were being gathered: what comes back is dropped.
+    stale: std::collections::HashSet<usize>,
 }
 
 /// A lamp's view: clip from world, as the shader projects a point into its picture.
@@ -290,7 +305,39 @@ impl StillShadows {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        StillShadows { casters: Arc::new(casters), ready: Default::default(), gathering: Default::default(), gathered: std::sync::mpsc::channel(), image, depth, pipeline, clear, layout, sampler, blank: blank.create_view(&Default::default()), slots: [None; STILL_SLOTS], live: Vec::new(), state_stale: true }
+        StillShadows { casters: Arc::new(casters), ready: Default::default(), gathering: Default::default(), gathered: std::sync::mpsc::channel(), image, depth, pipeline, clear, layout, sampler, blank: blank.create_view(&Default::default()), slots: [None; STILL_SLOTS], live: Vec::new(), state_stale: true, stale: Default::default() }
+    }
+
+    /// Cell `id`'s casters put in (Some, it joined) or taken out (None, it left), each kept lamp reaching it drawn again.
+    pub(crate) fn change_cell(&mut self, id: usize, cell: Option<CellCasters>) {
+        let mut casters = (*self.casters).clone();
+        let bounds = casters.cells.iter().find(|c| c.0 == id).filter(|c| !c.1.is_empty()).map(|c| bounds_of(&c.1));
+        casters.cells.retain(|c| c.0 != id);
+        let mut reach = bounds.into_iter().collect::<Vec<_>>();
+        if let Some(cell) = cell {
+            reach.push(cell.bounds);
+            for (i, look) in cell.looks {
+                if casters.looks.len() <= i {
+                    casters.looks.resize(i + 1, CasterLook { texture: None, alpha: 1.0, cutoff: -1.0, uv: [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]] });
+                }
+                casters.looks[i] = look;
+            }
+            casters.cells.push((id, Arc::new(cell.casters), Arc::new(cell.meshes)));
+        }
+        let touched: Vec<usize> = (0..casters.lamps.len())
+            .filter(|&i| StillCasters::keeps(&casters.lamps, i))
+            .filter(|&i| reach.iter().any(|(low, high)| crate::world::lit_by(&casters.lamps[i], casters.range, (*low + *high) / 2.0, (*high - *low).length() / 2.0)))
+            .collect();
+        self.casters = Arc::new(casters);
+        for lamp in touched {
+            self.ready.remove(&lamp);
+            if self.gathering.contains(&lamp) {
+                self.stale.insert(lamp);
+            }
+            for slot in self.slots.iter_mut().flatten().filter(|(l, _)| *l == lamp) {
+                slot.1 = false;
+            }
+        }
     }
 
     /// Give the lamps drawing live shadows (`live`, scene indices) slots, keeping a lamp's where it already has one.
@@ -323,7 +370,9 @@ impl StillShadows {
     pub(crate) fn prefetch(&mut self, lamps: &[usize], device: &wgpu::Device, queue: &wgpu::Queue) {
         while let Ok((lamp, gathered)) = self.gathered.1.try_recv() {
             self.gathering.remove(&lamp);
-            self.ready.insert(lamp, Ready::new(device, queue, gathered));
+            if !self.stale.remove(&lamp) {
+                self.ready.insert(lamp, Ready::new(device, queue, gathered));
+            }
         }
         let held: Vec<usize> = self.slots.iter().flatten().map(|(l, _)| *l).collect();
         // Kept a while (a lamp's rank flickers as the camera moves), the farthest dropped past a few.
@@ -486,8 +535,12 @@ pub(crate) struct Gathered {
 /// `parallel`: on every core (the frame waits on it), else on the calling thread alone.
 fn gather(casters: &StillCasters, lamp: usize, parallel: bool) -> Gathered {
     let l = &casters.lamps[lamp];
-    let near: Vec<&Caster> = casters.casters.iter().filter(|c| crate::world::lit_by(l, casters.range, c.center, c.radius)).collect();
-    fn place<'a>(c: &&'a Caster, meshes: &[Arc<Vec<[f32; 5]>>]) -> (usize, std::borrow::Cow<'a, [[f32; 5]]>) {
+    let lit = |c: &&Caster| crate::world::lit_by(l, casters.range, c.center, c.radius);
+    let mut near: Vec<(&Caster, &[Arc<Vec<[f32; 5]>>])> = casters.casters.iter().filter(lit).map(|c| (c, &casters.meshes[..])).collect();
+    for (_, cell, meshes) in &casters.cells {
+        near.extend(cell.iter().filter(lit).map(|c| (c, &meshes[..])));
+    }
+    fn place<'a>(c: &'a Caster, meshes: &[Arc<Vec<[f32; 5]>>]) -> (usize, std::borrow::Cow<'a, [[f32; 5]]>) {
         match &c.corners {
             Corners::Own(corners) => (c.material, std::borrow::Cow::Borrowed(&corners[..])),
             Corners::Placed { mesh, transform } => (
@@ -505,7 +558,7 @@ fn gather(casters: &StillCasters, lamp: usize, parallel: bool) -> Gathered {
         }
     }
     let placed: Vec<(usize, std::borrow::Cow<[[f32; 5]]>)> =
-        if parallel { near.par_iter().map(|c| place(c, &casters.meshes)).collect() } else { near.iter().map(|c| place(c, &casters.meshes)).collect() };
+        if parallel { near.par_iter().map(|(c, meshes)| place(c, meshes)).collect() } else { near.iter().map(|(c, meshes)| place(c, meshes)).collect() };
     let mut by_look: Vec<Vec<[f32; 5]>> = vec![Vec::new(); casters.looks.len()];
     for (material, corners) in &placed {
         by_look[*material].extend_from_slice(corners);
@@ -517,6 +570,11 @@ fn gather(casters: &StillCasters, lamp: usize, parallel: bool) -> Gathered {
         at += part.len() as u32;
     }
     Gathered { corners: by_look.concat(), ranges }
+}
+
+/// The bounds of `casters`' spheres.
+fn bounds_of(casters: &[Caster]) -> (Vec3, Vec3) {
+    casters.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), c| (low.min(c.center - c.radius), high.max(c.center + c.radius)))
 }
 
 /// Gathered casters on the GPU.

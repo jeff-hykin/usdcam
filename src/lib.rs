@@ -85,10 +85,9 @@ impl Stage {
         if look.partition.is_some() || many() {
             let settings = look.partition.unwrap_or_default();
             match cache::cook(&path, &|_| None, "", look.textures, look.sun_strength, style, &settings) {
-                // Not by default for a baked map: a cell has no bake of its own yet, so it would be drawn lit live.
+                // A baked map's cells each bake their own light as they first join (`world::bake_cell`).
                 Ok(index) => match cache::cooked(&index.base) {
-                    Some(base) if look.partition.is_some() || !base.grade.bake => return Ok(Stage::of_cells(base, index, style)),
-                    Some(_) => {}
+                    Some(base) => return Ok(Stage::of_cells(base, index, style)),
                     None => tracing::warn!(file = %index.base.display(), "a cooked map's base could not be read: the map is read whole"),
                 },
                 Err(error) => tracing::warn!(%error, "a large map is read whole (it streams by its cells only from the cache)"),
