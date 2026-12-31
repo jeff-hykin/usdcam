@@ -439,6 +439,13 @@ pub fn gpu_available() -> bool {
     crate::gpu_bake::available()
 }
 
+static CPU_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times this process's GPU bakes failed (out of memory) and their texels were lit on the CPU instead.
+pub fn cpu_fallbacks() -> u64 {
+    CPU_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn bake(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings) -> Baked {
     bake_into(scene, still, light, settings, None)
 }
@@ -807,6 +814,7 @@ pub(crate) fn bake_some(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, li
             Some(gpu)
         }
         Some(Err(error)) => {
+            CPU_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(%error, "the bake's texels are lit on the CPU");
             None
         }
@@ -844,7 +852,10 @@ pub(crate) fn bake_some(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, li
                 .collect();
             match gpu.light(&gpu_jobs, &lamp_ids) {
                 Ok(lit) => return lit,
-                Err(error) => tracing::warn!(%error, "a batch of the bake's texels is lit on the CPU"),
+                Err(error) => {
+                    CPU_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(%error, "a batch of the bake's texels is lit on the CPU");
+                }
             }
         }
         jobs.par_iter().map(|j| texel_light(j.point, j.normal, j.face, j.texel, j.lamps, light, &reaches, settings, j.seed, &open, &sky_open, &bounced)).collect()

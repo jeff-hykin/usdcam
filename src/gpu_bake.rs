@@ -180,6 +180,11 @@ fn device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::Limits), String> {
         .clone()
 }
 
+/// Whether `USDCAM_TEST_BAKE_OOM` asks the bake to fail as out of GPU memory at `at` ("build" or "light"), for tests.
+fn out_of_memory_asked(at: &str) -> bool {
+    std::env::var("USDCAM_TEST_BAKE_OOM").is_ok_and(|v| v == at)
+}
+
 /// A buffer holding `bytes`, written through the queue (`create_buffer_init` panics out of memory; this leaves it to the scope).
 fn filled(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
     let size = (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).max(wgpu::COPY_BUFFER_ALIGNMENT);
@@ -461,6 +466,9 @@ impl GpuBaker {
         if let Some(error) = pollster::block_on(memory.pop()) {
             return Err(format!("the bake's acceleration structures: {error}"));
         }
+        if out_of_memory_asked("build") {
+            return Err("the bake's acceleration structures: out of GPU memory (USDCAM_TEST_BAKE_OOM)".into());
+        }
         Ok(GpuBaker { device, queue, pipeline, probe, layout, tlas, _blases: blases, positions, uvs, placed, materials, lamps, sky, sampler, masks, params, per_submit: settings.gpu_texels_per_submit.max(1) })
     }
 
@@ -485,6 +493,7 @@ impl GpuBaker {
         let lit = self.run_jobs(pipeline, jobs, lamp_ids);
         match pollster::block_on(memory.pop()) {
             Some(error) => Err(format!("out of GPU memory: {error}")),
+            None if out_of_memory_asked("light") => Err("out of GPU memory (USDCAM_TEST_BAKE_OOM)".into()),
             None => lit,
         }
     }
