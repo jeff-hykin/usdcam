@@ -89,6 +89,8 @@ pub struct Options {
     pub indirect_drawing: bool,
     /// Bevy's systems in parallel on its pool threads, not all on the drawing thread (`Look::parallel_systems`).
     pub parallel_systems: bool,
+    /// Screen tiles lamps are sorted into a view, and their depth slices (`Look::light_clusters`).
+    pub light_clusters: [u32; 2],
     /// How the light bake is made (`Look::bake`).
     pub bake: crate::look::Bake,
     pub style: Style,
@@ -858,6 +860,8 @@ impl Engine {
         if !options.indirect_drawing {
             camera.insert(bevy::render::view::NoIndirectDrawing);
         }
+        let [total, z_slices] = options.light_clusters;
+        camera.insert(bevy::light::cluster::ClusterConfig::FixedZ { total, z_slices, z_config: default(), dynamic_resizing: true });
         if let Some(view) = depth {
             camera.insert(crate::depth_out::DepthTarget { view, near: options.near });
         }

@@ -83,6 +83,8 @@ pub struct Look {
     pub indirect_drawing: bool,
     /// Bevy's systems in parallel on its pool threads; off (the default) runs every schedule on the drawing thread, which a busy machine delays less (README).
     pub parallel_systems: bool,
+    /// Lamps are sorted into this many screen tiles a view (`[total, depth slices]`), on the drawing thread each frame (README); Bevy's own is [4096, 24].
+    pub light_clusters: [u32; 2],
     /// Depth of field: a lens focused at a distance, what is nearer or farther blurred (None: all sharp, as a
     /// pinhole). Its distance can follow the scene frame to frame (`Camera::set_focus`).
     pub focus: Option<Focus>,
@@ -128,6 +130,7 @@ impl Default for Look {
             cell_size: 64.0,
             indirect_drawing: false,
             parallel_systems: false,
+            light_clusters: [512, 8],
             focus: None,
             reflections: Some(Reflections::default()),
             fisheye_face_scale: 0.8,
@@ -373,6 +376,7 @@ impl Look {
             cell_size: self.cell_size.max(1.0),
             indirect_drawing: self.indirect_drawing,
             parallel_systems: self.parallel_systems,
+            light_clusters: self.light_clusters.map(|n| n.max(1)),
             bake: self.bake,
             remap: None,
             focus: self.focus,
