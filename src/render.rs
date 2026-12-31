@@ -666,6 +666,34 @@ pub(crate) fn interactive_thread() {
     }
 }
 
+/// The `EnvironmentMapLight` (unfilled placeholders) Bevy 0.20's `generate_environment_map_light` would give `generated`'s entity; None where Bevy would wait or refuse.
+fn environment_placeholders(world: &mut World, generated: &GeneratedEnvironmentMapLight) -> Option<EnvironmentMapLight> {
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor, TextureViewDimension};
+    let mut images = world.resource_mut::<Assets<Image>>();
+    let size = images.get(&generated.environment_map)?.texture_descriptor.size;
+    let base = size.width;
+    if size.height != base || !base.is_power_of_two() || base > 8192 {
+        return None;
+    }
+    let mips = 32 - base.leading_zeros();
+    let cube = |width: u32| Extent3d { width, height: width, depth_or_array_layers: 6 };
+    let mut diffuse = Image::new_fill(cube(32), TextureDimension::D2, &[0; 8], TextureFormat::Rgba16Float, bevy::asset::RenderAssetUsages::all());
+    diffuse.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
+    diffuse.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..default() });
+    let mut specular = Image::new_uninit(cube(base), TextureDimension::D2, TextureFormat::Rgba16Float, bevy::asset::RenderAssetUsages::all());
+    specular.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
+    specular.texture_descriptor.mip_level_count = mips;
+    specular.data = None;
+    specular.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), mip_level_count: Some(mips), ..default() });
+    Some(EnvironmentMapLight {
+        diffuse_map: images.add(diffuse),
+        specular_map: images.add(specular),
+        intensity: generated.intensity,
+        rotation: generated.rotation,
+        affects_lightmapped_mesh_diffuse: generated.affects_lightmapped_mesh_diffuse,
+    })
+}
+
 /// The GPU device Bevy makes for a renderer drawing with `memory`'s settings.
 fn wgpu_settings(memory: &crate::look::Memory) -> WgpuSettings {
     WgpuSettings {
@@ -962,14 +990,16 @@ impl Engine {
                 ..Bloom::NATURAL
             });
         }
-        if let Some(sky) = &self.built.sky {
+        let generated = self.built.sky.as_ref().map(|sky| GeneratedEnvironmentMapLight { environment_map: sky.reflected.clone(), intensity: 1.0, ..default() });
+        if let (Some(sky), Some(generated)) = (&self.built.sky, &generated) {
             self.environment = Environment::Generating;
-            camera.insert((
-                Skybox { image: Some(sky.sky.clone()), brightness: 1.0, ..default() },
-                GeneratedEnvironmentMapLight { environment_map: sky.reflected.clone(), intensity: 1.0, ..default() },
-            ));
+            camera.insert((Skybox { image: Some(sky.sky.clone()), brightness: 1.0, ..default() }, generated.clone()));
         }
         let entity = camera.id();
+        // Bevy's placeholders for the filtered map, made without its byte-at-a-time fill of ~50 MB it then drops (~25 ms a camera).
+        if let Some(light) = generated.as_ref().and_then(|g| environment_placeholders(world, g)) {
+            world.entity_mut(entity).insert(light);
+        }
         if !self.splats.is_empty() {
             crate::gaussians::camera(world, entity, index);
         }

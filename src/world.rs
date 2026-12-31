@@ -1922,7 +1922,7 @@ pub(crate) fn build(
     let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, reaches: reaches.clone(), pages: &base_pages, kept: None };
     let mut spawned = Spawned::default();
     let mut lods = lod_groups(scene);
-    let MadeMeshes { parts, casters: part_casters, shared: made_shared } = MadeMeshes::cached(&spawn, bake_key, &digests_of);
+    let MadeMeshes { parts, casters: part_casters, shared: made_shared } = MadeMeshes::cached(&spawn, bake_key, &digests_of).bounded();
     spawned.casters.extend(part_casters);
     spawn_parts(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned, parts);
     // The base's shared meshes lit live, kept for a large map's cells to share (`Live`).
@@ -2735,6 +2735,21 @@ impl MadeMeshes {
             crate::cache::store_meshes(key, &bytes);
         }
         made
+    }
+
+    /// Each mesh's box (`Mesh::final_aabb`, Bevy's own min and max) found on every core, so `calculate_bounds` skips its one-core pass (~20 ms).
+    fn bounded(mut self) -> MadeMeshes {
+        use rayon::prelude::*;
+        fn bound(mesh: &mut Mesh) {
+            let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return };
+            let mut points = positions.iter().map(|p| bevy::math::Vec3A::from_array(*p));
+            let Some(first) = points.next() else { return };
+            let (min, max) = points.fold((first, first), |(low, high), p| (p.min(low), p.max(high)));
+            mesh.final_aabb = Some(bevy::shape::Aabb3d { min, max });
+        }
+        let shared = self.shared.par_iter_mut().flat_map_iter(|m| std::iter::once(&mut m.live).chain(m.lit.as_mut()));
+        self.parts.par_iter_mut().map(|p| &mut p.mesh).chain(shared).for_each(bound);
+        self
     }
 
     /// As bytes (`unpack` reads them), None when a mesh is not one `mesh_of` makes (it is not kept then).

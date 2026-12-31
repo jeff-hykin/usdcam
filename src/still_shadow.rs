@@ -187,13 +187,10 @@ pub(crate) const STATE_SLOTS_AT: u32 = crate::bake::SLOT_LAMPS as u32;
 
 pub(crate) fn image(world: &mut World, size: u32) -> Handle<Image> {
     let size = size.max(1);
-    let mut image = Image::new_fill(
-        bevy::render::render_resource::Extent3d { width: (size * STILL_SLOTS as u32).max(STATE_SLOTS_AT + STILL_SLOTS as u32 + 1), height: size + 1, depth_or_array_layers: 1 },
-        bevy::render::render_resource::TextureDimension::D2,
-        &half::f16::from_f64(NOTHING).to_le_bytes(),
-        bevy::render::render_resource::TextureFormat::R16Float,
-        RenderAssetUsages::RENDER_WORLD,
-    );
+    let extent = bevy::render::render_resource::Extent3d { width: (size * STILL_SLOTS as u32).max(STATE_SLOTS_AT + STILL_SLOTS as u32 + 1), height: size + 1, depth_or_array_layers: 1 };
+    // Filled as Bevy's `Image::new_fill` fills it, but by copies of whole runs, not a byte at a time (~15 ms).
+    let mut image = Image::new_uninit(extent, bevy::render::render_resource::TextureDimension::D2, bevy::render::render_resource::TextureFormat::R16Float, RenderAssetUsages::RENDER_WORLD);
+    image.data = Some(half::f16::from_f64(NOTHING).to_le_bytes().repeat((extent.width * extent.height) as usize));
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST;
     image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
     world.resource_mut::<Assets<Image>>().add(image)
