@@ -784,7 +784,9 @@ impl Engine {
         engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
         if let (Some(partition), Some((settings, _))) = (engine.partition.as_mut(), options.partition.as_ref()) {
             if settings.proxies {
-                partition.spawn_proxies(engine.apps.main.world_mut());
+                let ambient = glam::Vec3::from_array(engine.built.ambient.to_array());
+                let light = |p: glam::Vec3, n: glam::Vec3| crate::world::surface_light(scene, ambient, lamps_on, p, n);
+                partition.spawn_proxies(engine.apps.main.world_mut(), &light);
             }
         }
         // A large map's cubes reflect the cells in the world when they were drawn: not kept on disk.
@@ -1038,6 +1040,8 @@ impl Engine {
         if let (Some(pages), Some(render)) = (self.built.pages.as_mut(), self.apps.sub_apps.get(&RenderApp.intern())) {
             pages.update(world, render.world(), &self.device, &self.queue, &eyes);
         }
+        self.hold_unpaged();
+        let world = self.apps.main.world_mut();
         // Each lod group's level, from the camera nearest it (cameras far apart each see what is near them in detail).
         if !eyes.is_empty() {
             let (focal, threshold, slack) = self.lod;
@@ -1250,6 +1254,7 @@ impl Engine {
                 let _ = assets.insert(handle.id(), image);
             }
         }
+        self.hold_unpaged();
     }
 
     /// A view waiting for its cells waits for their bake's pages too (`PageStreamer::settle`); whether to draw the frame again.
@@ -1268,7 +1273,15 @@ impl Engine {
         if !waiting && !pages.busy() {
             self.settling_pages = false;
         }
+        self.hold_unpaged();
         true
+    }
+
+    /// The cells whose bake's pages are not all in the atlas held as their proxies (`partition::Partition::hold_unpaged`).
+    fn hold_unpaged(&mut self) {
+        if let Some(partition) = self.partition.as_ref() {
+            partition.hold_unpaged(self.apps.main.world_mut(), &self.built);
+        }
     }
 
     /// Draw the kept still shadows a lamp new among the live ones needs, once their picture and textures are on the

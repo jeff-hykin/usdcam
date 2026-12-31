@@ -30,6 +30,9 @@ use crate::scene::Scene;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Proxy {
     pub positions: Vec<[f32; 3]>,
+    /// Each corner's color (linear): a wall's its surface's, what faces up the color seen from above there, a floor its ground's.
+    #[serde(default)]
+    pub colors: Vec<[f32; 3]>,
     pub size: u32,
     pub rgb: Vec<u8>,
     pub low: [f32; 2],
@@ -37,7 +40,7 @@ pub struct Proxy {
 }
 
 /// Changes whenever a proxy would be made otherwise (in a cooked map's index key, `cache::index_file`).
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 
 /// A face turned at least this far up (its normal's z) is ground a proxy keeps a floor under.
 const GROUND_FACING: f32 = 0.7;
@@ -143,7 +146,9 @@ pub fn make(scene: &Scene, across: u32, texels: u32) -> Option<Proxy> {
         }
     }
     let mut kept = std::collections::HashSet::new();
-    let mut positions = Vec::new();
+    let (mut positions, mut colors) = (Vec::new(), Vec::new());
+    // The clustered triangles facing up (roofs, the ground, a wall collapsed flat), colored from above once that is drawn.
+    let mut from_above = Vec::new();
     for t in &triangles {
         let keys = t.corners.map(key);
         if keys[0] == keys[1] || keys[1] == keys[2] || keys[0] == keys[2] {
@@ -158,9 +163,16 @@ pub fn make(scene: &Scene, across: u32, texels: u32) -> Option<Proxy> {
             let (sum, n) = clusters[&k];
             (sum / n as f32).to_array()
         }));
+        let at = positions.len() - 3;
+        let [a, b, c] = [0, 1, 2].map(|k| glam::Vec3::from_array(positions[at + k]));
+        if (b - a).cross(c - a).normalize_or_zero().z.abs() >= GROUND_FACING {
+            from_above.push((at, (a + b + c) / 3.0));
+        }
+        colors.extend([t.color.to_array(); 3]);
     }
     // Its ground: a floor over each column of clusters an upward face covers, at the lowest such face there.
-    let mut floor: HashMap<(i32, i32), f32> = HashMap::new();
+    // In order (a cook of the same map gives the same proxy, byte for byte).
+    let mut floor: std::collections::BTreeMap<(i32, i32), (f32, glam::Vec3)> = std::collections::BTreeMap::new();
     for t in &triangles {
         let [a, b, c] = t.corners;
         if (b - a).cross(c - a).normalize_or_zero().z.abs() < GROUND_FACING {
@@ -169,14 +181,18 @@ pub fn make(scene: &Scene, across: u32, texels: u32) -> Option<Proxy> {
         let (tl, th) = (key(a.min(b).min(c)), key(a.max(b).max(c)));
         for x in tl.0..=th.0 {
             for y in tl.1..=th.1 {
-                let z = floor.entry((x, y)).or_insert(f32::INFINITY);
-                *z = z.min(a.z.min(b.z).min(c.z));
+                let lowest = a.z.min(b.z).min(c.z);
+                let f = floor.entry((x, y)).or_insert((f32::INFINITY, t.color));
+                if lowest < f.0 {
+                    *f = (lowest, t.color);
+                }
             }
         }
     }
-    for ((x, y), z) in floor {
+    for ((x, y), (z, color)) in floor {
         let corner = |dx: i32, dy: i32| [low.x + (x + dx) as f32 * step, low.y + (y + dy) as f32 * step, z];
         positions.extend([corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 0), corner(1, 1), corner(0, 1)]);
+        colors.extend([color.to_array(); 6]);
     }
     // The texture: each texel the color of the highest surface over its middle (from above).
     let size = texels.max(1);
@@ -214,11 +230,19 @@ pub fn make(scene: &Scene, across: u32, texels: u32) -> Option<Proxy> {
     // A texel nothing covers (seen only at a wall's foot) takes the mean of those covered.
     let covered: Vec<glam::Vec3> = color.iter().zip(&top).filter(|(_, z)| z.is_finite()).map(|(c, _)| *c).collect();
     let mean = if covered.is_empty() { triangles.iter().map(|t| t.color).sum::<glam::Vec3>() / triangles.len() as f32 } else { covered.iter().sum::<glam::Vec3>() / covered.len() as f32 };
+    for (at, middle) in from_above {
+        let texel = ((middle.truncate() - lo) / texel).floor().clamp(glam::Vec2::ZERO, glam::Vec2::splat(size as f32 - 1.0));
+        let k = (texel.y as u32 * size + texel.x as u32) as usize;
+        let seen = if top[k].is_finite() { color[k] } else { mean };
+        for c in &mut colors[at..at + 3] {
+            *c = seen.to_array();
+        }
+    }
     let rgb = color.iter().zip(&top).flat_map(|(c, z)| {
         let c = if z.is_finite() { *c } else { mean };
         c.to_array().map(|v| (linear_to_srgb(v) * 255.0).round() as u8)
     });
-    Some(Proxy { positions, size, rgb: rgb.collect(), low: lo.to_array(), high: hi.to_array() })
+    Some(Proxy { positions, colors, size, rgb: rgb.collect(), low: lo.to_array(), high: hi.to_array() })
 }
 
 #[cfg(test)]
@@ -293,42 +317,66 @@ mod tests {
             .sum();
         assert!(area >= side * side * 0.99, "the proxy covers {area} of {} square meters of street", side * side);
     }
+
+    #[test]
+    fn a_proxys_walls_keep_their_color_not_their_roofs() {
+        // A 20 m red block with a white roof on the street.
+        let mut scene = street(100.0, 2.0);
+        let mut material = scene.materials[0].clone();
+        material.color = [0.8, 0.1, 0.1];
+        let mut roof = material.clone();
+        roof.color = [1.0; 3];
+        scene.materials.extend([material, roof]);
+        let v = |x: f32, y: f32, z: f32, n: glam::Vec3| Vertex::new(glam::Vec3::new(x, y, z), n, glam::Vec2::ZERO);
+        let (lo, hi, h) = (40.0, 60.0, 30.0);
+        let mut walls = Vec::new();
+        for (a, b, n) in [((lo, lo), (hi, lo), -glam::Vec3::Y), ((hi, lo), (hi, hi), glam::Vec3::X), ((hi, hi), (lo, hi), glam::Vec3::Y), ((lo, hi), (lo, lo), -glam::Vec3::X)] {
+            walls.extend([v(a.0, a.1, 0.0, n), v(b.0, b.1, 0.0, n), v(b.0, b.1, h, n), v(a.0, a.1, 0.0, n), v(b.0, b.1, h, n), v(a.0, a.1, h, n)]);
+        }
+        let up = glam::Vec3::Z;
+        let top = vec![v(lo, lo, h, up), v(hi, lo, h, up), v(hi, hi, h, up), v(lo, lo, h, up), v(hi, hi, h, up), v(lo, hi, h, up)];
+        scene.parts.push(Part { body: None, material: 1, vertices: walls, prims: Vec::new(), lod: None });
+        scene.parts.push(Part { body: None, material: 2, vertices: top, prims: Vec::new(), lod: None });
+        let proxy = super::make(&scene, 16, 8).expect("a proxy");
+        let mut wall_colors = Vec::new();
+        for (k, t) in proxy.positions.chunks_exact(3).enumerate() {
+            let [a, b, c] = [0, 1, 2].map(|i| glam::Vec3::from_array(t[i]));
+            if (b - a).cross(c - a).normalize_or_zero().z.abs() < 0.3 {
+                wall_colors.push(proxy.colors[3 * k]);
+            }
+        }
+        assert!(!wall_colors.is_empty());
+        assert!(wall_colors.iter().all(|c| c[0] > 0.7 && c[1] < 0.2 && c[2] < 0.2), "{wall_colors:?}");
+        // Lit unlit: a corner's color is its surface's times the light it takes facing its own way.
+        let mesh = proxy.mesh(&|_, n| glam::Vec3::splat(n.z.max(0.0) + 0.1));
+        let Some(bevy::mesh::VertexAttributeValues::Float32x4(lit)) = mesh.attribute(bevy::prelude::Mesh::ATTRIBUTE_COLOR) else { panic!("colors") };
+        assert_eq!(lit.len(), proxy.positions.len());
+        assert!(lit.iter().all(|c| c[0] <= 1.1 + 1e-4));
+    }
 }
 
 impl Proxy {
-    /// Its triangles as a Bevy mesh: flat normals, and each corner's place in the texture (from above).
-    pub(crate) fn mesh(&self) -> bevy::prelude::Mesh {
+    /// Its triangles as a Bevy mesh, flat-shaded, each corner colored its surface's color times `light` there (the light a
+    /// surface facing `normal` at a point takes): drawn unlit, so no live lamp lights it twice or past its block's bake.
+    pub(crate) fn mesh(&self, light: &dyn Fn(glam::Vec3, glam::Vec3) -> glam::Vec3) -> bevy::prelude::Mesh {
         use bevy::mesh::{Indices, PrimitiveTopology};
-        let (low, high) = (glam::Vec2::from_array(self.low), glam::Vec2::from_array(self.high));
         let mut normals = Vec::with_capacity(self.positions.len());
-        for t in self.positions.chunks_exact(3) {
-            let [a, b, c] = [0, 1, 2].map(|k| glam::Vec3::from_array(t[k]));
-            let n = (b - a).cross(c - a).normalize_or(glam::Vec3::Z).to_array();
-            normals.extend([n; 3]);
+        let mut lit = Vec::with_capacity(self.positions.len());
+        for (k, t) in self.positions.chunks_exact(3).enumerate() {
+            let [a, b, c] = [0, 1, 2].map(|i| glam::Vec3::from_array(t[i]));
+            let n = (b - a).cross(c - a).normalize_or(glam::Vec3::Z);
+            normals.extend([n.to_array(); 3]);
+            for (i, p) in [a, b, c].into_iter().enumerate() {
+                let albedo = self.colors.get(3 * k + i).map_or(glam::Vec3::splat(0.5), |c| glam::Vec3::from_array(*c));
+                let color = albedo * light(p, n);
+                lit.push([color.x, color.y, color.z, 1.0]);
+            }
         }
-        let uvs: Vec<[f32; 2]> = self.positions.iter().map(|p| {
-            let uv = (glam::Vec2::new(p[0], p[1]) - low) / (high - low);
-            [uv.x, uv.y]
-        }).collect();
         let mut mesh = bevy::prelude::Mesh::new(PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
         mesh.insert_attribute(bevy::prelude::Mesh::ATTRIBUTE_POSITION, self.positions.clone());
         mesh.insert_attribute(bevy::prelude::Mesh::ATTRIBUTE_NORMAL, normals);
-        mesh.insert_attribute(bevy::prelude::Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_attribute(bevy::prelude::Mesh::ATTRIBUTE_COLOR, lit);
         mesh.insert_indices(Indices::U32((0..self.positions.len() as u32).collect()));
         mesh
-    }
-
-    /// Its texture as a Bevy image (sRGB, clamped at its edges).
-    pub(crate) fn image(&self) -> bevy::prelude::Image {
-        let rgba: Vec<u8> = self.rgb.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
-        let mut image = bevy::prelude::Image::new(
-            wgpu::Extent3d { width: self.size, height: self.size, depth_or_array_layers: 1 },
-            wgpu::TextureDimension::D2,
-            rgba,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            bevy::asset::RenderAssetUsages::RENDER_WORLD,
-        );
-        image.sampler = bevy::image::ImageSampler::linear();
-        image
     }
 }

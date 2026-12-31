@@ -144,15 +144,17 @@ impl Partition {
         Partition { index, context, states, ready: Vec::new(), queue, worker: started.is_ok(), got, settled: false, generation: 0, changed: Vec::new(), proxies: Vec::new() }
     }
 
-    /// Each cell's proxy spawned (`cache::CellInfo::proxy`), shown while the cell is not in the world.
-    pub fn spawn_proxies(&mut self, world: &mut World) {
-        let mut proxies = Vec::with_capacity(self.index.cells.len());
-        for cell in &self.index.cells {
-            proxies.push(cell.proxy.as_ref().map(|proxy| {
-                let mesh = world.resource_mut::<Assets<Mesh>>().add(proxy.mesh());
-                let image = world.resource_mut::<Assets<Image>>().add(proxy.image());
-                let material = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial { base_color_texture: Some(image), perceptual_roughness: 1.0, reflectance: 0.0, ..default() });
-                world.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::IDENTITY, Visibility::Inherited)).id()
+    /// Each cell's proxy spawned (`cache::CellInfo::proxy`), shown while the cell is not in the world: lit by `light` (the
+    /// light a surface facing a way at a point takes) into its colors and drawn unlit, one material for all.
+    pub fn spawn_proxies(&mut self, world: &mut World, light: &(dyn Fn(glam::Vec3, glam::Vec3) -> glam::Vec3 + Sync)) {
+        use rayon::prelude::*;
+        let meshes: Vec<Option<Mesh>> = self.index.cells.par_iter().map(|cell| cell.proxy.as_ref().map(|proxy| proxy.mesh(light))).collect();
+        let material = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial { unlit: true, ..default() });
+        let mut proxies = Vec::with_capacity(meshes.len());
+        for mesh in meshes {
+            proxies.push(mesh.map(|mesh| {
+                let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+                world.spawn((Mesh3d(mesh), MeshMaterial3d(material.clone()), Transform::IDENTITY, Visibility::Inherited, bevy::light::NotShadowCaster)).id()
             }));
         }
         self.proxies = proxies;
@@ -170,6 +172,21 @@ impl Partition {
     pub fn proxies_shown(&self, world: &World) -> std::collections::BTreeSet<String> {
         let shown = |e: &Option<Entity>| e.and_then(|e| world.get::<Visibility>(e)).is_some_and(|v| *v != Visibility::Hidden);
         self.proxies.iter().zip(&self.index.cells).filter(|(e, _)| shown(e)).map(|(_, c)| c.key.clone()).collect()
+    }
+
+    /// A cell in the world whose bake's pages are not all in the atlas drawn as its proxy (lit by `spawn_proxies`'s light),
+    /// itself hidden: lit live without its bake it would be brighter than it is; it shows once they are in.
+    pub fn hold_unpaged(&self, world: &mut World, built: &Built) {
+        let Some(pages) = built.pages.as_ref() else { return };
+        for (i, state) in self.states.iter().enumerate() {
+            let (State::Loaded(_), Some(root)) = (state, built.cell_root(i)) else { continue };
+            let Some(ready) = pages.ready(Some(i)) else { continue };
+            let wanted = if ready { Visibility::Inherited } else { Visibility::Hidden };
+            if world.get::<Visibility>(root).is_some_and(|v| *v != wanted) {
+                world.entity_mut(root).insert(wanted);
+                self.show_proxy(world, i, !ready);
+            }
+        }
     }
 
     /// Cell `i` made ready (waiting to join the world), or missing.
@@ -912,7 +929,7 @@ mod tests {
     #[test]
     fn a_cell_not_in_the_world_draws_its_ground_as_its_proxy() {
         private_cache();
-        // Each cell on a green ground of 20 cm quads, far finer than its proxy's clusters.
+        // Cell 3,3 on a green ground of 10 cm quads; clustered, its edge's band (half a cluster) would be lost.
         let dir = std::env::temp_dir().join(format!("usdcam-partition-ground-{}", std::process::id()));
         let fixture = std::path::Path::new(WORLD).parent().unwrap();
         std::fs::create_dir_all(dir.join("cells")).unwrap();
@@ -922,7 +939,11 @@ mod tests {
             let name = entry.file_name().to_string_lossy().into_owned();
             let mut at = name.trim_end_matches(".usda").split('_').skip(1).map(|n| n.parse::<f32>().unwrap() * 10.0);
             let (x0, y0) = (at.next().unwrap(), at.next().unwrap());
-            let (n, tile) = (50, 0.2f32);
+            if name != "c_3_3.usda" {
+                std::fs::copy(entry.path(), dir.join("cells").join(&name)).unwrap();
+                continue;
+            }
+            let (n, tile) = (100, 0.1f32);
             let mut points = Vec::new();
             for i in 0..n {
                 for j in 0..n {
@@ -938,17 +959,28 @@ mod tests {
             std::fs::write(dir.join("cells").join(&name), format!("{}{ground}}}\n", &text[..end])).unwrap();
         }
         let world = dir.join("world.usda").to_string_lossy().into_owned();
-        // Off the grid, a range too short for any cell to join, looking at cell 3,3's ground beside its box.
+        // Off the grid, a range too short for any cell to join, looking at cell 3,3's ground 40 cm in from its edge.
         let mut look = streamed(1.0, 1.25, 16.0);
-        // Proxies of 2 clusters a side (5 m): 25 times the ground's quads, as the city's are 50 times its street's.
-        look.partition.as_mut().unwrap().proxy_across = 2;
+        // Proxies of 4 clusters a side (2.5 m, 25 times the ground's quads; the city's are 50 times its street's).
+        look.partition.as_mut().unwrap().proxy_across = 4;
         let stage = Stage::open(&world, &look, &Default::default()).unwrap();
         let mut camera = Camera::new(&stage, Lens::from_fovy(33, 33, 10.0), look).unwrap();
-        let image = camera.render(&Pose::look_at([-20.0, 38.0, 30.0], [32.0, 38.0, 0.0], [0.0, 0.0, 1.0])).unwrap();
+        let image = camera.render(&Pose::look_at([-20.0, 33.0, 30.0], [30.4, 33.0, 0.0], [0.0, 0.0, 1.0])).unwrap();
         assert!(loaded(&camera).is_empty());
-        let i = ((image.height / 2 * image.width + image.width / 2) * 3) as usize;
-        let [r, g, b] = [0, 1, 2].map(|k| i32::from(image.data[i + k]));
+        let middle = |image: &crate::Rgb| {
+            let i = ((image.height / 2 * image.width + image.width / 2) * 3) as usize;
+            [0, 1, 2].map(|k| i32::from(image.data[i + k]))
+        };
+        let [r, g, b] = middle(&image);
         assert!(g > r + 20 && g > b + 20, "cell 3,3's ground drawn by its proxy is green: {r} {g} {b}");
+        // And about as its cell draws it once in the world (a range that takes in every cell), no brighter.
+        let mut near = streamed(200.0, 1.25, 16.0);
+        near.partition.as_mut().unwrap().proxy_across = 4;
+        let mut joined = Camera::new(&stage, Lens::from_fovy(33, 33, 10.0), near).unwrap();
+        let real = middle(&joined.render(&Pose::look_at([-20.0, 33.0, 30.0], [30.4, 33.0, 0.0], [0.0, 0.0, 1.0])).unwrap());
+        assert_eq!(loaded(&joined).len(), 16);
+        eprintln!("cell 3,3's ground as its proxy {:?}, as itself {real:?}", [r, g, b]);
+        assert!([r, g, b].iter().zip(&real).all(|(p, q)| (p - q).abs() <= 24), "proxy {:?} vs its cell {real:?}", [r, g, b]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

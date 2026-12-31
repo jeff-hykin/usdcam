@@ -141,6 +141,26 @@ pub(crate) fn lamp_shaping(off_axis: f32, cone: f32, softness: f32) -> f32 {
 /// The light at `p` in usdcam's units (what a white surface facing each light shows), as the meshes' lights give it
 /// without shadows: `ambient`, the sun, and when `lamps_on` each lamp's intensity over distance squared, shaped as
 /// its point light's mask and faded out at its range as Bevy fades a point light.
+/// The light a surface facing `n` at `p` takes (usdcam's units): the ambient, the sun's and each lamp's by their cosine there,
+/// no shadows (what a block's stand-in is drawn with, `hlod::Proxy::mesh`).
+pub(crate) fn surface_light(scene: &Scene, ambient: glam::Vec3, lamps_on: bool, p: glam::Vec3, n: glam::Vec3) -> glam::Vec3 {
+    let mut light = ambient + scene.sun.as_ref().map_or(glam::Vec3::ZERO, |s| s.irradiance * n.dot(-s.direction.normalize_or(glam::Vec3::NEG_Z)).max(0.0));
+    for l in scene.lamps.iter().filter(|_| lamps_on) {
+        let peak = l.intensity.max_element();
+        let reach2 = lamp_reach(peak).powi(2);
+        let to = p - l.position;
+        let d2 = to.length_squared().max(1e-4);
+        if peak <= 0.0 || d2 >= reach2 {
+            continue;
+        }
+        let toward = -to / d2.sqrt();
+        let shaping = if l.omni { 1.0 } else { lamp_shaping(-toward.dot(l.axis.normalize_or(glam::Vec3::NEG_Z)), l.cone, l.softness) };
+        let window = (1.0 - (d2 / reach2).powi(2)).clamp(0.0, 1.0).powi(2);
+        light += l.intensity * shaping * window * n.dot(toward).max(0.0) / d2;
+    }
+    light
+}
+
 pub(crate) fn light_at(scene: &Scene, ambient: glam::Vec3, lamps_on: bool, p: glam::Vec3) -> glam::Vec3 {
     let mut light = ambient + scene.sun.as_ref().map_or(glam::Vec3::ZERO, |s| s.irradiance);
     for l in scene.lamps.iter().filter(|_| lamps_on) {
@@ -2411,6 +2431,11 @@ impl Built {
         }
         live.cells.insert(id, LiveCell { root, entities: spawned.entities, materials: used, shared: shared_keys, lods: slots, grid });
         staged
+    }
+
+    /// Cell `id`'s root entity (all its entities its children), while it is in the world.
+    pub fn cell_root(&self, id: usize) -> Option<Entity> {
+        self.live.cells.get(&id).map(|c| c.root)
     }
 
     /// Takes cell `id` out of the world: its entities, its lod groups, and the materials, textures and shared meshes

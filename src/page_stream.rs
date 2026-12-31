@@ -319,6 +319,12 @@ impl PageStreamer {
         }
     }
 
+    /// Whether every page `owner` brought is in a slot; None when it brought none.
+    pub fn ready(&self, owner: Option<usize>) -> Option<bool> {
+        let (_, numbers) = self.files.get(&owner).filter(|(_, n)| !n.is_empty())?;
+        Some(numbers.iter().all(|n| self.page_slot.contains_key(n)))
+    }
+
     /// The numbers of the pages `owner` brought, in order.
     pub fn numbers(&self, owner: Option<usize>) -> Vec<usize> {
         self.files.get(&owner).map_or_else(Vec::new, |(_, numbers)| numbers.clone())
