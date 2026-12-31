@@ -323,7 +323,7 @@ pub(crate) fn evict(dir: &Path, keep: &Path) {
     };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages" || x == "cube" || x == "index" || x == "ready" || x == "meshes" || x == "remap"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "scene" || x == "bake" || x == "pages" || x == "cube" || x == "index" || x == "ready" || x == "meshes" || x == "remap" || x == "bakekey"))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))
@@ -889,6 +889,24 @@ impl<'a> Unpack<'a> {
     pub(crate) fn slot(&mut self) -> Option<crate::bake::Slot> {
         Some(crate::bake::Slot { page: self.u32()?, rect: [self.f32()?, self.f32()?, self.f32()?, self.f32()?], scale_exponent: self.u8()? as i8 })
     }
+}
+
+const BAKE_KEY_MAGIC: &[u8; 8] = b"USDBKK01";
+
+fn bake_key_file(quick: u64) -> Option<PathBuf> {
+    Some(directory()?.join(format!("{quick:016x}.bakekey")))
+}
+
+/// The bake key (`bake::key`) found for a bake's `quick` key (`bake::quick_key`), when one was kept.
+pub(crate) fn bake_key(quick: u64) -> Option<u64> {
+    let bytes = std::fs::read(bake_key_file(quick)?).ok()?;
+    (bytes.len() == 24 && &bytes[..8] == BAKE_KEY_MAGIC && bytes[8..16] == quick.to_le_bytes()).then(|| u64::from_le_bytes(bytes[16..24].try_into().unwrap_or_default()))
+}
+
+/// Keeps `key` as the bake key of `quick` (`bake_key` reads it).
+pub(crate) fn store_bake_key(quick: u64, key: u64) {
+    let Some(file) = bake_key_file(quick) else { return };
+    store_file(&file, &[&BAKE_KEY_MAGIC[..], &quick.to_le_bytes(), &key.to_le_bytes()].concat());
 }
 
 const MESHES_MAGIC: &[u8; 8] = b"USDMSH01";

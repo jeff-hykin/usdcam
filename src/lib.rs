@@ -78,6 +78,8 @@ impl Stage {
     /// Compose and read the stage at `path` (its sublayers, references, payloads and variants; a 3DGS .ply is a stage of its splats alone), as `look` (textures, sun strength) and `style` draw it; from the cache (see `cache`) when no layer changed since.
     pub fn open(path: impl AsRef<Path>, look: &Look, style: &Style) -> Result<Stage, String> {
         let path = path.as_ref().to_string_lossy().into_owned();
+        // The GPU device its first camera will draw with made meanwhile (`render::start_gpu`).
+        render::start_gpu(&look.memory);
         if [".ply", ".splat"].iter().any(|e| path.to_ascii_lowercase().ends_with(e)) {
             return Ok(Stage { scene: Scene::of_splats(&path)?, style: style.clone(), partition: None });
         }

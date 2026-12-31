@@ -219,51 +219,105 @@ impl Baked {
 /// What a bake is made from, hashed: every still triangle and where it is, the lamps, the sky's radiance over a
 /// fixed set of directions, the settings, and this module's version. Equal keys, equal bakes.
 pub fn key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings) -> u64 {
+    hash_inputs(scene, still, light, settings, &mut |h, geometry| {
+        let vertices = match geometry {
+            Geometry::Mesh(i) => &scene.meshes[i].vertices,
+            Geometry::Part(i) => &scene.parts[i].vertices,
+        };
+        std::hash::Hasher::write(h, bytemuck::cast_slice(vertices));
+    })
+}
+
+/// Each mesh's and part's vertices hashed on its own, on every core: what `quick_key` and `world::meshes_key` hash in their place.
+pub(crate) struct Digests {
+    pub meshes: Vec<u64>,
+    pub parts: Vec<u64>,
+}
+
+impl Digests {
+    pub(crate) fn of(scene: &Scene) -> Digests {
+        use rayon::prelude::*;
+        use std::hash::Hasher;
+        let hash = |vertices: &[Vertex]| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            h.write(bytemuck::cast_slice(vertices));
+            h.finish()
+        };
+        Digests { meshes: scene.meshes.par_iter().map(|m| hash(&m.vertices)).collect(), parts: scene.parts.par_iter().map(|p| hash(&p.vertices)).collect() }
+    }
+}
+
+/// Changes whenever `quick_key` would hash its inputs otherwise.
+const QUICK_VERSION: u64 = 1;
+
+/// `key`'s inputs with each mesh's and part's vertices as its digest (`Digests`), ~1 ms against `key`'s ~40 ms; the cache keeps the key each found (`cache::bake_key`).
+pub(crate) fn quick_key(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings, digests: &Digests) -> u64 {
+    use std::hash::Hasher;
+    let inputs = hash_inputs(scene, still, light, settings, &mut |h, geometry| {
+        let digest = match geometry {
+            Geometry::Mesh(i) => digests.meshes[i],
+            Geometry::Part(i) => digests.parts[i],
+        };
+        h.write(&digest.to_le_bytes());
+    });
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(&QUICK_VERSION.to_le_bytes());
+    h.write(&inputs.to_le_bytes());
+    h.finish()
+}
+
+/// A scene's mesh or part, by index.
+enum Geometry {
+    Mesh(usize),
+    Part(usize),
+}
+
+/// `key`'s hash, each mesh's and part's vertices written by `vertices`.
+fn hash_inputs(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, light: &Light, settings: &Settings, vertices: &mut dyn FnMut(&mut std::collections::hash_map::DefaultHasher, Geometry)) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     VERSION.hash(&mut h);
-    let mut bytes = |b: &[u8]| h.write(b);
-    for m in &scene.meshes {
-        bytes(bytemuck::cast_slice(&m.vertices));
+    for i in 0..scene.meshes.len() {
+        vertices(&mut h, Geometry::Mesh(i));
     }
     // Moving bodies are left out of the bake, so where they stand (a robot's start pose) must not change its key.
     for p in &scene.placements {
         let still = still(p.body);
-        bytes(&[u8::from(still)]);
+        h.write(&[u8::from(still)]);
         if still {
-            bytes(bytemuck::cast_slice(&p.transform.to_cols_array()));
-            bytes(&(p.mesh as u64).to_le_bytes());
-            bytes(&p.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
+            h.write(bytemuck::cast_slice(&p.transform.to_cols_array()));
+            h.write(&(p.mesh as u64).to_le_bytes());
+            h.write(&p.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
         }
     }
-    for part in &scene.parts {
+    for (i, part) in scene.parts.iter().enumerate() {
         let still = still(part.body);
-        bytes(&[u8::from(still)]);
+        h.write(&[u8::from(still)]);
         if still {
-            bytes(&part.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
-            bytes(bytemuck::cast_slice(&part.vertices));
+            h.write(&part.lod.map_or([u8::MAX; 5], |(g, l)| { let g = g.to_le_bytes(); [g[0], g[1], g[2], g[3], l] }));
+            vertices(&mut h, Geometry::Part(i));
         }
     }
     if let Some((way, irradiance)) = light.moon {
         // The moon's bake has its own version (3: a texel's share of it, its bounce, its picture), so a change to it leaves lamp-only bakes be.
-        bytes(&3u32.to_le_bytes());
-        bytes(bytemuck::cast_slice(&[way.to_array(), irradiance.to_array()]));
+        h.write(&3u32.to_le_bytes());
+        h.write(bytemuck::cast_slice(&[way.to_array(), irradiance.to_array()]));
     }
     for l in light.lamps {
-        bytes(bytemuck::cast_slice(&[l.position.to_array(), l.axis.to_array(), l.intensity.to_array()]));
-        bytes(bytemuck::cast_slice(&[l.cone, l.softness, f32::from(u8::from(l.omni))]));
+        h.write(bytemuck::cast_slice(&[l.position.to_array(), l.axis.to_array(), l.intensity.to_array()]));
+        h.write(bytemuck::cast_slice(&[l.cone, l.softness, f32::from(u8::from(l.omni))]));
     }
     // The sky as the bake sees it: its radiance over a fixed spiral of directions.
     for k in 0..512 {
         let z = 1.0 - (k as f32 + 0.5) / 256.0;
         let phi = k as f32 * 2.399_963;
         let r = (1.0 - z * z).max(0.0).sqrt();
-        bytes(bytemuck::cast_slice(&(light.sky)(Vec3::new(r * phi.cos(), r * phi.sin(), z)).to_array()));
+        h.write(bytemuck::cast_slice(&(light.sky)(Vec3::new(r * phi.cos(), r * phi.sin(), z)).to_array()));
     }
-    bytes(&serde_json::to_vec(settings).unwrap_or_default());
+    h.write(&serde_json::to_vec(settings).unwrap_or_default());
     // Streamed pages' own layout version: a change to how they are packed leaves the other bakes be.
     if settings.stream_pages {
-        bytes(&STREAMED_VERSION.to_le_bytes());
+        h.write(&STREAMED_VERSION.to_le_bytes());
     }
     h.finish()
 }
@@ -1474,4 +1528,49 @@ fn albedos(scene: &Scene) -> Vec<Vec3> {
             (Vec3::from(m.color) * texture).min(Vec3::ONE)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{Mesh, Part, Placement};
+
+    #[test]
+    fn a_quick_key_changes_as_the_key_does() {
+        let tri = |z: f32| vec![Vertex::new(Vec3::ZERO, Vec3::Z, glam::Vec2::ZERO), Vertex::new(Vec3::X, Vec3::Z, glam::Vec2::ZERO), Vertex::new(Vec3::new(0.0, 1.0, z), Vec3::Z, glam::Vec2::ZERO)];
+        let mut scene = Scene {
+            shadowless: Default::default(),
+            materials: Vec::new(),
+            parts: vec![Part { body: None, material: 0, vertices: tri(0.0), prims: Vec::new(), lod: None }],
+            meshes: vec![Mesh { vertices: tri(0.0), low: Vec3::ZERO, high: Vec3::ONE }],
+            placements: vec![Placement { mesh: 0, material: 0, body: Some(3), transform: glam::Mat4::IDENTITY, lod: None, prim: String::new() }],
+            lods: Vec::new(),
+            sun: None,
+            dome: None,
+            lamps: Vec::new(),
+            tone_map: None,
+            scene_lamps: None,
+            grade: Default::default(),
+            bounds: (Vec3::splat(-1.0), Vec3::splat(1.0)),
+            splats: Vec::new(),
+            semantics: Default::default(),
+        };
+        let sky = |_: Vec3| Vec3::ONE;
+        let light = Light { lamps: &[], sky: &sky, moon: None };
+        let settings = Settings::default();
+        let still = |body: Option<usize>| body.is_none();
+        let quick = |scene: &Scene| quick_key(scene, &still, &light, &settings, &Digests::of(scene));
+        let before = quick(&scene);
+        assert_eq!(before, quick(&scene));
+        assert_ne!(before, key(&scene, &still, &light, &settings), "a quick key is not a key");
+        // A moving body's placement leaves both be.
+        scene.placements[0].transform = glam::Mat4::from_translation(Vec3::X);
+        assert_eq!(before, quick(&scene));
+        // A still part's and a mesh's vertices change both.
+        scene.parts[0].vertices = tri(0.5);
+        let moved = quick(&scene);
+        assert_ne!(before, moved);
+        scene.meshes[0].vertices = tri(0.5);
+        assert_ne!(moved, quick(&scene));
+    }
 }

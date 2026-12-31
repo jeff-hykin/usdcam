@@ -43,7 +43,7 @@ use bevy::{
         render_asset::RenderAssets,
         render_resource::{CachedPipelineState, PipelineCache},
         renderer::{RenderAdapterInfo, RenderDevice, RenderQueue},
-        settings::WgpuSettings,
+        settings::{RenderResources, WgpuSettings},
         texture::{GpuImage, ManualTextureView, ManualTextureViews},
         RenderApp, RenderPlugin,
     },
@@ -666,31 +666,77 @@ pub(crate) fn interactive_thread() {
     }
 }
 
-fn headless(memory: &crate::look::Memory, parallel_systems: bool) -> Result<SubApps, String> {
+/// The GPU device Bevy makes for a renderer drawing with `memory`'s settings.
+fn wgpu_settings(memory: &crate::look::Memory) -> WgpuSettings {
+    WgpuSettings {
+        backends: Some(wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)),
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        // USDCAM_GPU_TIMING: each render pass's GPU time (timestamp queries, Vulkan and DX12).
+        features: if std::env::var_os("USDCAM_GPU_TIMING").is_some() {
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+        } else {
+            wgpu::Features::empty()
+        },
+        // Small blocks (`look::Memory::gpu_block_min_megabytes`, 8-64 MB by default, wgpu's own 128-256): a block
+        // goes back only once all in it is freed, so streamed meshes and textures free memory (CudaLaptop:
+        // 1.88 vs 2.02 GB, fps the same).
+        memory_hints: wgpu::MemoryHints::Manual {
+            suballocated_device_memory_block_size: crate::look::Memory::bytes(memory.gpu_block_min_megabytes) as u64..crate::look::Memory::bytes(memory.gpu_block_max_megabytes) as u64,
+        },
+        ..default()
+    }
+}
+
+/// A GPU device being made on a thread (`start_gpu`) and what it is made with (`gpu_made_with`), for the next renderer made with the same.
+static EARLY_GPU: Mutex<Option<(String, std::thread::JoinHandle<RenderResources>)>> = Mutex::new(None);
+
+/// What of `settings` a device is made with (`wgpu_settings` sets no more).
+fn gpu_made_with(settings: &WgpuSettings) -> String {
+    format!("{:?} {:?} {:?} {:?}", settings.backends, settings.power_preference, settings.features, settings.memory_hints)
+}
+
+/// Start making the GPU device for `memory`'s settings on a thread while the stage is read (~0.03 s on a Mac, ~0.25 s with NVIDIA); nothing if one is already.
+pub(crate) fn start_gpu(memory: &crate::look::Memory) {
+    let mut early = EARLY_GPU.lock().unwrap_or_else(|p| p.into_inner());
+    if early.is_some() {
+        return;
+    }
+    let settings = wgpu_settings(memory);
+    let Some(backends) = settings.backends else { return };
+    let made = std::thread::Builder::new().name("usdcam gpu".into()).spawn({
+        let settings = settings.clone();
+        move || {
+            let _made_or_destroyed = GPU_LIFETIME.lock().unwrap_or_else(|p| p.into_inner());
+            bevy::tasks::block_on(bevy::render::renderer::initialize_renderer(backends, None, &settings))
+        }
+    });
+    if let Ok(thread) = made {
+        *early = Some((gpu_made_with(&settings), thread));
+    }
+}
+
+/// The device `start_gpu` made with `settings`, when it did (and did not fail).
+fn early_gpu(settings: &WgpuSettings) -> Option<RenderResources> {
+    let mut early = EARLY_GPU.lock().unwrap_or_else(|p| p.into_inner());
+    if early.as_ref().is_none_or(|(made_with, _)| *made_with != gpu_made_with(settings)) {
+        return None;
+    }
+    let (_, thread) = early.take()?;
+    drop(early);
+    thread.join().ok()
+}
+
+fn headless(memory: &crate::look::Memory, parallel_systems: bool, early: Option<RenderResources>) -> Result<SubApps, String> {
     let mut app = App::new();
-    let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
+    let settings = wgpu_settings(memory);
     app.add_plugins(
         DefaultPlugins
             .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
             .set(RenderPlugin {
-                render_creation: WgpuSettings {
-                    backends: Some(backends),
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    // USDCAM_GPU_TIMING: each render pass's GPU time (timestamp queries, Vulkan and DX12).
-                    features: if std::env::var_os("USDCAM_GPU_TIMING").is_some() {
-                        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
-                    } else {
-                        wgpu::Features::empty()
-                    },
-                    // Small blocks (`look::Memory::gpu_block_min_megabytes`, 8-64 MB by default, wgpu's own 128-256): a block
-                    // goes back only once all in it is freed, so streamed meshes and textures free memory (CudaLaptop:
-                    // 1.88 vs 2.02 GB, fps the same).
-                    memory_hints: wgpu::MemoryHints::Manual {
-                        suballocated_device_memory_block_size: crate::look::Memory::bytes(memory.gpu_block_min_megabytes) as u64..crate::look::Memory::bytes(memory.gpu_block_max_megabytes) as u64,
-                    },
-                    ..default()
-                }
-                .into(),
+                render_creation: match early {
+                    Some(resources) => resources.into(),
+                    None => settings.into(),
+                },
                 synchronous_pipeline_compilation: true,
                 ..default()
             })
@@ -748,9 +794,11 @@ impl Engine {
     fn new(scene: &Scene, moving: &BTreeSet<usize>, hidden: &BTreeSet<usize>, options: &Options) -> Result<Engine, String> {
         // The thread that makes the engine is the one that draws with it.
         interactive_thread();
+        // Waited for before the lock: its thread holds it while it makes the device.
+        let early = early_gpu(&wgpu_settings(&options.memory));
         let mut apps = {
             let _made_or_destroyed = GPU_LIFETIME.lock().unwrap_or_else(|p| p.into_inner());
-            headless(&options.memory, options.parallel_systems)?
+            headless(&options.memory, options.parallel_systems, early)?
         };
         let render = apps.sub_apps.get(&RenderApp.intern()).ok_or("no render app")?.world();
         let device = render.resource::<RenderDevice>().wgpu_device().clone();

@@ -1644,7 +1644,8 @@ pub(crate) fn build(
     hidden: &BTreeSet<usize>,
     options: &Options,
 ) -> Built {
-    let (wanted, decoded) = decode_textures(&scene.materials);
+    // The meshes' and parts' digests (`bake::Digests`, for the cache's bake and mesh keys) made while the textures decode.
+    let ((wanted, decoded), early_digests) = rayon::join(|| decode_textures(&scene.materials), || crate::cache::directory().map(|_| crate::bake::Digests::of(scene)));
     // Handed to Bevy a batch at a time before the first frame (`render::Engine::stage`), not all at once: each goes up
     // from a staging copy as large as itself.
     // Streamed (`stream`), a texture goes up at its coarsest level and the first frame reads the levels it sees.
@@ -1723,6 +1724,12 @@ pub(crate) fn build(
     };
     // The dome's texture, opened once for the bake and the sky (~0.1 s each).
     let sky_texture = crate::sky::SkyTexture::open(scene).map(std::sync::Arc::new);
+    // Each mesh's and part's vertices hashed once, on every core, for the bake's key and the meshes' (`bake::Digests`).
+    let digests: std::cell::OnceCell<crate::bake::Digests> = std::cell::OnceCell::new();
+    if let Some(made) = early_digests {
+        let _ = digests.set(made);
+    }
+    let digests_of = || digests.get_or_init(|| crate::bake::Digests::of(scene));
     let mut baked: Option<crate::bake::Baked> = (options.grade.bake && !headlight_on).then(|| {
         let started = std::time::Instant::now();
         let sky = bake_sky(sky_texture.clone(), scene, options);
@@ -1736,7 +1743,18 @@ pub(crate) fn build(
         // moonShadows 3: the moon's light and still geometry's shadow of it baked too, in a slot where it is the brightest.
         let moon = scene.sun.as_ref().filter(|s| s.shadows && options.grade.night.moon_shadows == 3).map(|s| (s.direction.normalize_or(glam::Vec3::NEG_Z), s.irradiance));
         let light = crate::bake::Light { lamps, sky: &*sky, moon };
-        let key = crate::bake::key(scene, &still, &light, &settings);
+        // Found by its quick key when an earlier start found it (`bake::quick_key`), not by hashing every vertex.
+        let key = match crate::cache::directory() {
+            Some(_) => {
+                let quick = crate::bake::quick_key(scene, &still, &light, &settings, digests_of());
+                crate::cache::bake_key(quick).unwrap_or_else(|| {
+                    let key = crate::bake::key(scene, &still, &light, &settings);
+                    crate::cache::store_bake_key(quick, key);
+                    key
+                })
+            }
+            None => crate::bake::key(scene, &still, &light, &settings),
+        };
         bake_key = Some(key);
         if options.partition.is_some() {
             cell_bake = Some(CellBake { settings, lamps: lamps.to_vec(), sky: sky.clone(), moon, base: key });
@@ -1879,7 +1897,7 @@ pub(crate) fn build(
     let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, reaches: reaches.clone(), pages: &base_pages, kept: None };
     let mut spawned = Spawned::default();
     let mut lods = lod_groups(scene);
-    let MadeMeshes { parts, casters: part_casters, shared: made_shared } = MadeMeshes::cached(&spawn, bake_key);
+    let MadeMeshes { parts, casters: part_casters, shared: made_shared } = MadeMeshes::cached(&spawn, bake_key, &digests_of);
     spawned.casters.extend(part_casters);
     spawn_parts(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned, parts);
     // The base's shared meshes lit live, kept for a large map's cells to share (`Live`).
@@ -2682,8 +2700,8 @@ impl MadeMeshes {
     }
 
     /// From the cache under what they are made of (`meshes_key`), else made and kept there.
-    fn cached(spawn: &Spawn, bake_key: Option<u64>) -> MadeMeshes {
-        let Some(key) = crate::cache::directory().map(|_| meshes_key(spawn, bake_key)) else { return MadeMeshes::make(spawn) };
+    fn cached<'d>(spawn: &Spawn, bake_key: Option<u64>, digests: &dyn Fn() -> &'d crate::bake::Digests) -> MadeMeshes {
+        let Some(key) = crate::cache::directory().map(|_| meshes_key(spawn, bake_key, digests())) else { return MadeMeshes::make(spawn) };
         if let Some(made) = crate::cache::meshes(key).and_then(|map| MadeMeshes::unpack(&map[16..])) {
             return made;
         }
@@ -2867,18 +2885,11 @@ fn unpack_mesh(bytes: &[u8]) -> Option<Mesh> {
 /// What `MadeMeshes` are made of, hashed: the scene's parts and shared meshes (each's vertices on its own thread),
 /// which materials they draw and how, what casts no shadow, which bodies move or are hidden, and the bake's layout (by
 /// its key).
-fn meshes_key(spawn: &Spawn, bake_key: Option<u64>) -> u64 {
-    use rayon::prelude::*;
+fn meshes_key(spawn: &Spawn, bake_key: Option<u64>, digests: &crate::bake::Digests) -> u64 {
     use std::hash::Hasher;
     let scene = spawn.scene;
-    let hash = |bytes: &[u8]| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        h.write(bytes);
-        h.finish()
-    };
-    // Each part's and mesh's vertices on its own thread, joined in order.
-    let parts: Vec<u64> = scene.parts.par_iter().map(|p| hash(bytemuck::cast_slice(&p.vertices))).collect();
-    let meshes: Vec<u64> = scene.meshes.par_iter().map(|m| hash(bytemuck::cast_slice(&m.vertices))).collect();
+    // Each part's and mesh's vertices hashed on its own (`bake::Digests`).
+    let (parts, meshes) = (digests.parts.iter().copied(), digests.meshes.iter().copied());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let n = |h: &mut std::collections::hash_map::DefaultHasher, v: u64| h.write(&v.to_le_bytes());
     let text = |h: &mut std::collections::hash_map::DefaultHasher, t: &str| {
