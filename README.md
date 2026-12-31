@@ -67,6 +67,23 @@ For a video encoder, `Camera::with_format(.., Format::Nv12)` (or `Format::I420`)
 
 Geometry that repeats (a library model placed many times) is stored once and drawn instanced. A prim with a `lod` variant set has every variant read (each from its model, once), and each view draws the variant its size on screen calls for: the stage's selected variant up close, a coarser one each time it shrinks by half below `Look::lod_pixels` (60), with hysteresis so it does not flicker. A coarser variant is drawn with its model's own materials (a primvar reader in them still reads the placement's primvars, such as a car's `primvars:body_color`), unless the stage binds the selected variant to materials outside the prim; then it is drawn all in the one covering most of the selected variant. On the city-block scene that is 2.9M distinct triangles placed 142,825 times; one 1080p camera through a distorted lens draws at about 115 fps and two at about 59 fps each on an M5 Max.
 
+## Drawing at a time: interpolation
+
+A simulator publishes at its own rate; a camera draws at another. Push each moving thing's timestamped state into a `Timeline` whenever the simulator publishes (pose, linear and angular velocity in world axes, accelerations if you have them), then draw at any time `now`; each body and camera is carried to `now` by an `Interpolator` you pick, and its `Motion` there (pose, velocity, acceleration as drawn) stays readable afterwards, for effects such as motion blur.
+
+```rust
+use usdcam::{Kind, Predict, Prediction, Predictor, State, Timeline};
+
+let mut timeline = Timeline::default(); // linear, lead at most 0.1 s, a new state blended in over 1.2 steps
+timeline.set_kind(Kind::Camera, Predictor::new(Prediction { predict: Predict::Hermite, ..Default::default() }));
+timeline.update_bodies(sim_time, bodies.iter().map(|b| (b.index, State::moving(b.position, b.rotation, b.velocity, b.angular_velocity))));
+timeline.update_camera(sim_time, 0, State::moving(eye, optical_rotation, eye_velocity, eye_angular_velocity));
+let ready = renderer.render_into_at(&mut timeline, 0, now, &mut rgb)?; // Camera, Rig: render_at / render_into_at
+let blur = timeline.motion(Kind::Body, 3).map(|m| m.velocity);
+```
+
+Body ids are the body indices `Renderer` poses (the `HashMap<usize, Mat4>` its pose-based calls take); camera ids are yours (a `Rig`'s camera i is id i). The built-in `Predictor` holds (`Off`), or carries a state forward `Linear`ly, `Quadratic`ally or along the `Hermite` cubic through the last two states, for at most `predict_max_s`, optionally damped (a carried dt becomes τ(1 − e^{−dt/τ})); when a new state disagrees with where the states before would draw a thing now, the difference is blended away over `catch_up` times the simulator's mean step (measured over the last 2 s). Any `FnMut(id, kind, &History, now) -> Motion` is an interpolator too, set for everything, per kind or per id. The pose-based calls are unchanged.
+
 ## GPU memory and streaming
 
 Every memory limit is a field of `Look::memory` (`usdcam::Memory`; sizes in megabytes), set in code or as `--look '{"memory": {"stream_distance": 80}}'`. They belong to the machine and the run, not the stage. The first camera on a stage sets them; cameras made from it with `another` share its GPU.

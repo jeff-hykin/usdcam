@@ -31,6 +31,7 @@ pub mod ao;
 pub mod bake;
 pub mod cache;
 pub mod gaussians;
+pub mod interp;
 pub mod lens;
 pub mod look;
 pub mod lut;
@@ -52,6 +53,7 @@ mod still_shadow;
 pub mod splat;
 mod world;
 
+pub use interp::{Interpolator, Kind, Motion, Predict, Prediction, Predictor, State, Timeline};
 pub use lens::{DistortionModel, Lens, Pinhole};
 pub use look::{Bake, Headlight, Look, Memory, Partition, ToneMap};
 pub use lut::Agx;
@@ -466,6 +468,20 @@ impl<'s> Camera<'s> {
         self.renderer.flush_into(rgb)
     }
 
+    /// `render` at `now`: every id in `timeline` interpolated to it, seen from camera `id`.
+    pub fn render_at(&mut self, timeline: &mut Timeline, id: usize, now: f64) -> Result<Rgb, String> {
+        let (views, bodies) = timeline.views_at(&[id], now)?;
+        self.poses = bodies;
+        self.render(&views[0])
+    }
+
+    /// `render_into` at `now`: every id in `timeline` interpolated to it, seen from camera `id`.
+    pub fn render_into_at(&mut self, timeline: &mut Timeline, id: usize, now: f64, rgb: &mut Vec<u8>) -> Result<bool, String> {
+        let (views, bodies) = timeline.views_at(&[id], now)?;
+        self.poses = bodies;
+        self.render_into(&views[0], rgb)
+    }
+
     /// Depth of field's focus moved to `meters` from the next frame, as a lens focusing (`Look::focus`; nothing
     /// without it).
     pub fn set_focus(&mut self, meters: f32) {
@@ -643,6 +659,28 @@ impl<'s> Rig<'s> {
         let bodies = self.cameras.first().map(|c| c.poses.clone()).unwrap_or_default();
         let mut renderers: Vec<&mut render::Renderer> = self.cameras.iter_mut().map(|c| &mut c.renderer).collect();
         render::Renderer::render_all_into(&mut renderers, &views, &bodies, images)
+    }
+
+    /// Interpolated to `now`: camera i at camera id i's motion in `timeline`, the bodies at theirs.
+    fn views_at(&mut self, timeline: &mut Timeline, now: f64) -> Result<Vec<Pose>, String> {
+        let ids: Vec<usize> = (0..self.cameras.len()).collect();
+        let (views, bodies) = timeline.views_at(&ids, now)?;
+        if let Some(first) = self.cameras.first_mut() {
+            first.poses = bodies;
+        }
+        Ok(views)
+    }
+
+    /// `render` at `now`: every id in `timeline` interpolated to it, camera i seen from camera id i.
+    pub fn render_at(&mut self, timeline: &mut Timeline, now: f64) -> Result<Vec<Rgb>, String> {
+        let views = self.views_at(timeline, now)?;
+        self.render(&views)
+    }
+
+    /// `render_into` at `now`: every id in `timeline` interpolated to it, camera i seen from camera id i.
+    pub fn render_into_at(&mut self, timeline: &mut Timeline, now: f64, images: &mut [Vec<u8>]) -> Result<bool, String> {
+        let views = self.views_at(timeline, now)?;
+        self.render_into(&views, images)
     }
 }
 
