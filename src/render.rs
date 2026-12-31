@@ -743,7 +743,7 @@ impl Apps {
             std::thread::Builder::new()
                 .name("usdcam render".into())
                 .spawn(move || {
-                    interactive_thread();
+                    frame_thread();
                     while let Ok((mut render, then)) = receive.recv() {
                         let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                             render.update();
@@ -787,6 +787,31 @@ pub(crate) fn interactive_thread() {
     // SAFETY: sets the calling thread's own QoS class; no memory is touched.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+/// `interactive_thread`, and on macOS a time-constraint thread, for the two threads every frame runs on (the drawing
+/// thread, the render thread): a process whose QoS is clamped (started under a background launchd job, as an
+/// agent-run sim is) has every thread at utility priority whatever QoS it asks, so they took turns of ~10 ms with a
+/// sim's busy threads; time-constraint threads are scheduled ahead of them (the kernel demotes one that runs past its
+/// share).
+pub(crate) fn frame_thread() {
+    interactive_thread();
+    #[cfg(target_os = "macos")]
+    // SAFETY: sets the calling thread's own scheduling policy; no memory is touched.
+    #[allow(deprecated)]
+    unsafe {
+        let mut timebase = libc::mach_timebase_info { numer: 0, denom: 0 };
+        libc::mach_timebase_info(&mut timebase);
+        let ticks = |ms: f64| (ms * 1e6 * f64::from(timebase.denom) / f64::from(timebase.numer.max(1))) as u32;
+        // A frame at 60 Hz: up to a third of it computing, done within it.
+        let mut policy = libc::thread_time_constraint_policy { period: ticks(1000.0 / 60.0), computation: ticks(5.0), constraint: ticks(16.0), preemptible: 1 };
+        libc::thread_policy_set(
+            libc::mach_thread_self(),
+            libc::THREAD_TIME_CONSTRAINT_POLICY as u32,
+            (&mut policy as *mut libc::thread_time_constraint_policy).cast(),
+            libc::THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+        );
     }
 }
 
@@ -945,7 +970,7 @@ fn headless(memory: &crate::look::Memory, parallel_systems: bool, early: Option<
 impl Engine {
     fn new(scene: &Scene, moving: &BTreeSet<usize>, hidden: &BTreeSet<usize>, options: &Options) -> Result<Engine, String> {
         // The thread that makes the engine is the one that draws with it.
-        interactive_thread();
+        frame_thread();
         // Waited for before the lock: its thread holds it while it makes the device.
         let early = early_gpu(&wgpu_settings(&options.memory));
         let mut apps = {
@@ -1824,6 +1849,16 @@ struct FrameTimes {
     redraws: u32,
     /// What made the last frame be drawn again, by bit (`UNSTEADY`).
     unsteady: u8,
+    /// Images handed Bevy for the last frame (each made and filled on the GPU), by what made them (`IMAGES`).
+    images: [u32; IMAGES.len()],
+}
+
+/// What hands Bevy images during a frame, by `FrameTimes::images` index.
+const IMAGES: [&str; 2] = ["texture levels", "cubes"];
+
+/// `n` images handed Bevy this frame by `IMAGES[at]` (`last_frame`).
+pub(crate) fn count_images(at: usize, n: usize) {
+    FRAME_TIMES.with(|t| t.borrow_mut().images[at] += n as u32);
 }
 
 /// What can make a frame be drawn again (`Engine::settling`), by bit.
@@ -1854,11 +1889,13 @@ impl Lap {
 /// Diagnostics: the milliseconds the last frame drawn on this thread spent in each part (the Bevy update and its
 /// usdcam parts, submitting, waiting for and copying out the frames handed back), and how often it was drawn again.
 /// Also what made it be drawn on the calling thread and again (settling).
-pub fn last_frame() -> (Vec<(&'static str, f64)>, u32, Vec<&'static str>) {
+/// Also the images handed Bevy for it, by what made them.
+pub fn last_frame() -> (Vec<(&'static str, f64)>, u32, Vec<&'static str>, Vec<(&'static str, u32)>) {
     FRAME_TIMES.with(|t| {
         let t = t.borrow();
         let unsteady = UNSTEADY.iter().enumerate().filter(|(k, _)| t.unsteady >> k & 1 == 1).map(|(_, &n)| n).collect();
-        (FRAME_PARTS.iter().zip(t.last).map(|(&name, s)| (name, s * 1000.0)).collect(), t.redraws, unsteady)
+        let images = IMAGES.iter().copied().zip(t.images).filter(|i| i.1 > 0).collect();
+        (FRAME_PARTS.iter().zip(t.last).map(|(&name, s)| (name, s * 1000.0)).collect(), t.redraws, unsteady, images)
     })
 }
 
@@ -2455,6 +2492,7 @@ impl Engine {
         image.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
         let world = self.apps.main.world_mut();
         let specular = world.resource_mut::<Assets<Image>>().add(image);
+        count_images(1, 1);
         // What is not baked takes its diffuse light as the cameras do (the reflections are the specular alone): none
         // more when they have no environment of their own.
         let diffuse = match environment {
@@ -2817,6 +2855,7 @@ impl Renderer {
             t.last = Default::default();
             t.redraws = 0;
             t.unsteady = 0;
+            t.images = Default::default();
         });
         let mut e = locked(&engine);
         let cameras: Vec<(usize, Vec3, Mat3)> = renderers.iter().zip(views).flat_map(|(r, &(eye, optical))| r.cameras.iter().map(move |&(camera, rotation)| (camera, eye, optical * rotation))).collect();

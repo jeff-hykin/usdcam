@@ -205,9 +205,9 @@ fn paced(rig: &mut Rig, poses: &[Pose], slots: usize, cameras: usize, hz: f64, i
         let ms = begun.elapsed().as_secs_f64() * 1000.0;
         std::hint::black_box(&*images);
         if ms > period.as_secs_f64() * 1000.0 && slot > 10 {
-            let (parts, redraws, unsteady) = usdcam::render::last_frame();
+            let (parts, redraws, unsteady, images) = usdcam::render::last_frame();
             let line: Vec<String> = parts.iter().filter(|p| p.1 >= 0.05).map(|(name, ms)| format!("{name} {ms:.1}")).collect();
-            eprintln!("slow slot {slot} ({:.1} s): {ms:.1} ms; {}{}", (begun - started).as_secs_f64(), line.join(", "), if redraws > 0 { format!(", redrawn {redraws}x for {}", unsteady.join("+")) } else { String::new() });
+            eprintln!("slow slot {slot} ({:.1} s): {ms:.1} ms; {}{}{}", (begun - started).as_secs_f64(), line.join(", "), if redraws > 0 { format!(", redrawn {redraws}x for {}", unsteady.join("+")) } else { String::new() }, images.iter().map(|(what, n)| format!("; {n} {what}")).collect::<String>());
         }
         if slot > 10 {
             draws.push(ms);

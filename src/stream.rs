@@ -339,6 +339,7 @@ impl Streamer {
         loop {
             match self.got.try_recv() {
                 Ok(Read::Levels(levels)) => {
+                    crate::render::count_images(0, levels.len());
                     // A texture let go since it was read is dropped.
                     for (i, image) in levels {
                         if !self.handles[i].is_strong() {
