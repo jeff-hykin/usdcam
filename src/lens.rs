@@ -267,15 +267,13 @@ impl Remap {
         }
         let p = lens.pinhole;
         let (w, h) = (p.width as usize, p.height as usize);
-        let mut ideal = Vec::with_capacity(w * h);
+        // Rows on their own threads (a 1080p lens was ~0.2 s a camera on one).
+        use rayon::prelude::*;
+        let ideal: Vec<(f64, f64)> = (0..h).into_par_iter().flat_map_iter(|v| (0..w).map(move |u| lens.undistort(u as f64, v as f64))).collect();
         let (mut low, mut high) = ([f64::MAX; 2], [f64::MIN; 2]);
-        for v in 0..h {
-            for u in 0..w {
-                let (x, y) = lens.undistort(u as f64, v as f64);
-                low = [low[0].min(x), low[1].min(y)];
-                high = [high[0].max(x), high[1].max(y)];
-                ideal.push((x, y));
-            }
+        for &(x, y) in &ideal {
+            low = [low[0].min(x), low[1].min(y)];
+            high = [high[0].max(x), high[1].max(y)];
         }
         let (fx, fy) = (f64::from(p.fx), f64::from(p.fy));
         // The pinhole's pixels span what the lens sees, a pixel of margin around for the bilinear lookups.

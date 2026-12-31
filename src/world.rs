@@ -1404,11 +1404,13 @@ pub(crate) struct PartMesh {
 /// the rest of it lit live; the still shadows' casters they make into `casters`.
 fn part_meshes(spawn: &Spawn, casters: &mut Vec<crate::still_shadow::Caster>) -> Vec<PartMesh> {
     let scene = spawn.scene;
-    let mut part_meshes = Vec::new();
-    for (i, part) in scene.parts.iter().enumerate().filter(|(_, p)| spawn.drawn(p.body) && !p.vertices.is_empty()) {
+    // Each part on its own thread, its meshes and casters then joined in order.
+    use rayon::prelude::*;
+    let made: Vec<(Vec<PartMesh>, Vec<crate::still_shadow::Caster>)> = scene.parts.par_iter().enumerate().map(|(i, part)| {
+        let (mut part_meshes, mut casters) = (Vec::new(), Vec::new());
         let m = &scene.materials[part.material];
-        if m.opacity <= 0.0 {
-            continue;
+        if !spawn.drawn(part.body) || part.vertices.is_empty() || m.opacity <= 0.0 {
+            return (part_meshes, casters);
         }
         let tiles = spawn.baked.map_or(&[][..], |b| &b.parts[i][..]);
         // Per triangle: whether its gprim casts no shadow (`Scene::shadowless`).
@@ -1449,6 +1451,12 @@ fn part_meshes(spawn: &Spawn, casters: &mut Vec<crate::still_shadow::Caster>) ->
             }
             part_meshes.push(PartMesh { mesh, material: part.material, body: part.body, ao, corners, slot: None, casts: rest_casts, lod: part.lod });
         }
+        (part_meshes, casters)
+    }).collect();
+    let mut part_meshes = Vec::new();
+    for (meshes, made_casters) in made {
+        part_meshes.extend(meshes);
+        casters.extend(made_casters);
     }
     part_meshes
 }
@@ -1525,7 +1533,10 @@ fn shared_meshes(spawn: &Spawn) -> Vec<SharedMesh> {
         tangents[p.mesh] |= scene.materials[p.material].normal_map.is_some();
         colors[p.mesh] |= scene.materials[p.material].vertex_color;
     }
+    // Each mesh on its own thread (a stage's ~1 s on one).
+    use rayon::prelude::*;
     (0..scene.meshes.len())
+        .into_par_iter()
         .map(|i| {
             let m = &scene.meshes[i];
             let live = mesh_of(&m.vertices, tangents[i], colors[i], None);
