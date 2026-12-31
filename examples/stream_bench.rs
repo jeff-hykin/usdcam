@@ -1,4 +1,7 @@
 //! A camera rig streaming a stage at 1920x1080 through sim_live's distorted lens (scaled): `stream_bench <stage.usda> <poses.jsonl> [frames] [cameras] [sync|pipelined]`. Poses are T_world_cam lines; camera i looks the opposite way of camera 0 when i is odd (a rear camera).
+//! USDCAM_BENCH_PACED=<hz>: `frames` slots of a wall-clock schedule as dimos's camera ticks (sleeps of an eighth of
+//! what is left, missed slots skipped, the route followed by slot), each frame over a slot logged by part, then fps,
+//! slots missed and draw p50/p95/p99 (also per 5 s, as dimos logs them).
 
 use std::io::BufRead;
 use std::time::Instant;
@@ -54,7 +57,13 @@ fn main() -> Result<(), String> {
         lens = serde_json::from_str(&json).map_err(|e| format!("LENS: {e}"))?;
     }
     let agx = Agx::builtin();
-    let first = Camera::with_agx(&stage, lens.clone(), look.clone(), &agx)?;
+    // USDCAM_BENCH_FORMAT=nv12|i420: frames handed back as YUV for a video encoder (as dimos's h264 camera asks).
+    let format = match std::env::var("USDCAM_BENCH_FORMAT").as_deref() {
+        Ok("nv12") => usdcam::Format::Nv12,
+        Ok("i420") => usdcam::Format::I420,
+        _ => usdcam::Format::Rgb,
+    };
+    let first = Camera::with_format(&stage, lens.clone(), look.clone(), &agx, format)?;
     let mut all = first.others((1..cameras).map(|_| (lens.clone(), look.clone())).collect(), &agx)?;
     all.insert(0, first);
     // USDCAM_BENCH_DETACHED=dx,dy,dz: a second robot that far from the first, its one camera drawn in a call of its
@@ -88,6 +97,9 @@ fn main() -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let mut times = Vec::new();
+    if let Some(hz) = std::env::var("USDCAM_BENCH_PACED").ok().and_then(|v| v.parse::<f64>().ok()) {
+        return paced(&mut rig, &poses, frames, cameras, hz, &mut images);
+    }
     let started = Instant::now();
     // USDCAM_BENCH_HZ=<rate>: a frame started on each tick of that rate, as a sim's camera does, the GPU idle between.
     let tick = std::env::var("USDCAM_BENCH_HZ").ok().and_then(|v| v.parse::<f64>().ok()).map(|hz| std::time::Duration::from_secs_f64(1.0 / hz));
@@ -154,6 +166,77 @@ fn main() -> Result<(), String> {
         warm[warm.len() - 1],
         scene_seconds,
         ready_seconds
+    );
+    Ok(())
+}
+
+/// The camera's view of route position `t` (in poses), and its rear camera's.
+fn views_at(poses: &[Pose], t: f32, cameras: usize) -> Vec<Pose> {
+    let (a, b) = (poses[t as usize], poses[(t as usize + 1).min(poses.len() - 1)]);
+    let f = t.fract();
+    let ahead = Pose { eye: a.eye.lerp(b.eye, f), optical: if f < 0.5 { a.optical } else { b.optical } };
+    let behind = Pose { eye: ahead.eye, optical: usdcam::glam::Mat3::from_cols(-ahead.optical.x_axis, ahead.optical.y_axis, -ahead.optical.z_axis) };
+    (0..cameras).map(|c| if c % 2 == 0 { ahead } else { behind }).collect()
+}
+
+/// USDCAM_BENCH_PACED: `slots` ticks at `hz` as dimos's `Ticks` makes them, a frame drawn on each one reached.
+fn paced(rig: &mut Rig, poses: &[Pose], slots: usize, cameras: usize, hz: f64, images: &mut [Vec<u8>]) -> Result<(), String> {
+    let period = std::time::Duration::from_secs_f64(1.0 / hz);
+    let shortest = std::time::Duration::from_micros(500);
+    let started = Instant::now();
+    let mut due = started;
+    let (mut draws, mut window, mut window_start, mut missed) = (Vec::new(), Vec::new(), started, 0usize);
+    let mut window_p95 = Vec::new();
+    loop {
+        while let Some(remaining) = due.checked_duration_since(Instant::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep((remaining / 8).max(shortest));
+        }
+        let slot = ((due - started).as_secs_f64() * hz).round() as usize;
+        if slot >= slots {
+            break;
+        }
+        let t = slot as f32 / slots as f32 * (poses.len() - 1) as f32;
+        let views = views_at(poses, t, cameras);
+        let begun = Instant::now();
+        rig.render_into(&views, images)?;
+        let ms = begun.elapsed().as_secs_f64() * 1000.0;
+        std::hint::black_box(&*images);
+        if ms > period.as_secs_f64() * 1000.0 && slot > 10 {
+            let (parts, redraws, unsteady) = usdcam::render::last_frame();
+            let line: Vec<String> = parts.iter().filter(|p| p.1 >= 0.05).map(|(name, ms)| format!("{name} {ms:.1}")).collect();
+            eprintln!("slow slot {slot} ({:.1} s): {ms:.1} ms; {}{}", (begun - started).as_secs_f64(), line.join(", "), if redraws > 0 { format!(", redrawn {redraws}x for {}", unsteady.join("+")) } else { String::new() });
+        }
+        if slot > 10 {
+            draws.push(ms);
+            window.push(ms);
+        }
+        if window_start.elapsed().as_secs_f64() >= 5.0 && !window.is_empty() {
+            window.sort_by(f64::total_cmp);
+            window_p95.push(percentile(&window, 0.95));
+            window.clear();
+            window_start = Instant::now();
+        }
+        due += period;
+        if let Some(late) = Instant::now().checked_duration_since(due) {
+            let skipped = late.as_nanos().div_ceil(period.as_nanos()) as u32;
+            missed += skipped as usize;
+            due += period * skipped;
+        }
+    }
+    let wall = started.elapsed().as_secs_f64();
+    draws.sort_by(f64::total_cmp);
+    let windows: Vec<String> = window_p95.iter().map(|p| format!("{p:.1}")).collect();
+    println!(
+        "paced {hz} Hz, {cameras} camera(s): {:.1} fps, {missed} of {slots} slots missed, draw p50 {:.2} p95 {:.2} p99 {:.2} max {:.2} ms; p95 per 5 s: {}",
+        (slots - missed) as f64 / wall,
+        percentile(&draws, 0.5),
+        percentile(&draws, 0.95),
+        percentile(&draws, 0.99),
+        draws[draws.len() - 1],
+        windows.join(" ")
     );
     Ok(())
 }

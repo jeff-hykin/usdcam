@@ -1186,8 +1186,10 @@ impl Engine {
             self.eyes[index] = Some(glam::Vec3::from_array(eye.to_array()));
         }
         let eyes: Vec<glam::Vec3> = self.eyes.iter().flatten().copied().collect();
+        let mut lap = Lap::new();
         let sources = self.sources_at(None);
         self.stream_cells(&sources, false);
+        lap.to(7);
         if let (false, Some(geometry)) = (eyes.is_empty(), self.built.geometry.as_mut()) {
             // GPU memory logged again a few frames after meshes come or go (Bevy frees a buffer once it empties).
             if geometry.update(self.apps.main.world_mut(), &eyes) {
@@ -1195,6 +1197,7 @@ impl Engine {
                 self.memory_log_at = self.frames + 3;
             }
         }
+        lap.to(8);
         self.frames += 1;
         if self.textures_settled && !self.memory_logged && self.frames >= self.memory_log_at {
             self.memory_logged = true;
@@ -1217,6 +1220,7 @@ impl Engine {
             self.built.live.retexture(&stream.take_replaced());
             self.built.stream = Some(stream);
         }
+        lap.to(9);
         let world = self.apps.main.world_mut();
         for (index, &entity) in self.cameras.iter().enumerate() {
             let view = views.iter().find(|v| v.0 == index);
@@ -1241,6 +1245,7 @@ impl Engine {
         if let Some(cells) = self.built.cells.as_mut() {
             cells.update(world, &eyes);
         }
+        lap.to(10);
         // The bake's pages nearest the cameras into the atlas (`page_stream`), for a bake larger than it.
         if let Some(pages) = self.built.pages.as_mut() {
             if let (world, Some(render)) = self.apps.worlds() {
@@ -1248,6 +1253,7 @@ impl Engine {
             }
         }
         self.hold_unpaged();
+        lap.to(11);
         let world = self.apps.main.world_mut();
         // Each lod group's level, from the camera nearest it (cameras far apart each see what is near them in detail).
         if !eyes.is_empty() {
@@ -1358,15 +1364,20 @@ impl Engine {
                 *t = Transform::IDENTITY.looking_to(forward, if forward.z.abs() > 0.99 { bevy::math::Vec3::Y } else { bevy::math::Vec3::Z });
             }
         }
+        lap.to(12);
         // The reflections the cameras' surroundings want: the first frame's drawn now, the rest a cube face with each frame.
         self.plan_probes(views);
         self.step_capture();
         self.aim_probes(views);
+        lap.to(13);
         // Bevy's `SubApps::update`, timed by part (USDCAM_FRAME_TIMING): the main world, extracting, the render world
         // (drawing behind: waiting for the last frame).
         let started = std::time::Instant::now();
         self.apps.main.run_default_schedule();
         let main = started.elapsed().as_secs_f64();
+        lap = Lap::new();
+        self.apps.join();
+        lap.to(16);
         // The frame drawing behind, done and checked as `update`'s first round would have after it.
         if std::mem::take(&mut self.apps.unchecked) {
             let (settling, waiting) = self.settling();
@@ -1374,6 +1385,7 @@ impl Engine {
         }
         // Drawn before the frame when it can be (it needs its picture and textures on the GPU, a frame after they are made).
         let _ = self.draw_still();
+        lap.to(14);
         let behind = behind.filter(|_| self.pipelined && self.steady);
         let at = std::time::Instant::now();
         let copies = behind.map(|record| record());
@@ -1402,6 +1414,7 @@ impl Engine {
         if drawn_behind {
             return true;
         }
+        let mut lap = Lap::new();
         // A frame drawn before every pipeline it needs exists (a shader still loading, a pipeline still compiling)
         // leaves things out, and one drawn before its environment map was made whole lights it otherwise: draw it
         // again until neither is so.
@@ -1432,6 +1445,8 @@ impl Engine {
                 return false;
             }
             self.apps.update();
+            FRAME_TIMES.with(|t| t.borrow_mut().redraws += 1);
+            lap.to(15);
         }
         tracing::warn!("pipelines still waiting after {MAX_REDRAWS} redraws of a frame");
         false
@@ -1440,8 +1455,16 @@ impl Engine {
     /// After a frame is drawn: whether anything settling wants it drawn again (`settle_*`, `draw_still`), and how many
     /// pipelines are still being made.
     fn settling(&mut self) -> (bool, usize) {
-        let settling = self.settle_environment() | self.settle_splats() | self.draw_still() | self.settle_cubes() | self.settle_pages();
-        (settling, self.waiting_count())
+        let why = [self.settle_environment(), self.settle_splats(), self.draw_still(), self.settle_cubes(), self.settle_pages()];
+        let waiting = self.waiting_count();
+        FRAME_TIMES.with(|t| {
+            let mut t = t.borrow_mut();
+            for (k, &w) in why.iter().enumerate() {
+                t.unsteady |= u8::from(w) << k;
+            }
+            t.unsteady |= u8::from(waiting > 0) << 5;
+        });
+        (why.contains(&true), waiting)
     }
 
     /// The partition's streaming sources: each camera last drawn at its eye with its own settings, and `also` (a
@@ -1780,11 +1803,55 @@ thread_local! {
 struct FrameTimes {
     sums: [f64; 7],
     frames: u32,
+    /// The last frame's seconds by part (`FRAME_PARTS`), and how often it was drawn again.
+    last: [f64; FRAME_PARTS.len()],
+    redraws: u32,
+    /// What made the last frame be drawn again, by bit (`UNSTEADY`).
+    unsteady: u8,
+}
+
+/// What can make a frame be drawn again (`Engine::settling`), by bit.
+const UNSTEADY: [&str; 6] = ["environment", "splats", "still", "cubes", "pages", "pipelines"];
+
+/// The parts of a frame's time `last_frame` reports, by the index `FrameTimes` keeps them at.
+const FRAME_PARTS: [&str; 17] = [
+    "update", "submit", "wait", "copy", "main", "extract", "render", "cells", "geometry", "textures", "cell_entities", "pages", "lamps", "probes", "still",
+    "redraw", "join",
+];
+
+/// The time since the last lap, added to a part of the frame (`FrameTimes::last`).
+struct Lap(std::time::Instant);
+
+impl Lap {
+    fn new() -> Lap {
+        Lap(std::time::Instant::now())
+    }
+
+    fn to(&mut self, at: usize) {
+        let now = std::time::Instant::now();
+        let seconds = (now - self.0).as_secs_f64();
+        FRAME_TIMES.with(|t| t.borrow_mut().last[at] += seconds);
+        self.0 = now;
+    }
+}
+
+/// Diagnostics: the milliseconds the last frame drawn on this thread spent in each part (the Bevy update and its
+/// usdcam parts, submitting, waiting for and copying out the frames handed back), and how often it was drawn again.
+/// Also what made it be drawn on the calling thread and again (settling).
+pub fn last_frame() -> (Vec<(&'static str, f64)>, u32, Vec<&'static str>) {
+    FRAME_TIMES.with(|t| {
+        let t = t.borrow();
+        let unsteady = UNSTEADY.iter().enumerate().filter(|(k, _)| t.unsteady >> k & 1 == 1).map(|(_, &n)| n).collect();
+        (FRAME_PARTS.iter().zip(t.last).map(|(&name, s)| (name, s * 1000.0)).collect(), t.redraws, unsteady)
+    })
 }
 
 impl FrameTimes {
     fn add(&mut self, at: usize, seconds: f64) -> &mut Self {
-        self.sums[at] += seconds;
+        if at < self.sums.len() {
+            self.sums[at] += seconds;
+        }
+        self.last[at] += seconds;
         self
     }
 
@@ -1802,7 +1869,7 @@ impl FrameTimes {
                 let ms = self.sums.map(|s| s * 1000.0 / f64::from(self.frames));
                 tracing::info!(update_ms = ms[0], submit_ms = ms[1], wait_ms = ms[2], copy_ms = ms[3], main_ms = ms[4], extract_ms = ms[5], render_ms = ms[6], "frame times");
             }
-            *self = FrameTimes::default();
+            (self.sums, self.frames) = Default::default();
         }
     }
 }
@@ -2714,6 +2781,12 @@ impl Renderer {
         if renderers.iter().any(|r| !Arc::ptr_eq(&r.engine, &engine)) {
             return Err("cameras drawn together must share a stage: make them with `another`".into());
         }
+        FRAME_TIMES.with(|t| {
+            let mut t = t.borrow_mut();
+            t.last = Default::default();
+            t.redraws = 0;
+            t.unsteady = 0;
+        });
         let mut e = locked(&engine);
         let cameras: Vec<(usize, Vec3, Mat3)> = renderers.iter().zip(views).flat_map(|(r, &(eye, optical))| r.cameras.iter().map(move |&(camera, rotation)| (camera, eye, optical * rotation))).collect();
         let started = std::time::Instant::now();
