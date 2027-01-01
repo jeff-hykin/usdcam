@@ -949,7 +949,6 @@ fn headless(memory: &crate::look::Memory, parallel_systems: bool, indirect_drawi
     }
     bevy::asset::embedded_asset!(app, "shaders/baked_ao.wesl");
     app.add_plugins(crate::depth_out::DepthOutPlugin);
-    app.add_plugins(crate::output::MainOutPlugin);
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusion>>::default());
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, StillOcclusion>>::default());
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>::default());
@@ -1106,8 +1105,7 @@ impl Engine {
                 // A face writes its part of the target over the others' (Bevy's default clears all of it each camera).
                 output_mode: match face {
                     Some(_) => bevy::camera::CameraOutputMode::Write { blend_state: None, clear_color: ClearColorConfig::None },
-                    // The output reads Bevy's main texture itself (`MainOut`), no copy into the target.
-                    None => bevy::camera::CameraOutputMode::Skip,
+                    None => default(),
                 },
                 ..default()
             },
@@ -1119,9 +1117,6 @@ impl Engine {
         // and slower on an M5 Max too (131 vs 145 fps a camera).
         if !options.indirect_drawing {
             camera.insert(bevy::render::view::NoIndirectDrawing);
-        }
-        if face.is_none() {
-            camera.insert(crate::output::MainOut(Arc::clone(&output.main)));
         }
         let [total, z_slices] = options.light_clusters;
         camera.insert(bevy::light::cluster::ClusterConfig::FixedZ { total, z_slices, z_config: default(), dynamic_resizing: true });
