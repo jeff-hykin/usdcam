@@ -928,7 +928,10 @@ pub(crate) fn bake_some(scene: &Scene, still: &dyn Fn(Option<usize>) -> bool, li
         let mut lit = vec![[0.0f32; 4]; (w * h) as usize];
         let mut slots = vec![[0u8; 2 * MAX_SLOTS]; (w * h) as usize];
         for (&(at, ..), &(e, s)) in texels.iter().zip(light_of) {
-            lit[at] = [e.x, e.y, e.z, 1.0];
+            // Light is never below zero; rounding leaves -1e-7 and negative zeros, which the atlas's unsigned formats
+            // cannot hold.
+            let unsigned = |v: f32| if v > 0.0 { v } else { 0.0 };
+            lit[at] = [unsigned(e.x), unsigned(e.y), unsigned(e.z), 1.0];
             slots[at] = s;
         }
         let covered: Vec<bool> = lit.iter().map(|t| t[3] > 0.0).collect();

@@ -716,7 +716,11 @@ fn bc6h_atlas(pages: Vec<Vec<[half::f16; 4]>>, size: u32, across: u32, down: u32
                                 let rows = STRIP.min(size - y0);
                                 let mut rgba: Vec<half::f16> = Vec::with_capacity((size * rows * 4) as usize);
                                 for t in &texels[(y0 * size) as usize..((y0 + rows) * size) as usize] {
-                                    rgba.extend([t[0], t[1], t[2], half::f16::ONE]);
+                                    // BC6H's unsigned float holds no sign: a negative zero or a rounding error's
+                                    // -1e-7 comes out of the encoder as a huge value in that channel (a one-texel
+                                    // spike bloom spreads into a glow), so below zero is zero.
+                                    let unsigned = |v: half::f16| if v > half::f16::ZERO { v } else { half::f16::ZERO };
+                                    rgba.extend([unsigned(t[0]), unsigned(t[1]), unsigned(t[2]), half::f16::ONE]);
                                 }
                                 let surface = intel_tex_2::RgbaSurface { data: bytemuck::cast_slice(&rgba), width: size, height: rows, stride: size * 8 };
                                 (y0, intel_tex_2::bc6h::compress_blocks(&settings, &surface))
@@ -744,7 +748,7 @@ pub(crate) const SLOT_TILE: u32 = 64;
 /// Tiles a row of the slots' pool holds (shaders/baked_ao.wesl `SLOT_POOL_ACROSS`).
 pub(crate) const SLOT_POOL_ACROSS: u32 = 256;
 /// Changes whenever `pack_lightmap` would pack a bake otherwise (its packed textures kept, `cache::ReadyLightmap`).
-const READY_VERSION: u32 = 1;
+const READY_VERSION: u32 = 2;
 
 /// Linear rgb (non-negative) as wgpu's Rgb9e5Ufloat: three 9-bit mantissas sharing a 5-bit exponent (half the bytes
 /// of Rgba16Float, the same range a light needs).
