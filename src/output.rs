@@ -21,8 +21,54 @@ use std::sync::{Arc, Mutex};
 
 use wgpu::util::DeviceExt;
 
+use bevy::prelude::*;
+use bevy::render::{
+    extract_component::{ExtractComponent, ExtractComponentPlugin},
+    renderer::{RenderContext, ViewQuery},
+    view::ViewTarget,
+    RenderApp,
+};
+
 use crate::lut::Agx;
 use crate::render::{Format, Options};
+
+/// On a camera drawing a whole output (not one of a fisheye's faces): its output chain, encoded in the camera's own
+/// frame once post-processing is done, reading Bevy's main texture, so Bevy's upscaling pass (a copy of that texture
+/// into `light`) is left out.
+#[derive(Component, Clone, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub(crate) struct MainOut(pub Arc<Mutex<Chain>>);
+
+pub(crate) struct MainOutPlugin;
+
+impl Plugin for MainOutPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(ExtractComponentPlugin::<MainOut>::default());
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+        render_app
+            .add_systems(bevy::core_pipeline::schedule::Core3d, main_out.after(bevy::core_pipeline::Core3dSystems::PostProcess))
+            .add_systems(bevy::render::Render, no_upscaling.in_set(bevy::render::RenderSystems::Render).before(bevy::render::renderer::render_system));
+    }
+}
+
+/// The current view's output chain, into the readback buffer its frame was given (`Output::encode`), from the main
+/// texture post-processing left.
+fn main_out(view: ViewQuery<(&ViewTarget, &MainOut)>, mut ctx: RenderContext) {
+    let (target, out) = view.into_inner();
+    let mut chain = out.0.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(at) = chain.at {
+        let light: &wgpu::TextureView = target.main_texture_view();
+        chain.encode(ctx.command_encoder(), Some(light), at);
+    }
+}
+
+/// A `MainOut` view's upscaling pipeline taken away before the frame is drawn (Bevy gives it one again each frame),
+/// so its upscaling pass, which needs one, does not run.
+fn no_upscaling(mut commands: Commands, views: Query<Entity, (With<MainOut>, With<bevy::core_pipeline::upscaling::ViewUpscalingPipeline>)>) {
+    for view in &views {
+        commands.entity(view).remove::<bevy::core_pipeline::upscaling::ViewUpscalingPipeline>();
+    }
+}
 
 /// The camera's linear light as Bevy leaves it (its HDR target).
 pub(crate) const LIGHT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -309,17 +355,121 @@ struct Depth {
     drawn: wgpu::Texture,
 }
 
+/// What the tone pass reads besides the light, to make a bind group for another light texture.
+struct ToneInputs {
+    device: wgpu::Device,
+    layout: wgpu::BindGroupLayout,
+    lut: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    buffer: wgpu::Buffer,
+    remap: wgpu::TextureView,
+    depth: wgpu::TextureView,
+}
+
+impl ToneInputs {
+    fn bind(&self, light: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tone"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(light) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.lut) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.remap) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.depth) },
+            ],
+        })
+    }
+}
+
+/// An output's passes from the drawn light to a readback buffer: recorded by `Output::encode` after Bevy's frame, or
+/// (`in_graph`, `MainOut`) inside it.
+pub(crate) struct Chain {
+    tone_pipeline: wgpu::RenderPipeline,
+    /// Reading `light`.
+    tone_bind: wgpu::BindGroup,
+    shown: wgpu::Texture,
+    shown_view: wgpu::TextureView,
+    yuv: Option<Yuv>,
+    readback: Vec<wgpu::Buffer>,
+    row: u32,
+    size: (u32, u32),
+    tone_inputs: ToneInputs,
+    /// Tone bind groups for the main textures Bevy handed over (the same few each frame).
+    main_binds: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
+    /// Encoded in the camera's frame (`MainOut`).
+    pub(crate) in_graph: bool,
+    /// With `in_graph`: the readback buffer the frame being drawn goes into, until its copy is submitted.
+    at: Option<usize>,
+}
+
+impl Chain {
+    /// The tone pass (with YUV, one compute pass toning into both planes) from `light` (None: the output's own
+    /// `light` texture), then the copy into readback buffer `at`.
+    fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, light: Option<&wgpu::TextureView>, at: usize) {
+        let tone_bind = match light {
+            Some(view) => match self.main_binds.iter().find(|(v, _)| v == view) {
+                Some((_, bind)) => bind.clone(),
+                None => {
+                    let bind = self.tone_inputs.bind(view);
+                    if self.main_binds.len() >= 4 {
+                        self.main_binds.remove(0);
+                    }
+                    self.main_binds.push((view.clone(), bind.clone()));
+                    bind
+                }
+            },
+            None => self.tone_bind.clone(),
+        };
+        let (width, height) = self.size;
+        if let Some(yuv) = &self.yuv {
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("output"), timestamp_writes: None });
+                pass.set_pipeline(&yuv.pipeline);
+                pass.set_bind_group(0, &tone_bind, &[]);
+                pass.set_bind_group(1, &yuv.bind, &[]);
+                pass.dispatch_workgroups(yuv.groups.0, yuv.groups.1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&yuv.planes, 0, &self.readback[at], 0, yuv.planes.size());
+            return;
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("output"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.shown_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.tone_pipeline);
+            pass.set_bind_group(0, &tone_bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            self.shown.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback[at],
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.row), rows_per_image: Some(height) },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+    }
+}
+
 pub(crate) struct Output {
     depth: Option<Depth>,
     /// Bevy's target: the drawn pinhole's linear light.
     pub light: wgpu::Texture,
     tone: ToneUniform,
     tone_buffer: wgpu::Buffer,
-    tone_pipeline: wgpu::RenderPipeline,
-    tone_bind: wgpu::BindGroup,
-    shown: wgpu::Texture,
-    shown_view: wgpu::TextureView,
-    yuv: Option<Yuv>,
+    pub(crate) chain: Arc<Mutex<Chain>>,
     format: Format,
     /// The image handed back (the lens's, after any remap).
     pub size: (u32, u32),
@@ -566,28 +716,28 @@ impl Output {
                 })
                 .create_view(&Default::default()),
         };
-        let tone_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tone"),
-            layout: &tone_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&light_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lut_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&lut_sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: tone_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&remap_view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&depth_view) },
-            ],
-        });
-        Ok(Output {
-            depth,
-            light,
-            tone,
-            tone_buffer,
+        let tone_inputs = ToneInputs { device: device.clone(), layout: tone_layout, lut: lut_view, sampler: lut_sampler, buffer: tone_buffer.clone(), remap: remap_view, depth: depth_view };
+        let tone_bind = tone_inputs.bind(&light_view);
+        let chain = Chain {
             tone_pipeline,
             tone_bind,
             shown,
             shown_view,
             yuv,
+            readback: readback.clone(),
+            row,
+            size,
+            tone_inputs,
+            main_binds: Vec::new(),
+            in_graph: false,
+            at: None,
+        };
+        Ok(Output {
+            depth,
+            light,
+            tone,
+            tone_buffer,
+            chain: Arc::new(Mutex::new(chain)),
             format: options.format,
             size,
             row,
@@ -598,55 +748,23 @@ impl Output {
         })
     }
 
-    /// Record the tone pass (with YUV, one compute pass toning into both planes), ending with the copy into the next readback buffer, whose index it returns.
+    /// The next readback buffer for this frame, whose index it returns: the output chain recorded into `encoder`
+    /// (reading `light`, after the frame), or, drawn in the camera's frame (`MainOut`), left for the frame to record.
     pub(crate) fn encode(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) -> usize {
         if self.tone.night[2][0] > 0.0 {
             self.tone.night[2][1] = (self.tone.night[2][1] + 1.0) % 1024.0;
             queue.write_buffer(&self.tone_buffer, 0, bytemuck::bytes_of(&self.tone));
         }
-        let pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bind: &wgpu::BindGroup| {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("output"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind, &[]);
-            pass.draw(0..3, 0..1);
-        };
-        let (width, height) = self.size;
         let at = self.next;
         self.next = (self.next + 1) % self.readback.len();
         self.ready[at].store(false, Ordering::Release);
         *self.submissions[at].lock().unwrap_or_else(|p| p.into_inner()) = None;
-        if let Some(yuv) = &self.yuv {
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("output"), timestamp_writes: None });
-                pass.set_pipeline(&yuv.pipeline);
-                pass.set_bind_group(0, &self.tone_bind, &[]);
-                pass.set_bind_group(1, &yuv.bind, &[]);
-                pass.dispatch_workgroups(yuv.groups.0, yuv.groups.1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&yuv.planes, 0, &self.readback[at], 0, yuv.planes.size());
-            return at;
+        let mut chain = self.chain.lock().unwrap_or_else(|p| p.into_inner());
+        if chain.in_graph {
+            chain.at = Some(at);
+        } else {
+            chain.encode(encoder, None, at);
         }
-        pass(encoder, &self.shown_view, &self.tone_pipeline, &self.tone_bind);
-        encoder.copy_texture_to_buffer(
-            self.shown.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.readback[at],
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.row), rows_per_image: Some(height) },
-            },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        );
         at
     }
 
@@ -654,7 +772,14 @@ impl Output {
     /// mapped once the GPU is done with it.
     pub(crate) fn on_submit(&self, at: usize) -> impl FnOnce(wgpu::SubmissionIndex) + Send + 'static {
         let (buffer, ready, submission) = (self.readback[at].clone(), Arc::clone(&self.ready[at]), Arc::clone(&self.submissions[at]));
+        let chain = Arc::clone(&self.chain);
         move |index| {
+            // The frame is drawn: no later draw writes into this buffer while it is mapped.
+            let mut chain = chain.lock().unwrap_or_else(|p| p.into_inner());
+            if chain.at == Some(at) {
+                chain.at = None;
+            }
+            drop(chain);
             *submission.lock().unwrap_or_else(|p| p.into_inner()) = Some(index);
             ready.store(false, Ordering::Release);
             buffer.slice(..).map_async(wgpu::MapMode::Read, move |_| ready.store(true, Ordering::Release));
@@ -684,7 +809,8 @@ impl Output {
     pub(crate) fn take(&mut self, at: usize, out: &mut Vec<u8>) -> Result<(), String> {
         let (width, height) = self.size;
         let buffer = &self.readback[at];
-        if let Some(yuv) = &self.yuv {
+        let chain = self.chain.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(yuv) = &chain.yuv {
             let (w, h) = (width as usize, height as usize);
             let (half_w, half_h) = (w / 2, h / 2);
             out.resize(w * h + 2 * half_w * half_h, 0);

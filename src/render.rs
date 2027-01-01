@@ -949,6 +949,7 @@ fn headless(memory: &crate::look::Memory, parallel_systems: bool, indirect_drawi
     }
     bevy::asset::embedded_asset!(app, "shaders/baked_ao.wesl");
     app.add_plugins(crate::depth_out::DepthOutPlugin);
+    app.add_plugins(crate::output::MainOutPlugin);
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusion>>::default());
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, StillOcclusion>>::default());
     app.add_plugins(MaterialPlugin::<ExtendedMaterial<StandardMaterial, BakedOcclusionPlain>>::default());
@@ -1118,6 +1119,10 @@ impl Engine {
         if !options.indirect_drawing {
             camera.insert(bevy::render::view::NoIndirectDrawing);
         }
+        if face.is_none() {
+            output.chain.lock().unwrap_or_else(|p| p.into_inner()).in_graph = true;
+            camera.insert(crate::output::MainOut(Arc::clone(&output.chain)));
+        }
         let [total, z_slices] = options.light_clusters;
         camera.insert(bevy::light::cluster::ClusterConfig::FixedZ { total, z_slices, z_config: default(), dynamic_resizing: true });
         if let Some(view) = depth {
@@ -1239,7 +1244,9 @@ impl Engine {
     /// (`Look::pipelined_rendering`); true when it did. A frame drawing behind is checked as the next one begins: one
     /// that needed drawing again went out as drawn, and the frames after it are drawn here, redrawn as needed, until
     /// one needs none.
-    fn update(&mut self, views: &[(usize, Vec3, Mat3)], poses: &HashMap<usize, Mat4>, behind: Option<&mut dyn FnMut() -> Box<dyn FnOnce() + Send>>) -> bool {
+    /// `record` is called just before the frame is first drawn (an output drawn in the camera's frame, `MainOut`,
+    /// needs its readback buffer by then); not drawn behind, what it returns comes back to be run once the frame is.
+    fn update(&mut self, views: &[(usize, Vec3, Mat3)], poses: &HashMap<usize, Mat4>, record: Option<&mut dyn FnMut() -> Box<dyn FnOnce() + Send>>, behind: bool) -> (bool, Option<Box<dyn FnOnce() + Send>>) {
         // Every camera's eye where it was last drawn: cameras drawn in separate calls (robots in different places)
         // each keep their textures and levels of detail, not only those drawn in this call.
         for &(index, eye, _) in views {
@@ -1442,9 +1449,9 @@ impl Engine {
         }
         lap.to(12);
         // The reflections the cameras' surroundings want: the first frame's drawn now, the rest a cube face with each frame.
-        self.plan_probes(views, behind.is_some());
+        self.plan_probes(views, behind);
         self.step_capture();
-        self.aim_probes(views, behind.is_some());
+        self.aim_probes(views, behind);
         lap.to(13);
         // Bevy's `SubApps::update`, timed by part (USDCAM_FRAME_TIMING): the main world, extracting, the render world
         // (drawing behind: waiting for the last frame).
@@ -1463,13 +1470,12 @@ impl Engine {
         // Drawn before the frame when it can be (it needs its picture and textures on the GPU, a frame after they are made).
         let _ = self.draw_still();
         lap.to(14);
-        let behind = behind.filter(|_| self.pipelined && self.steady);
         let at = std::time::Instant::now();
-        let copies = behind.map(|record| record());
+        let mut copies = record.map(|record| record());
         self.apps.extract();
         let extract = at.elapsed().as_secs_f64();
-        let drawn_behind = copies.is_some();
-        match copies {
+        let drawn_behind = behind && self.pipelined && self.steady && copies.is_some();
+        match copies.take_if(|_| drawn_behind) {
             Some(copies) => self.apps.draw_behind(copies),
             None => self.apps.draw(),
         }
@@ -1493,7 +1499,7 @@ impl Engine {
             t.borrow_mut().add(4, main).add(5, extract).add(6, render);
         });
         if drawn_behind {
-            return true;
+            return (true, None);
         }
         let mut lap = Lap::new();
         // A frame drawn before every pipeline it needs exists (a shader still loading, a pipeline still compiling)
@@ -1508,12 +1514,12 @@ impl Engine {
             let (settling, waiting) = self.settling();
             if !settling && waiting == 0 {
                 self.steady = round == 0;
-                return false;
+                return (false, copies);
             }
             // Stalled at the same point a frame before: nothing will change by drawing this one again.
             if round == 0 && self.stalled_at == Some((waiting, self.environment.generating())) {
                 self.steady = true;
-                return false;
+                return (false, copies);
             }
             stalled = if (waiting, self.environment.generating()) == last { stalled + 1 } else { 0 };
             last = (waiting, self.environment.generating());
@@ -1523,14 +1529,14 @@ impl Engine {
                     eprintln!("usdcam: {waiting} pipelines never made (the environment map unfiltered: {}); frames are drawn without them", self.environment.generating());
                     self.stall_warned = true;
                 }
-                return false;
+                return (false, copies);
             }
             self.apps.update();
             FRAME_TIMES.with(|t| t.borrow_mut().redraws += 1);
             lap.to(15);
         }
         tracing::warn!("pipelines still waiting after {MAX_REDRAWS} redraws of a frame");
-        false
+        (false, copies)
     }
 
     /// After a frame is drawn: whether anything settling wants it drawn again (`settle_*`, `draw_still`), and how many
@@ -2074,7 +2080,7 @@ impl Engine {
                     c.is_active = true;
                 }
             }
-            self.update(&[], &HashMap::new(), None);
+            self.update(&[], &HashMap::new(), None, false);
             let Some(pass) = &self.depth else { return Ok(None) };
             let mut encoder = self.device.create_command_encoder(&Default::default());
             encoder.copy_texture_to_buffer(
@@ -2965,10 +2971,10 @@ impl Renderer {
                 }
             })
         };
-        let drawn_behind = e.update(&cameras, poses, behind.then_some(&mut record as &mut dyn FnMut() -> Box<dyn FnOnce() + Send>));
+        let (drawn_behind, copies) = e.update(&cameras, poses, Some(&mut record as &mut dyn FnMut() -> Box<dyn FnOnce() + Send>), behind);
         let updated = started.elapsed().as_secs_f64();
-        if !drawn_behind {
-            record()();
+        if let Some(copies) = copies {
+            copies();
         }
         FRAME_TIMES.with(|t| {
             t.borrow_mut().add(0, updated).add(1, started.elapsed().as_secs_f64() - updated).tick();
