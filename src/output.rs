@@ -21,8 +21,43 @@ use std::sync::{Arc, Mutex};
 
 use wgpu::util::DeviceExt;
 
+use bevy::prelude::*;
+use bevy::render::{
+    extract_component::{ExtractComponent, ExtractComponentPlugin},
+    renderer::ViewQuery,
+    view::ViewTarget,
+    RenderApp,
+};
+
 use crate::lut::Agx;
 use crate::render::{Format, Options};
+
+/// Where the render app leaves a camera's finished light each frame: Bevy's main texture after post-processing.
+pub(crate) type MainSlot = Arc<Mutex<Option<wgpu::TextureView>>>;
+
+/// On a camera drawing a whole output (not one of a fisheye's faces): the output reads the camera's finished light
+/// from Bevy's own main texture, handed over here, so Bevy does not copy it into `light` (its upscaling pass is
+/// skipped, `CameraOutputMode::Skip`).
+#[derive(Component, Clone, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub(crate) struct MainOut(pub MainSlot);
+
+pub(crate) struct MainOutPlugin;
+
+impl Plugin for MainOutPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(ExtractComponentPlugin::<MainOut>::default());
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+        render_app.add_systems(bevy::core_pipeline::schedule::Core3d, main_out.after(bevy::core_pipeline::Core3dSystems::PostProcess));
+    }
+}
+
+/// The current view's main texture, once post-processing has written it, into its `MainOut`.
+fn main_out(view: ViewQuery<(&ViewTarget, &MainOut)>) {
+    let (target, out) = view.into_inner();
+    let texture: &wgpu::TextureView = target.main_texture_view();
+    *out.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(texture.clone());
+}
 
 /// The camera's linear light as Bevy leaves it (its HDR target).
 pub(crate) const LIGHT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -309,6 +344,34 @@ struct Depth {
     drawn: wgpu::Texture,
 }
 
+/// What the tone pass reads besides the light, to make a bind group for another light texture.
+struct ToneInputs {
+    device: wgpu::Device,
+    layout: wgpu::BindGroupLayout,
+    lut: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    buffer: wgpu::Buffer,
+    remap: wgpu::TextureView,
+    depth: wgpu::TextureView,
+}
+
+impl ToneInputs {
+    fn bind(&self, light: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tone"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(light) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.lut) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.remap) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.depth) },
+            ],
+        })
+    }
+}
+
 pub(crate) struct Output {
     depth: Option<Depth>,
     /// Bevy's target: the drawn pinhole's linear light.
@@ -317,6 +380,11 @@ pub(crate) struct Output {
     tone_buffer: wgpu::Buffer,
     tone_pipeline: wgpu::RenderPipeline,
     tone_bind: wgpu::BindGroup,
+    /// Set by `MainOut`: the camera's finished light in Bevy's main texture, read in place of `light`; the tone
+    /// bind groups made for each main texture seen (Bevy hands back the same few), and what they are made from.
+    pub(crate) main: MainSlot,
+    main_binds: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
+    tone_inputs: ToneInputs,
     shown: wgpu::Texture,
     shown_view: wgpu::TextureView,
     yuv: Option<Yuv>,
@@ -566,18 +634,8 @@ impl Output {
                 })
                 .create_view(&Default::default()),
         };
-        let tone_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tone"),
-            layout: &tone_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&light_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lut_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&lut_sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: tone_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&remap_view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&depth_view) },
-            ],
-        });
+        let tone_inputs = ToneInputs { device: device.clone(), layout: tone_layout, lut: lut_view, sampler: lut_sampler, buffer: tone_buffer.clone(), remap: remap_view, depth: depth_view };
+        let tone_bind = tone_inputs.bind(&light_view);
         Ok(Output {
             depth,
             light,
@@ -585,6 +643,9 @@ impl Output {
             tone_buffer,
             tone_pipeline,
             tone_bind,
+            main: Arc::default(),
+            main_binds: Vec::new(),
+            tone_inputs,
             shown,
             shown_view,
             yuv,
@@ -622,6 +683,21 @@ impl Output {
             pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
         };
+        let main = self.main.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let tone_bind = match main {
+            Some(view) => match self.main_binds.iter().find(|(v, _)| *v == view) {
+                Some((_, bind)) => bind.clone(),
+                None => {
+                    let bind = self.tone_inputs.bind(&view);
+                    if self.main_binds.len() >= 4 {
+                        self.main_binds.remove(0);
+                    }
+                    self.main_binds.push((view, bind.clone()));
+                    bind
+                }
+            },
+            None => self.tone_bind.clone(),
+        };
         let (width, height) = self.size;
         let at = self.next;
         self.next = (self.next + 1) % self.readback.len();
@@ -631,14 +707,14 @@ impl Output {
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("output"), timestamp_writes: None });
                 pass.set_pipeline(&yuv.pipeline);
-                pass.set_bind_group(0, &self.tone_bind, &[]);
+                pass.set_bind_group(0, &tone_bind, &[]);
                 pass.set_bind_group(1, &yuv.bind, &[]);
                 pass.dispatch_workgroups(yuv.groups.0, yuv.groups.1, 1);
             }
             encoder.copy_buffer_to_buffer(&yuv.planes, 0, &self.readback[at], 0, yuv.planes.size());
             return at;
         }
-        pass(encoder, &self.shown_view, &self.tone_pipeline, &self.tone_bind);
+        pass(encoder, &self.shown_view, &self.tone_pipeline, &tone_bind);
         encoder.copy_texture_to_buffer(
             self.shown.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
