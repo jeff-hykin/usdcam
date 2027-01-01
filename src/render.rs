@@ -21,7 +21,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bevy::{
-    anti_alias::smaa::Smaa,
+    anti_alias::{fxaa::Fxaa, smaa::Smaa},
     pbr::{ContactShadows, DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion},
     light::VolumetricFog,
     post_process::auto_exposure::AutoExposure,
@@ -68,6 +68,8 @@ pub struct Options {
     pub shadow_size: u32,
     /// Multisamples a pixel (1, 2 or 4).
     pub samples: u32,
+    /// FXAA over the finished image (not with SSAO, which brings SMAA).
+    pub fxaa: bool,
     /// The tone curve: "agx", "neutral", "linear", "none" ("filmic" is shown without one), None: the raw clipped light MuJoCo writes.
     pub tone_map: Option<String>,
     /// MuJoCo's headlight; None: on only when the stage brings no lights.
@@ -1132,6 +1134,9 @@ impl Engine {
             camera.insert(ScreenSpaceAmbientOcclusion { radius: occlusion.radius.max(1e-3), ..default() });
         } else {
             camera.insert(match options.samples { 0 | 1 => Msaa::Off, 2 | 3 => Msaa::Sample2, _ => Msaa::Sample4 });
+            if options.fxaa {
+                camera.insert(Fxaa::default());
+            }
         }
         if occlusion.on() && occlusion.contact > 0.0 {
             // The contact ray (straight up, `shaders/baked_ao.wesl`) reaches contactDistance. The depth buffer has no

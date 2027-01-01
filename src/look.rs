@@ -52,6 +52,9 @@ pub struct Look {
     pub shadow_size: u32,
     /// Multisamples a pixel (1, 2 or 4).
     pub samples: u32,
+    /// FXAA smooths edges over the finished image, one pass over every pixel (with Bevy's SSAO, which brings SMAA,
+    /// it is not drawn).
+    pub fxaa: bool,
     pub textures: bool,
     pub tone_map: ToneMap,
     pub headlight: Headlight,
@@ -133,6 +136,7 @@ impl Default for Look {
             shadows: true,
             shadow_size: 2048,
             samples: 4,
+            fxaa: false,
             textures: true,
             tone_map: ToneMap::Stage,
             headlight: Headlight::Unlit,
@@ -383,6 +387,7 @@ impl Look {
             shadows: self.shadows,
             shadow_size: self.shadow_size,
             samples: self.samples,
+            fxaa: self.fxaa,
             tone_map,
             headlight,
             lamps: self.scene_lamps.or(scene.scene_lamps).unwrap_or(false),
