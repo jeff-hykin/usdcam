@@ -146,15 +146,20 @@ fn drawn(p: vec2<f32>) -> vec3<f32> {
 }
 
 @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return shade(p.xy);
+}
+
+// A shown pixel's toned color, at its center p.
+fn shade(p: vec2<f32>) -> vec4<f32> {
     // A vignette: the light falls off as the squared distance from the middle, by `grade.z` at the corners.
     let size = vec2<f32>(textureDimensions(light));
-    let off = (p.xy - 0.5 * size) / (0.5 * size);
-    let c = drawn(p.xy) * (1.0 - tone.grade.z * 0.5 * dot(off, off));
+    let off = (p - 0.5 * size) / (0.5 * size);
+    let c = drawn(p) * (1.0 - tone.grade.z * 0.5 * dot(off, off));
     let curve = tone.range.z;
     // No curve: the light clipped at 1, as MuJoCo writes it.
     if (curve < 0.5) { return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
-    if (curve < 1.5) { return night(srgb(c), p.xy); }
-    if (curve > 2.5) { return night(srgb(neutral(c)), p.xy); }
+    if (curve < 1.5) { return night(srgb(c), p); }
+    if (curve > 2.5) { return night(srgb(neutral(c)), p); }
     // AgX: Linear Rec.709 -> E-Gamut, the lg2 allocation, the LUT, then Rec.1886's 2.4 power to sRGB.
     let low = tone.range.x;
     let high = tone.range.y;
@@ -169,46 +174,57 @@ fn drawn(p: vec2<f32>) -> vec3<f32> {
     let at = (encoded * (n - 1.0) + 0.5) / n;
     // The LUT's red runs slowest, so it is the texture's depth.
     let code = textureSampleLevel(lut, lut_sampler, vec3<f32>(at.b, at.g, at.r), 0.0).rgb;
-    return night(srgb(pow(clamp(code, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4))), p.xy);
+    return night(srgb(pow(clamp(code, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4))), p);
 }
 "#;
 
+// YUV 4:2:0 in the same pass as the tone (appended to TONE): each invocation tones a 4x2 block of shown pixels, rounds
+// them to 8 bits as the RGB image has them, and writes their 8 luma bytes and 2 chroma pairs straight into the
+// readback layout (BT.601 limited range; chroma the mean of each 2x2 block).
 const YUV: &str = r#"
-@group(0) @binding(0) var shown: texture_2d<f32>;
+@group(1) @binding(0) var<storage, read_write> planes: array<u32>;
 
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let xy = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+fn rgb8(p: vec2<u32>) -> vec3<f32> {
+    return floor(clamp(shade(vec2<f32>(p) + vec2<f32>(0.5)).rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.5);
 }
 
-fn rgb(at: vec2<i32>) -> vec3<f32> {
-    return floor(textureLoad(shown, at, 0).rgb * 255.0 + 0.5);
+fn luma(c: vec3<f32>) -> u32 {
+    return u32(floor(0.2578125 * c.r + 0.50390625 * c.g + 0.09765625 * c.b + 16.0));
 }
 
-@fragment fn luma(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let c = rgb(vec2<i32>(p.xy));
-    let y = floor(0.2578125 * c.r + 0.50390625 * c.g + 0.09765625 * c.b + 16.0);
-    return vec4<f32>(y / 255.0, 0.0, 0.0, 1.0);
-}
-
-@fragment fn chroma(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = vec2<i32>(p.xy) * 2;
-    let c = (rgb(at) + rgb(at + vec2<i32>(1, 0)) + rgb(at + vec2<i32>(0, 1)) + rgb(at + vec2<i32>(1, 1))) / 4.0;
-    let u = floor(-0.1484375 * c.r - 0.2890625 * c.g + 0.4375 * c.b + 128.0);
-    let v = floor(0.4375 * c.r - 0.3671875 * c.g - 0.0703125 * c.b + 128.0);
-    return vec4<f32>(u / 255.0, v / 255.0, 0.0, 1.0);
+@compute @workgroup_size(8, 8) fn yuv(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x0 = id.x * 4u;
+    let y0 = id.y * 2u;
+    if (x0 >= SIZE.x || y0 >= SIZE.y) { return; }
+    var top = 0u;
+    var bottom = 0u;
+    var chroma = 0u;
+    for (var k = 0u; k < 2u; k++) {
+        let x = x0 + 2u * k;
+        let a = rgb8(vec2<u32>(x, y0));
+        let b = rgb8(vec2<u32>(x + 1u, y0));
+        let c = rgb8(vec2<u32>(x, y0 + 1u));
+        let d = rgb8(vec2<u32>(x + 1u, y0 + 1u));
+        top |= (luma(a) << (16u * k)) | (luma(b) << (16u * k + 8u));
+        bottom |= (luma(c) << (16u * k)) | (luma(d) << (16u * k + 8u));
+        let m = (a + b + c + d) / 4.0;
+        let u = u32(clamp(floor(-0.1484375 * m.r - 0.2890625 * m.g + 0.4375 * m.b + 128.0), 0.0, 255.0));
+        let v = u32(clamp(floor(0.4375 * m.r - 0.3671875 * m.g - 0.0703125 * m.b + 128.0), 0.0, 255.0));
+        chroma |= (u << (16u * k)) | (v << (16u * k + 8u));
+    }
+    planes[(y0 * ROWS.x + x0) / 4u] = top;
+    planes[((y0 + 1u) * ROWS.x + x0) / 4u] = bottom;
+    planes[(ROWS.z + (y0 / 2u) * ROWS.y + x0) / 4u] = chroma;
 }
 "#;
 
-/// The YUV conversion's targets and passes.
+/// The YUV conversion: one compute pass that tones and writes both planes into `planes`, laid out as the readback.
 struct Yuv {
-    luma: wgpu::Texture,
-    chroma: wgpu::Texture,
-    luma_view: wgpu::TextureView,
-    chroma_view: wgpu::TextureView,
-    luma_pipeline: wgpu::RenderPipeline,
-    chroma_pipeline: wgpu::RenderPipeline,
+    pipeline: wgpu::ComputePipeline,
     bind: wgpu::BindGroup,
+    planes: wgpu::Buffer,
+    /// Workgroups across and down.
+    groups: (u32, u32),
     /// Bytes a row of each plane takes in the readback buffer, and where the chroma plane starts.
     luma_row: u32,
     chroma_row: u32,
@@ -251,7 +267,7 @@ fn half(value: f32) -> u16 {
 fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType, dimension: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Texture { sample_type, view_dimension: dimension, multisampled: false },
         count: None,
     }
@@ -400,13 +416,13 @@ impl Output {
                 texture_entry(1, wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D3),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
@@ -456,47 +472,53 @@ impl Output {
         let shown_view = shown.create_view(&Default::default());
         let row = aligned(size.0 * 4);
         let yuv = (options.format != Format::Rgb).then(|| {
-            let plane = |label, format, size: (u32, u32)| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                })
-            };
-            let luma = plane("luma", wgpu::TextureFormat::R8Unorm, size);
-            let chroma = plane("chroma", wgpu::TextureFormat::Rg8Unorm, (size.0 / 2, size.1 / 2));
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("yuv"), source: wgpu::ShaderSource::Wgsl(YUV.into()) });
+            let (luma_row, chroma_row) = (aligned(size.0), aligned(size.0));
+            let chroma_at = u64::from(luma_row) * u64::from(size.1);
+            let source = format!(
+                "{TONE}\nconst SIZE = vec2<u32>({}u, {}u);\nconst ROWS = vec3<u32>({luma_row}u, {chroma_row}u, {chroma_at}u);\n{YUV}",
+                size.0, size.1
+            );
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("yuv"), source: wgpu::ShaderSource::Wgsl(source.into()) });
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("yuv"),
-                entries: &[texture_entry(0, unfiltered, wgpu::TextureViewDimension::D2)],
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                }],
             });
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("yuv"),
-                bind_group_layouts: &[Some(&layout)],
+                bind_group_layouts: &[Some(&tone_layout), Some(&layout)],
                 immediate_size: 0,
+            });
+            let planes = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("yuv planes"),
+                size: chroma_at + u64::from(chroma_row) * u64::from(size.1 / 2),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
             });
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("yuv"),
                 layout: &layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&shown_view) }],
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: planes.as_entire_binding() }],
             });
-            let (luma_row, chroma_row) = (aligned(size.0), aligned(size.0));
             Yuv {
-                luma_view: luma.create_view(&Default::default()),
-                chroma_view: chroma.create_view(&Default::default()),
-                luma,
-                chroma,
-                luma_pipeline: fullscreen(device, "luma", &pipeline_layout, &module, "luma", wgpu::TextureFormat::R8Unorm),
-                chroma_pipeline: fullscreen(device, "chroma", &pipeline_layout, &module, "chroma", wgpu::TextureFormat::Rg8Unorm),
+                pipeline: device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("yuv"),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some("yuv"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                }),
                 bind,
+                planes,
+                groups: (size.0.div_ceil(4).div_ceil(8), (size.1 / 2).div_ceil(8)),
                 luma_row,
                 chroma_row,
-                chroma_at: u64::from(luma_row) * u64::from(size.1),
+                chroma_at,
             }
         });
         let readback_size = match &yuv {
@@ -576,7 +598,7 @@ impl Output {
         })
     }
 
-    /// Record the tone pass (and YUV), ending with the copy into the next readback buffer, whose index it returns.
+    /// Record the tone pass (with YUV, one compute pass toning into both planes), ending with the copy into the next readback buffer, whose index it returns.
     pub(crate) fn encode(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) -> usize {
         if self.tone.night[2][0] > 0.0 {
             self.tone.night[2][1] = (self.tone.night[2][1] + 1.0) % 1024.0;
@@ -600,30 +622,23 @@ impl Output {
             pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
         };
-        pass(encoder, &self.shown_view, &self.tone_pipeline, &self.tone_bind);
         let (width, height) = self.size;
         let at = self.next;
         self.next = (self.next + 1) % self.readback.len();
         self.ready[at].store(false, Ordering::Release);
         *self.submissions[at].lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some(yuv) = &self.yuv {
-            pass(encoder, &yuv.luma_view, &yuv.luma_pipeline, &yuv.bind);
-            pass(encoder, &yuv.chroma_view, &yuv.chroma_pipeline, &yuv.bind);
-            for (texture, offset, row, size) in [
-                (&yuv.luma, 0, yuv.luma_row, (width, height)),
-                (&yuv.chroma, yuv.chroma_at, yuv.chroma_row, (width / 2, height / 2)),
-            ] {
-                encoder.copy_texture_to_buffer(
-                    texture.as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &self.readback[at],
-                        layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: Some(size.1) },
-                    },
-                    wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                );
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("output"), timestamp_writes: None });
+                pass.set_pipeline(&yuv.pipeline);
+                pass.set_bind_group(0, &self.tone_bind, &[]);
+                pass.set_bind_group(1, &yuv.bind, &[]);
+                pass.dispatch_workgroups(yuv.groups.0, yuv.groups.1, 1);
             }
+            encoder.copy_buffer_to_buffer(&yuv.planes, 0, &self.readback[at], 0, yuv.planes.size());
             return at;
         }
+        pass(encoder, &self.shown_view, &self.tone_pipeline, &self.tone_bind);
         encoder.copy_texture_to_buffer(
             self.shown.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
