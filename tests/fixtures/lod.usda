@@ -1,7 +1,7 @@
 #usda 1.0
 (
     defaultPrim = "World"
-    doc = "Two placements of lod_model.usda. Painted inherits a look class and is painted red through primvars:body_color (as a traffic car is): its coarser variant keeps its own materials. Rebound is bound by the stage to a blue material outside the model: its coarser variant, read alone, has no such binding, so it is drawn with that one."
+    doc = "Two placements of lod_model.usda. Painted inherits a look class and is painted red through primvars:body_color (as a traffic car is): its coarser variant keeps its own materials. Rebound is bound by the stage to a blue material outside the model: its coarser variant, read alone, has no such binding, so it is drawn with that one. Dressed is bound by the stage at every level (as a looks layer binds a parked car's high, medium and low): its coarser variant's gprims take the stage's binding at their own paths, the body blue and the tyre green."
     metersPerUnit = 1
     upAxis = "Z"
 )
@@ -42,8 +42,49 @@ def Xform "World"
         }
     }
 
+    def Xform "Dressed" (
+        prepend references = @./lod_model.usda@
+    )
+    {
+        double3 xformOp:translate = (4.5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        over "high"
+        {
+            over "body"
+            {
+                rel material:binding = </World/Looks/Blue>
+            }
+        }
+
+        over "low"
+        {
+            over "body"
+            {
+                rel material:binding = </World/Looks/Blue>
+            }
+
+            over "tyre"
+            {
+                rel material:binding = </World/Looks/Green>
+            }
+        }
+    }
+
     def Scope "Looks"
     {
+        def Material "Green"
+        {
+            token outputs:surface.connect = </World/Looks/Green/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.05, 0.8, 0.1)
+                token outputs:surface
+            }
+        }
+
         def Material "Blue"
         {
             token outputs:surface.connect = </World/Looks/Blue/Surface.outputs:surface>

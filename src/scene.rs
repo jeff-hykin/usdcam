@@ -1317,6 +1317,11 @@ impl Materials<'_> {
             .bound_material("", true)
             .ok()
             .flatten();
+        self.of_bound(prim, bound)
+    }
+
+    /// `of` with the material already found (a coarser lod level's gprim, bound by the stage's looks).
+    fn of_bound(&mut self, prim: &usd::Prim, bound: Option<openusd_schemas::shade::Material>) -> usize {
         // A displayColor varying over the gprim is drawn per vertex, so the material's own color is white.
         let varying = bound.is_none() && varying_colors(prim).is_some();
         let shown = if varying { Vec3::ONE } else { display_color(prim).unwrap_or(Vec3::splat(0.5)) };
@@ -1712,6 +1717,19 @@ impl Model {
             .collect();
         Ok(Model { stage, root, gprims })
     }
+}
+
+/// The material path a layer of `sites` (strongest first) binds at `prim`'s place under the stage's lod prim `root`, `prim` being a gprim of that group's `model_root` read alone.
+fn stage_binding(sites: &[usd::SpecSite], model_root: &usd::Prim, root: &usd::Prim, prim: &usd::Prim) -> Option<sdf::Path> {
+    let relative = prim.path().make_relative(model_root.path());
+    let binding = root.path().append_path(relative).ok()?.append_property("material:binding").ok()?;
+    sites.iter().find_map(|site| {
+        let list = site.layer.relationship(binding.clone()).ok().flatten()?.target_path_list().ok().flatten()?;
+        let found = [list.explicit_items(), list.prepended_items(), list.added_items(), list.appended_items()]
+            .into_iter()
+            .find_map(|items| items.first().cloned());
+        found
+    })
 }
 
 /// The model a lod group's prim references: the layer and root spec in its stack that declares the `lod` variant set (the referenced asset's default prim).
@@ -2342,6 +2360,13 @@ pub(crate) fn load_portion(
             .then(|| dominant.get(&(group as u32)))
             .flatten()
             .and_then(|counts| counts.iter().max_by_key(|&(m, n)| (*n, std::cmp::Reverse(*m))).map(|(&m, _)| m));
+        // The stage's own opinions at the group's prim (its root layer stack: the looks layers), where a coarser level's binding is looked up.
+        let looks_sites: Vec<usd::SpecSite> = root
+            .prim_stack()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|site| site.path == *root.path())
+            .collect();
         for (index, name) in names.iter().enumerate() {
             if name == selected {
                 continue;
@@ -2383,12 +2408,32 @@ pub(crate) fn load_portion(
                     .flatten()
                     .map(|t| t.as_str().to_string())
                     .unwrap_or_default();
+                // The material the stage's looks bind at this gprim's path under the group's prim (they may dress every level), else the dominant one.
+                let looked = stage_binding(&looks_sites, &model.root, root, prim)
+                    .and_then(|path| openusd_schemas::shade::Material::get(materials.stage, path).ok().flatten())
+                    .map(|bound| {
+                        let mut on_stage = Materials {
+                            stage: materials.stage,
+                            outer: None,
+                            prefix: String::new(),
+                            textures,
+                            known: std::mem::take(&mut model_materials.known),
+                            list: std::mem::take(&mut model_materials.list),
+                            bound: HashMap::new(),
+                            surfaces: std::mem::take(&mut materials.surfaces),
+                        };
+                        let index = on_stage.of_bound(prim, Some(bound));
+                        model_materials.known = on_stage.known;
+                        model_materials.list = on_stage.list;
+                        materials.surfaces = on_stage.surfaces;
+                        index
+                    });
                 gather.gprim_full(
                     prim,
                     &kind,
                     Some((group as u32, index as u8)),
                     Some(carrier),
-                    material,
+                    looked.or(material),
                     &mut Context {
                         style,
                         body_of: &|_| None,

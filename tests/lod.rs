@@ -16,7 +16,7 @@ fn project(lens: &Pinhole, pose: &Pose, point: [f32; 3]) -> (u32, u32) {
 }
 
 /// The colors at the front of each placement's body and tyre, drawn at the given lod threshold (huge: the coarsest variant).
-fn colors(lod_pixels: f32) -> [[u8; 3]; 4] {
+fn colors(lod_pixels: f32) -> [[u8; 3]; 6] {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lod.usda");
     let look = Look { lod_pixels, ..Look::default() };
     let stage = Stage::open(path, &look, &Default::default()).unwrap();
@@ -25,7 +25,7 @@ fn colors(lod_pixels: f32) -> [[u8; 3]; 4] {
     let mut camera = Camera::new(&stage, lens, look).unwrap();
     let pose = Pose::look_at([0.0, -8.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
     let image = camera.render(&pose).unwrap();
-    [[-1.5, 1.5], [-1.5, 0.5], [1.5, 1.5], [1.5, 0.5]].map(|[x, z]| {
+    [[-1.5, 1.5], [-1.5, 0.5], [1.5, 1.5], [1.5, 0.5], [4.5, 1.5], [4.5, 0.5]].map(|[x, z]| {
         let (u, v) = project(&pinhole, &pose, [x, -0.5, z]);
         pixel(&image, u, v)
     })
@@ -54,10 +54,16 @@ fn a_painted_look_keeps_its_own_materials_at_every_lod() {
 
 #[test]
 fn a_look_the_stage_rebinds_draws_its_coarser_variants_with_the_stages_material() {
-    let [.., body, tyre] = colors(0.0);
+    let [_, _, body, tyre, _, _] = colors(0.0);
     assert!(blue(body) && dark(tyre), "the selected variant: the stage's blue body, the model's black tyre: {body:?} {tyre:?}");
-    let [.., body, tyre] = colors(1.0e6);
+    let [_, _, body, tyre, _, _] = colors(1.0e6);
     assert!(blue(body) && blue(tyre), "the coarser variant: all the stage's blue: {body:?} {tyre:?}");
+}
+
+#[test]
+fn a_look_the_stage_binds_at_every_level_draws_each_coarser_part_with_its_own_binding() {
+    let [.., body, tyre] = colors(1.0e6);
+    assert!(blue(body) && green(tyre), "the coarser variant: the stage's blue body and green tyre, not one material for all: {body:?} {tyre:?}");
 }
 
 /// lod_moving.usda drawn with its Agent a moving body posed at `agent` (world from body), seen from `eye` looking at `target`.
