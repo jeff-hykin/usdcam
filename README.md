@@ -103,7 +103,9 @@ Every memory limit is a field of `Look::memory` (`usdcam::Memory`; sizes in mega
 | `upload_batch_megabytes` | 256 | Textures handed to the GPU an update while loading and streaming. |
 | `upload_piece_megabytes` | 64 | An image at least this large is written to the GPU this much at a time. |
 
-`Look::lamp_distance` (default 40; 0: off) leaves out lamps farther than that from every camera, as games draw lights only so far: on a map with more lamps than a view needs (a 3 x 3 grid of the street, 198 lamps, 2 cameras on an M5 Max) 150 m took 40 fps to 50. A lamp fades in over `Look::lamp_fade` meters inside that distance (default 10; 0: on at once), so lamps come on gradually as a camera nears rather than popping on.
+By default a camera draws as games like GTA V do at their usual settings: one sample a pixel (`Look::samples` 1) with FXAA over the finished image (`Look::fxaa`), no contact shadow (`Look::contact_shadows` off: the stage's `dimos:look:contactShadow` is not drawn), lamps within 25 m of a camera (`Look::lamp_distance`), and the two lamps nearest the camera casting shadows (`dimos:look:lampShadows`, 2). On an RTX 5070 laptop (one 1080p camera, the night street with 216 moving bodies) this draws at 265 fps; four samples, contact shadows and 40 m lamps at 173.
+
+`Look::lamp_distance` (default 25; 0: off) leaves out lamps farther than that from every camera, as games draw lights only so far: on a map with more lamps than a view needs (a 3 x 3 grid of the street, 198 lamps, 2 cameras on an M5 Max) 150 m took 40 fps to 50. A lamp fades in over `Look::lamp_fade` meters inside that distance (default 10; 0: on at once), so lamps come on gradually as a camera nears rather than popping on.
 
 `Look::bloom_size` (512) sets the largest picture bloom spreads light in: smaller is cheaper, its glow coarser.
 

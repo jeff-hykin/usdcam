@@ -83,8 +83,7 @@ fn under_over_open(contact: f32, slab_x: f32) -> f32 {
     // Low and in front, so the ground under each slab's near edge shows.
     let lens = Lens::from_fovy(640, 480, 60.0);
     let pose = Pose::look_at([slab_x, -6.0, 1.5], [slab_x, 0.0, 0.2], [0.0, 0.0, 1.0]);
-    let mut look = Look::default();
-    look.samples = 1;
+    let look = Look { samples: 1, contact_shadows: true, ..Look::default() };
     let image = Camera::new(&stage, lens.clone(), look).unwrap().render(&pose).unwrap();
     let under = at(&image, &lens, &pose, [slab_x, -0.3, 0.0]) as f32;
     let open = at(&image, &lens, &pose, [slab_x + 1.5, -0.3, 0.0]) as f32;
@@ -136,7 +135,7 @@ fn something_at_the_lens_does_not_darken_the_ground_ahead() {
         }
         let lens = Lens::from_fovy(640, 480, 60.0);
         let pose = Pose::look_at([0.0, 0.0, 0.5], [0.0, 1.2, 0.0], [0.0, 0.0, 1.0]);
-        let look = Look { samples: 1, contact_near, reflections: None, ..Look::default() };
+        let look = Look { samples: 1, contact_shadows: true, contact_near, reflections: None, ..Look::default() };
         let image = Camera::new(&stage, lens.clone(), look).unwrap().render(&pose).unwrap();
         at(&image, &lens, &pose, [0.0, 1.0, 0.0])
     };

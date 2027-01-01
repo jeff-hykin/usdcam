@@ -55,6 +55,9 @@ pub struct Look {
     /// FXAA smooths edges over the finished image, one pass over every pixel (with Bevy's SSAO, which brings SMAA,
     /// it is not drawn).
     pub fxaa: bool,
+    /// The stage's contact shadow (`dimos:look:contactShadow`, a ray straight up from each surface through the depth
+    /// buffer) is drawn; off: it is not, whatever the stage says.
+    pub contact_shadows: bool,
     pub textures: bool,
     pub tone_map: ToneMap,
     pub headlight: Headlight,
@@ -135,8 +138,9 @@ impl Default for Look {
         Look {
             shadows: true,
             shadow_size: 2048,
-            samples: 4,
-            fxaa: false,
+            samples: 1,
+            fxaa: true,
+            contact_shadows: false,
             textures: true,
             tone_map: ToneMap::Stage,
             headlight: Headlight::Unlit,
@@ -147,7 +151,7 @@ impl Default for Look {
             lod_hysteresis: 0.15,
             memory: Memory::default(),
             bloom_size: 512,
-            lamp_distance: 40.0,
+            lamp_distance: 25.0,
             lamp_fade: 10.0,
             draw_distance: 0.0,
             cell_size: 64.0,
@@ -381,6 +385,10 @@ impl Look {
             Headlight::Off => Some(false),
             Headlight::Unlit => None,
         };
+        let mut grade = scene.grade;
+        if !self.contact_shadows {
+            grade.occlusion.contact = 0.0;
+        }
         Options {
             lens,
             near: self.near,
@@ -391,7 +399,7 @@ impl Look {
             tone_map,
             headlight,
             lamps: self.scene_lamps.or(scene.scene_lamps).unwrap_or(false),
-            grade: scene.grade,
+            grade,
             style: style.clone(),
             cull: true,
             format: crate::render::Format::Rgb,
