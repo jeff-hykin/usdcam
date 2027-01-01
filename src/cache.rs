@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placement, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM18";
+const MAGIC: &[u8; 8] = b"USDCAM19";
 
 /// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another. It holds a few stages' scenes
 /// and bakes (a street's bake is about 3.5 GB): under one bake, each stage written evicts the last one's, and every
@@ -92,6 +92,7 @@ struct Header {
     placements: Vec<Placement>,
     lods: Vec<LodGroup>,
     sun: Option<scene::Sun>,
+    fill_suns: Vec<scene::Sun>,
     dome: Option<scene::Dome>,
     lamps: Vec<scene::Lamp>,
     tone_map: Option<String>,
@@ -223,6 +224,7 @@ fn read_full(file: &Path) -> Option<(Scene, Vec<String>, Option<f32>)> {
         placements: header.placements,
         lods: header.lods,
         sun: header.sun,
+        fill_suns: header.fill_suns,
         dome: header.dome,
         lamps: header.lamps,
         tone_map: header.tone_map,
@@ -283,6 +285,7 @@ fn write_full(file: &Path, scene: &Scene, layers: &[String], exposure: Option<f3
         placements: scene.placements.clone(),
         lods: scene.lods.clone(),
         sun: scene.sun.clone(),
+        fill_suns: scene.fill_suns.clone(),
         dome: scene.dome.clone(),
         lamps: scene.lamps.clone(),
         tone_map: scene.tone_map.clone(),
@@ -650,9 +653,9 @@ fn cook_regions(
         let cached = reuse.then(|| read_header(&file)).flatten().and_then(|h| {
             let exposure = h.exposure?;
             let layers = h.layers.into_iter().map(|l| l.file).collect();
-            Some(((h.bounds.0.into(), h.bounds.1.into()), layers, h.lamps, exposure, h.sun, h.dome))
+            Some(((h.bounds.0.into(), h.bounds.1.into()), layers, h.lamps, exposure, h.sun, h.fill_suns, h.dome))
         });
-        let (bounds, region_layers, region_lamps, region_exposure, sun, dome) = match cached {
+        let (bounds, region_layers, region_lamps, region_exposure, sun, fill_suns, dome) = match cached {
             Some(cached) => cached,
             None => {
                 let (mut scene, region_layers, region_exposure, stage) = scene::load_portion(path, scene::Portion::Region(region), Some(&shared), body_of, textures, sun_strength, style)?;
@@ -660,7 +663,7 @@ fn cook_regions(
                 held = stage;
                 semantics.adopt(&mut scene.semantics);
                 write_with_exposure(&file, &scene, &region_layers, region_exposure)?;
-                (scene.bounds, region_layers, std::mem::take(&mut scene.lamps), region_exposure, scene.sun.take(), scene.dome.take())
+                (scene.bounds, region_layers, std::mem::take(&mut scene.lamps), region_exposure, scene.sun.take(), std::mem::take(&mut scene.fill_suns), scene.dome.take())
             }
         };
         let scale = if region_exposure > 0.0 { exposure / region_exposure } else { 1.0 };
@@ -669,6 +672,7 @@ fn cook_regions(
             l
         }));
         base.sun = base.sun.take().or(sun);
+        base.fill_suns.extend(fill_suns);
         base.dome = base.dome.take().or(dome);
         layers.extend(region_layers.iter().cloned());
         read.push((region.clone(), file, bounds, region_layers));

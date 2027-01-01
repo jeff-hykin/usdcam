@@ -800,6 +800,7 @@ mod tests {
         stage.scene.grade.bake = true;
         stage.scene.grade.night.lamp_shadows = lamp_shadows;
         stage.scene.sun = None;
+        stage.scene.fill_suns.clear();
         if let Some(dome) = stage.scene.dome.as_mut() {
             dome.radiance *= 0.05;
         }

@@ -1549,6 +1549,7 @@ mod tests {
             placements: vec![Placement { mesh: 0, material: 0, body: Some(3), transform: glam::Mat4::IDENTITY, lod: None, prim: String::new() }],
             lods: Vec::new(),
             sun: None,
+            fill_suns: Vec::new(),
             dome: None,
             lamps: Vec::new(),
             tone_map: None,

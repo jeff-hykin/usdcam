@@ -391,6 +391,8 @@ pub struct Scene {
     pub placements: Vec<Placement>,
     pub lods: Vec<LodGroup>,
     pub sun: Option<Sun>,
+    /// The stage's other DistantLights, unshadowed (`sun` is its brightest).
+    pub fill_suns: Vec<Sun>,
     /// The dome: the ambient light on every surface and the sky behind them.
     pub dome: Option<Dome>,
     pub lamps: Vec<Lamp>,
@@ -739,6 +741,7 @@ impl Scene {
             placements: Vec::new(),
             lods: Vec::new(),
             sun: None,
+            fill_suns: Vec::new(),
             dome: None,
             lamps: Vec::new(),
             tone_map: None,
@@ -2137,7 +2140,7 @@ pub(crate) fn load_portion(
     let mut lod_roots: Vec<(String, u32)> = Vec::new();
     // Each group's root prim, its authored variant and every variant's name.
     let mut lod_prims: Vec<(usd::Prim, String, Vec<String>)> = Vec::new();
-    let (mut sun, mut dome, mut lamps) = (None, None, Vec::new());
+    let (mut suns, mut dome, mut lamps) = (Vec::new(), None, Vec::new());
     let mut settings = None;
     let mut bodies: HashMap<String, Option<(usize, bool, DMat4)>> = HashMap::new();
     let mut hidden = HashMap::new();
@@ -2200,7 +2203,7 @@ pub(crate) fn load_portion(
                         };
                         let irradiance = light * sun_strength * disc / PI * diffuse;
                         let shadows = flag(&prim, "inputs:shadow:enable").unwrap_or(true);
-                        sun.get_or_insert(Sun {
+                        suns.push(Sun {
                             direction,
                             irradiance,
                             shadows,
@@ -2221,12 +2224,17 @@ pub(crate) fn load_portion(
                                         .powi(2)
                             }
                         } as f32;
-                        // A Lambert emitter's intensity is its radiance times the area it shows; normalized, its power is the same whatever its size.
-                        let shown = if normalized { 1.0 } else { area };
+                        // A Lambert emitter's intensity is its radiance times the area it shows; normalized (as Cycles), its power is the same whatever its size: a sphere's radiance over its whole surface, four times the disc it shows.
+                        let shown = match (normalized, kind.as_str()) {
+                            (false, _) => area,
+                            (true, "SphereLight") => 0.25,
+                            (true, _) => 1.0,
+                        };
                         lamps.push(Lamp {
                             position: placed.transform_point3(DVec3::ZERO).as_vec3(),
                             axis: placed.transform_vector3(DVec3::NEG_Z).normalize().as_vec3(),
-                            intensity: light * shown * diffuse,
+                            // Over pi: the share of it a Lambert surface sends back toward the camera, as Cycles lights the same stage.
+                            intensity: light * shown * diffuse / PI,
                             omni: kind == "SphereLight",
                             cone: number(&prim, "inputs:shaping:cone:angle")
                                 .filter(|a| *a < 90.0)
@@ -2553,9 +2561,12 @@ pub(crate) fn load_portion(
         },
     };
     // The camera's exposure scales every light it sees.
-    if let Some(sun) = &mut sun {
+    for sun in &mut suns {
         sun.irradiance *= exposure * grade.night.moon_strength;
     }
+    // The brightest DistantLight is the sun (its shadow drawn); the rest light the stage unshadowed, as Blender sums them.
+    let brightest = (0..suns.len()).max_by(|&a, &b| suns[a].irradiance.max_element().total_cmp(&suns[b].irradiance.max_element()));
+    let sun = brightest.map(|k| suns.remove(k));
     if let Some(dome) = &mut dome {
         dome.radiance *= exposure;
     }
@@ -2583,6 +2594,7 @@ pub(crate) fn load_portion(
             placements,
             lods,
             sun,
+            fill_suns: suns,
             dome,
             lamps,
             tone_map,
@@ -2658,6 +2670,7 @@ impl Merged {
             l
         }));
         scene.sun = scene.sun.take().or(region.sun);
+        scene.fill_suns.extend(region.fill_suns);
         scene.dome = scene.dome.take().or(region.dome);
         scene.bounds = (scene.bounds.0.min(region.bounds.0), scene.bounds.1.max(region.bounds.1));
         scene.shadowless.extend(region.shadowless);
@@ -2686,7 +2699,7 @@ pub fn split_grid(scene: Scene, size: f32) -> (Scene, Vec<(GridKey, Scene)>) {
             ((middle.x / size).floor() as i32, (middle.y / size).floor() as i32)
         })
     };
-    let Scene { materials, parts, meshes, placements, lods, sun, dome, lamps, tone_map, scene_lamps, grade, bounds: _, shadowless, splats, mut semantics } = scene;
+    let Scene { materials, parts, meshes, placements, lods, sun, fill_suns, dome, lamps, tone_map, scene_lamps, grade, bounds: _, shadowless, splats, mut semantics } = scene;
     let group_cell: Vec<Option<GridKey>> = lods
         .iter()
         .map(|g| if g.body.is_some() { None } else { cell_of(g.center - g.radius, g.center + g.radius) })
@@ -2800,6 +2813,7 @@ pub fn split_grid(scene: Scene, size: f32) -> (Scene, Vec<(GridKey, Scene)>) {
             placements,
             lods: kept_lods,
             sun: None,
+            fill_suns: Vec::new(),
             dome: None,
             lamps: Vec::new(),
             tone_map: tone_map.clone(),
@@ -2819,7 +2833,7 @@ pub fn split_grid(scene: Scene, size: f32) -> (Scene, Vec<(GridKey, Scene)>) {
     base.semantics.objects = std::mem::take(&mut semantics.objects);
     base.semantics.classes = std::mem::take(&mut semantics.classes);
     base.semantics.object_of.extend(semantics.object_of);
-    (Scene { sun, dome, lamps, splats, ..base }, cells)
+    (Scene { sun, fill_suns, dome, lamps, splats, ..base }, cells)
 }
 
 pub(crate) fn material_key(m: &Material) -> String {

@@ -65,7 +65,7 @@ pub struct Look {
     pub near: f32,
     /// A sun (DistantLight) shines this many times its USD irradiance (4 matches Blender's renders of the same stage).
     pub sun_strength: f32,
-    /// The stage's lamps (Rect/Disk/SphereLight) light it; None: as its RenderSettings say (`dimos:look:sceneLamps`), else off.
+    /// The stage's lamps (Rect/Disk/SphereLight) light it; None: as its RenderSettings say (`dimos:look:sceneLamps`), else on (as Blender lights it).
     pub scene_lamps: Option<bool>,
     /// A prim with a `lod` variant set is drawn a variant coarser each time its size on screen halves below this many pixels (0: always the most detailed).
     pub lod_pixels: f32,
@@ -398,7 +398,7 @@ impl Look {
             fxaa: self.fxaa,
             tone_map,
             headlight,
-            lamps: self.scene_lamps.or(scene.scene_lamps).unwrap_or(false),
+            lamps: self.scene_lamps.or(scene.scene_lamps).unwrap_or(true),
             grade,
             style: style.clone(),
             cull: true,

@@ -157,7 +157,7 @@ pub(crate) fn lamp_shaping(off_axis: f32, cone: f32, softness: f32) -> f32 {
 /// The light a surface facing `n` at `p` takes (usdcam's units): the ambient, the sun's and each lamp's by their cosine there,
 /// no shadows (what a block's stand-in is drawn with, `hlod::Proxy::mesh`).
 pub(crate) fn surface_light(scene: &Scene, ambient: glam::Vec3, lamps_on: bool, p: glam::Vec3, n: glam::Vec3) -> glam::Vec3 {
-    let mut light = ambient + scene.sun.as_ref().map_or(glam::Vec3::ZERO, |s| s.irradiance * n.dot(-s.direction.normalize_or(glam::Vec3::NEG_Z)).max(0.0));
+    let mut light = ambient + scene.sun.iter().chain(&scene.fill_suns).map(|s| s.irradiance * n.dot(-s.direction.normalize_or(glam::Vec3::NEG_Z)).max(0.0)).sum::<glam::Vec3>();
     for l in scene.lamps.iter().filter(|_| lamps_on) {
         let peak = l.intensity.max_element();
         let reach2 = lamp_reach(peak).powi(2);
@@ -175,7 +175,7 @@ pub(crate) fn surface_light(scene: &Scene, ambient: glam::Vec3, lamps_on: bool, 
 }
 
 pub(crate) fn light_at(scene: &Scene, ambient: glam::Vec3, lamps_on: bool, p: glam::Vec3) -> glam::Vec3 {
-    let mut light = ambient + scene.sun.as_ref().map_or(glam::Vec3::ZERO, |s| s.irradiance);
+    let mut light = ambient + scene.sun.iter().chain(&scene.fill_suns).map(|s| s.irradiance).sum::<glam::Vec3>();
     for l in scene.lamps.iter().filter(|_| lamps_on) {
         let peak = l.intensity.max_element();
         let to = p - l.position;
@@ -1716,7 +1716,7 @@ pub(crate) fn build(
     let carried_by = |body: Option<usize>| body.filter(|b| moving.contains(b));
 
     let lamps_on = options.lamps && !scene.lamps.is_empty();
-    let lit_by_stage = scene.sun.is_some() || scene.dome.is_some() || lamps_on;
+    let lit_by_stage = scene.sun.is_some() || !scene.fill_suns.is_empty() || scene.dome.is_some() || lamps_on;
     let headlight_on = options.headlight.unwrap_or(!lit_by_stage);
     let still = |body: Option<usize>| drawn(body) && carried_by(body).is_none();
     // The look's bake: still geometry's light from the lamps and the sky, as the live lights below would give it.
@@ -1995,6 +1995,20 @@ pub(crate) fn build(
                 CascadeShadowConfigBuilder { maximum_distance: (high - low).length().max(1.0), ..default() }.build()
             },
             if moon_live { RenderLayers::layer(0) } else { RenderLayers::from_layers(&[0, STILL_LAYER]) },
+            Transform::IDENTITY.looking_to(d, if d.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z }),
+        ));
+    }
+    for fill in &scene.fill_suns {
+        let d = vec3(fill.direction).normalize_or(Vec3::NEG_Z);
+        let peak = fill.irradiance.max_element().max(1e-9);
+        world.spawn((
+            DirectionalLight {
+                illuminance: pi * peak,
+                color: Color::linear_rgb(fill.irradiance.x / peak, fill.irradiance.y / peak, fill.irradiance.z / peak),
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            RenderLayers::from_layers(&[0, STILL_LAYER]),
             Transform::IDENTITY.looking_to(d, if d.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z }),
         ));
     }
@@ -2663,6 +2677,7 @@ mod tests {
             placements: Vec::new(),
             lods: Vec::new(),
             sun: None,
+            fill_suns: Vec::new(),
             dome: None,
             lamps: vec![downlight(60f32.to_radians().cos())],
             tone_map: None,

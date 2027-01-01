@@ -36,6 +36,7 @@ fn stage() -> (Scene, Lamp) {
         placements: vec![Placement { mesh: 0, material: 0, body: None, transform: Mat4::from_scale_rotation_translation(Vec3::new(2., 2., 2.), Default::default(), Vec3::new(4., -1., 0.)), lod: None, prim: String::new() }],
         lods: Vec::new(),
         sun: None,
+        fill_suns: Vec::new(),
         dome: None,
         lamps: vec![lamp.clone()],
         tone_map: None,

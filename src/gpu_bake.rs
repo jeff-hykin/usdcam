@@ -612,6 +612,7 @@ mod tests {
             materials: Vec::new(),
             lods: Vec::new(),
             sun: None,
+            fill_suns: Vec::new(),
             dome: None,
             lamps: Vec::new(),
             tone_map: None,
