@@ -66,7 +66,7 @@ pub struct Options {
     pub shadows: bool,
     /// Texels on a side of the sun's shadow map (each of Bevy's cascades).
     pub shadow_size: u32,
-    /// Multisamples a pixel (1 or 4).
+    /// Multisamples a pixel (1, 2 or 4).
     pub samples: u32,
     /// The tone curve: "agx", "neutral", "linear", "none" ("filmic" is shown without one), None: the raw clipped light MuJoCo writes.
     pub tone_map: Option<String>,
@@ -1115,7 +1115,7 @@ impl Engine {
             camera.insert((Msaa::Off, Smaa::default()));
             camera.insert(ScreenSpaceAmbientOcclusion { radius: occlusion.radius.max(1e-3), ..default() });
         } else {
-            camera.insert(if options.samples > 1 { Msaa::Sample4 } else { Msaa::Off });
+            camera.insert(match options.samples { 0 | 1 => Msaa::Off, 2 | 3 => Msaa::Sample2, _ => Msaa::Sample4 });
         }
         if occlusion.on() && occlusion.contact > 0.0 {
             // The contact ray (straight up, `shaders/baked_ao.wesl`) reaches contactDistance. The depth buffer has no

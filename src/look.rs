@@ -50,7 +50,7 @@ pub struct Look {
     pub shadows: bool,
     /// Texels on a side of the sun's shadow map.
     pub shadow_size: u32,
-    /// Multisamples a pixel (1 or 4).
+    /// Multisamples a pixel (1, 2 or 4).
     pub samples: u32,
     pub textures: bool,
     pub tone_map: ToneMap,
