@@ -916,7 +916,7 @@ fn early_gpu(settings: &WgpuSettings) -> Option<RenderResources> {
     thread.join().ok()
 }
 
-fn headless(memory: &crate::look::Memory, parallel_systems: bool, early: Option<RenderResources>) -> Result<SubApps, String> {
+fn headless(memory: &crate::look::Memory, parallel_systems: bool, indirect_drawing: bool, early: Option<RenderResources>) -> Result<SubApps, String> {
     let mut app = App::new();
     let settings = wgpu_settings(memory);
     app.add_plugins(
@@ -963,6 +963,22 @@ fn headless(memory: &crate::look::Memory, parallel_systems: bool, early: Option<
     if app.get_sub_app(RenderApp).is_none() {
         return Err("no GPU adapter: Bevy's renderer did not start".into());
     }
+    // Lamp shadows batched on the CPU too (`Look::indirect_drawing` off): Bevy builds spot and point lamp shadows'
+    // draws on the GPU whenever the GPU can, whatever the cameras ask, remaking a few buffers and a bind group for
+    // each material in them every frame (CudaLaptop, 1 camera 1080p, one sample, 2 lamp shadows: 205 -> 228 fps).
+    if !indirect_drawing {
+        fn cpu_batched_lamp_shadows(support: Option<bevy::ecs::system::ResMut<bevy::render::batching::gpu_preprocessing::GpuPreprocessingSupport>>) {
+            use bevy::render::batching::gpu_preprocessing::GpuPreprocessingMode;
+            if let Some(mut support) = support {
+                if support.max_supported_mode == GpuPreprocessingMode::Culling {
+                    support.max_supported_mode = GpuPreprocessingMode::PreprocessingOnly;
+                }
+            }
+        }
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            render.add_systems(bevy::render::Render, cpu_batched_lamp_shadows.in_set(bevy::render::RenderSystems::ExtractCommands));
+        }
+    }
     // Every schedule on the drawing thread (`Look::parallel_systems` off): no wait on a pool thread for each system.
     if !parallel_systems {
         fn on_this_thread(world: &mut bevy::ecs::world::World) {
@@ -988,7 +1004,7 @@ impl Engine {
         let early = early_gpu(&wgpu_settings(&options.memory));
         let mut apps = {
             let _made_or_destroyed = GPU_LIFETIME.lock().unwrap_or_else(|p| p.into_inner());
-            Apps::new(headless(&options.memory, options.parallel_systems, early)?)?
+            Apps::new(headless(&options.memory, options.parallel_systems, options.indirect_drawing, early)?)?
         };
         let render = apps.worlds().1.ok_or("no render app")?;
         let device = render.resource::<RenderDevice>().wgpu_device().clone();
