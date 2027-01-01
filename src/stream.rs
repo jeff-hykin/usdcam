@@ -55,15 +55,25 @@ impl File {
         (level..self.levels).map(|l| self.level_bytes(l)).sum()
     }
 
-    /// The coarsest level a texture can start at (a block-compressed texture's size is whole blocks).
+    /// Whether a texture can start at `level` (a block-compressed texture's size is whole blocks).
+    fn startable(&self, level: u32) -> bool {
+        let (w, h) = self.level_dims(level);
+        w % 4 == 0 && h % 4 == 0
+    }
+
+    /// The coarsest level a texture can start at.
     pub fn coarsest(&self) -> u32 {
-        (0..self.levels)
-            .rev()
-            .find(|&l| {
-                let (w, h) = self.level_dims(l);
-                w % 4 == 0 && h % 4 == 0
-            })
-            .unwrap_or(0)
+        (0..self.levels).rev().find(|&l| self.startable(l)).unwrap_or(0)
+    }
+
+    /// The nearest level at or finer than `level` a texture can start at (256x392's 64x98 cannot: its 128x196).
+    fn startable_finer(&self, level: u32) -> u32 {
+        (0..=level).rev().find(|&l| self.startable(l)).unwrap_or(0)
+    }
+
+    /// The nearest level coarser than `level` a texture can start at, if any.
+    fn startable_coarser(&self, level: u32) -> Option<u32> {
+        (level + 1..self.levels).find(|&l| self.startable(l))
     }
 
     /// The texture with `level` its finest, read from the file.
@@ -143,7 +153,7 @@ impl Plan {
                     let ratio = u.uv_per_meter * side * distance / view.focal;
                     finest = finest.min(if ratio <= 1.0 { 0 } else { ratio.log2().floor() as u32 });
                 }
-                finest
+                file.startable_finer(finest)
             })
             .collect();
         if let Some(budget) = self.budget {
@@ -152,8 +162,9 @@ impl Plan {
             while total > budget {
                 // The largest at its level gives a level up.
                 let Some(&(i, file)) = files.iter().filter(|&&(i, f)| wanted[i] < f.coarsest()).max_by_key(|&&(i, f)| f.level_bytes(wanted[i])) else { break };
-                total -= file.level_bytes(wanted[i]);
-                wanted[i] += 1;
+                let Some(next) = file.startable_coarser(wanted[i]) else { break };
+                total -= (wanted[i]..next).map(|l| file.level_bytes(l)).sum::<usize>();
+                wanted[i] = next;
             }
         }
         wanted
@@ -486,4 +497,21 @@ pub(crate) fn uses(scene: &crate::scene::Scene, drawn: &dyn Fn(Option<usize>) ->
         out.entry(p.material).or_default().push(Use { center, radius, body: p.body, uv_per_meter: density / scale * st_scale(p.material) });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_texture_starts_only_at_levels_of_whole_blocks() {
+        // 256x392's levels: 256x392, 128x196, 64x98, 32x49, 16x24, 8x12, 4x6, 2x3, 1x1; 64x98 and 32x49 are not whole 4x4 blocks.
+        let file = File { path: Default::default(), format: TextureFormat::Bc1RgbaUnormSrgb, width: 256, height: 392, levels: 9, sampler: ImageSampler::Default };
+        assert_eq!(file.coarsest(), 5);
+        assert_eq!(file.startable_finer(2), 1);
+        assert_eq!(file.startable_finer(3), 1);
+        assert_eq!(file.startable_finer(4), 4);
+        assert_eq!(file.startable_coarser(1), Some(4));
+        assert_eq!(file.startable_coarser(5), None);
+    }
 }
