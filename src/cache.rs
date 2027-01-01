@@ -1,6 +1,6 @@
 //! A loaded scene kept on disk, so the next load of an unchanged stage reads its triangles back instead of composing the USD again.
 //!
-//! One file per stage and load settings, in `$USDCAM_CACHE` (`off` turns it off), else `$XDG_CACHE_HOME/usdcam` or `~/.cache/usdcam`. It is used only while every layer the stage composed has the size and modification time it had when the file was written.
+//! One file per stage and load settings, in `$USDCAM_CACHE` (`off` turns it off), else `$XDG_CACHE_HOME/usdcam` or `~/.cache/usdcam`. It is used only while every layer the stage composed has the content it had when the file was written: the same size and modification time, or, when only its time changed (a layer written again with the same bytes), the same hash of its bytes.
 //!
 //! A part's triangles are stored indexed (each distinct vertex once), and the directory is kept under `$USDCAM_CACHE_MAX_GB` (16 GB by default) by deleting the least recently used files.
 
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{self, BodyOf, Grade, LodGroup, Material, Mesh, Part, Placement, Scene, Style, Vertex};
 
-const MAGIC: &[u8; 8] = b"USDCAM16";
+const MAGIC: &[u8; 8] = b"USDCAM17";
 
 /// The cache's default cap on its total size, bytes; `$USDCAM_CACHE_MAX_GB` sets another. It holds a few stages' scenes
 /// and bakes (a street's bake is about 3.5 GB): under one bake, each stage written evicts the last one's, and every
@@ -33,7 +33,7 @@ pub fn directory() -> Option<PathBuf> {
     }
 }
 
-/// A file's size and modification time (ns), what says it changed.
+/// A file's size and modification time (ns), what says at a glance it changed.
 fn stamp(path: &str) -> Option<(u64, u128)> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta
@@ -45,9 +45,41 @@ fn stamp(path: &str) -> Option<(u64, u128)> {
     Some((meta.len(), modified))
 }
 
+/// A hash of a file's bytes.
+fn content_hash(path: &str) -> Option<u64> {
+    let mut h = DefaultHasher::new();
+    std::fs::read(path).ok()?.hash(&mut h);
+    Some(h.finish())
+}
+
+/// A layer as a cached file was made from it: its size and modification time, and a hash of its bytes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Layer {
+    file: String,
+    size: u64,
+    modified: u128,
+    hash: u64,
+}
+
+impl Layer {
+    fn of(file: &str) -> Option<Layer> {
+        let (size, modified) = stamp(file)?;
+        Some(Layer { file: file.to_string(), size, modified, hash: content_hash(file)? })
+    }
+
+    /// Whether the file still holds what it did: its size and time unchanged, or its time alone changed (written
+    /// again, as a scene's tools rewrite a layer with the same content) and its bytes hash the same.
+    fn unchanged(&self) -> bool {
+        match stamp(&self.file) {
+            Some((size, modified)) if size == self.size => modified == self.modified || content_hash(&self.file) == Some(self.hash),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Header {
-    layers: Vec<(String, u64, u128)>,
+    layers: Vec<Layer>,
     materials: Vec<Material>,
     /// Per part: its body, material, distinct vertices and triangle corners.
     parts: Vec<(Option<usize>, usize, usize, usize)>,
@@ -131,10 +163,8 @@ fn read_full(file: &Path) -> Option<(Scene, Vec<String>, Option<f32>)> {
     let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
     let (header, mut vertices) = (rest.get(..length)?, rest.get(length..)?);
     let header: Header = serde_json::from_slice(header).ok()?;
-    for (layer, size, modified) in &header.layers {
-        if stamp(layer) != Some((*size, *modified)) {
-            return None;
-        }
+    if !unchanged(&header.layers) {
+        return None;
     }
     let width = std::mem::size_of::<Vertex>();
     let mut next = |unique: usize, count: usize| -> Option<Vec<Vertex>> {
@@ -184,7 +214,7 @@ fn read_full(file: &Path) -> Option<(Scene, Vec<String>, Option<f32>)> {
     if let Ok(handle) = std::fs::File::options().append(true).open(file) {
         let _ = handle.set_modified(std::time::SystemTime::now());
     }
-    let layers = header.layers.iter().map(|(layer, _, _)| layer.clone()).collect();
+    let layers = header.layers.iter().map(|l| l.file.clone()).collect();
     let scene = Scene {
         shadowless: header.shadowless.into_iter().collect(),
         materials: header.materials,
@@ -232,11 +262,7 @@ fn write_full(file: &Path, scene: &Scene, layers: &[String], exposure: Option<f3
     let shared: Vec<(Vec<Vertex>, Vec<u32>)> =
         scene.meshes.iter().map(|m| self::indexed(&m.vertices)).collect();
     let header = Header {
-        layers: layers
-            .iter()
-            .map(|l| stamp(l).map(|(size, modified)| (l.clone(), size, modified)))
-            .collect::<Option<_>>()
-            .ok_or("a layer has no file to stamp")?,
+        layers: stamped(layers)?,
         shadowless: scene.shadowless.iter().cloned().collect(),
         semantics: scene.semantics.clone(),
         exposure,
@@ -403,7 +429,7 @@ pub fn load(
     Ok(scene)
 }
 
-const INDEX_MAGIC: &[u8; 8] = b"USDIDX02";
+const INDEX_MAGIC: &[u8; 8] = b"USDIDX03";
 
 /// A large map cooked into cells on disk (`cook`), so a renderer can hold only the cells near its cameras: where its
 /// base and each cell are, and what the whole map shares (its lamps, objects and classes).
@@ -420,8 +446,8 @@ pub struct RegionIndex {
     pub semantics: scene::Semantics,
     /// Meters: a grid's cell size, or in a map of payloads the median distance from a cell's middle to its nearest.
     pub cell_size: f32,
-    /// Every layer the map composed, with its size and modification time when it was cooked.
-    layers: Vec<(String, u64, u128)>,
+    /// Every layer the map composed, as it was when the map was cooked.
+    layers: Vec<Layer>,
 }
 
 /// One cell of a cooked map.
@@ -441,10 +467,12 @@ pub struct CellInfo {
 }
 
 impl RegionIndex {
-    /// A hash of every layer's stamp when the map was cooked: what its cooked pieces were made from.
+    /// A hash of every layer's content when the map was cooked: what its cooked pieces were made from.
     pub(crate) fn layers_key(&self) -> u64 {
         let mut h = DefaultHasher::new();
-        self.layers.hash(&mut h);
+        for l in &self.layers {
+            (&l.file, l.size, l.hash).hash(&mut h);
+        }
         h.finish()
     }
 
@@ -454,17 +482,13 @@ impl RegionIndex {
     }
 }
 
-/// Whether every layer has the size and modification time it was stamped with.
-fn unchanged(layers: &[(String, u64, u128)]) -> bool {
-    layers.iter().all(|(layer, size, modified)| stamp(layer) == Some((*size, *modified)))
+/// Whether every layer still holds what it did (`Layer::unchanged`).
+fn unchanged(layers: &[Layer]) -> bool {
+    layers.iter().all(Layer::unchanged)
 }
 
-fn stamped(layers: &[String]) -> Result<Vec<(String, u64, u128)>, String> {
-    layers
-        .iter()
-        .map(|l| stamp(l).map(|(size, modified)| (l.clone(), size, modified)))
-        .collect::<Option<_>>()
-        .ok_or_else(|| "a layer has no file to stamp".to_string())
+fn stamped(layers: &[String]) -> Result<Vec<Layer>, String> {
+    layers.iter().map(|l| Layer::of(l)).collect::<Option<_>>().ok_or_else(|| "a layer has no file to stamp".to_string())
 }
 
 /// Where `cook` keeps the index of the stage at `path` cooked with these settings, None when caching is off.
@@ -625,7 +649,7 @@ fn cook_regions(
         let file = piece(region)?;
         let cached = reuse.then(|| read_header(&file)).flatten().and_then(|h| {
             let exposure = h.exposure?;
-            let layers = h.layers.into_iter().map(|(layer, _, _)| layer).collect();
+            let layers = h.layers.into_iter().map(|l| l.file).collect();
             Some(((h.bounds.0.into(), h.bounds.1.into()), layers, h.lamps, exposure, h.sun, h.dome))
         });
         let (bounds, region_layers, region_lamps, region_exposure, sun, dome) = match cached {
@@ -1210,6 +1234,22 @@ fn write_bake(file: &Path, baked: &crate::bake::Baked) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_written_again_with_the_same_bytes_is_unchanged_and_other_bytes_are_not() {
+        let file = std::env::temp_dir().join(format!("usdcam-layer-{}.usda", std::process::id()));
+        std::fs::write(&file, "#usda 1.0\ndef Xform \"a\" {}\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let layer = Layer::of(&path).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::write(&file, "#usda 1.0\ndef Xform \"a\" {}\n").unwrap();
+        std::fs::File::options().append(true).open(&file).unwrap().set_modified(later).unwrap();
+        assert_ne!(stamp(&path).map(|s| s.1), Some(layer.modified), "the rewrite moved its time");
+        assert!(layer.unchanged(), "same bytes, new time: unchanged");
+        std::fs::write(&file, "#usda 1.0\ndef Xform \"b\" {}\n").unwrap();
+        assert!(!layer.unchanged(), "other bytes of the same size: changed");
+        let _ = std::fs::remove_file(&file);
+    }
 
     #[test]
     fn a_bake_reads_back_as_written_whatever_its_header_length() {
