@@ -110,6 +110,14 @@ pub struct Look {
     /// buffer) meets within this many meters of the camera is not an occluder: a robot's own shell a few centimeters
     /// from its lens would otherwise darken the ground ahead in its shape.
     pub contact_near: f32,
+    /// Specular anti-aliasing: a surface whose normal turns faster than a pixel shows is drawn rougher, by this times
+    /// the normal's change across a pixel squared, so a lamp's highlight on a curved shiny edge (car trim, panel
+    /// edges) covers whole pixels instead of sparkling from frame to frame (Tokuyoshi and Kaplanyan's filter, as
+    /// Filament does it); 0: off. At 1 (with the threshold 0.5) a night street's one-frame sparkles were 28% of those
+    /// with it off, at Filament's 0.15 and 0.2 59%.
+    pub specular_aa_variance: f32,
+    /// The most specular anti-aliasing adds to a surface's squared roughness.
+    pub specular_aa_threshold: f32,
     /// How the light bake (`bake`, with the stage's `dimos:look:bake`) is made: more rays and bounces bake smoother,
     /// fuller light and take longer.
     pub bake: Bake,
@@ -148,6 +156,8 @@ impl Default for Look {
             reflections: Some(Reflections::default()),
             fisheye_face_scale: 0.8,
             contact_near: 0.3,
+            specular_aa_variance: 1.0,
+            specular_aa_threshold: 0.5,
             bake: Bake::default(),
             partition: None,
         }
@@ -398,6 +408,7 @@ impl Look {
             focus: self.focus,
             reflections: self.reflections,
             contact_near: self.contact_near.max(0.0),
+            specular_aa: [self.specular_aa_variance.max(0.0), self.specular_aa_threshold.clamp(0.0, 1.0)],
             partition: None,
         }
     }

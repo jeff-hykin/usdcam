@@ -59,7 +59,8 @@ import bevy_render::bindless::{bindless_samplers_filtering, bindless_textures_2d
 // How much of the ambient a surface loses with something straight above it (the look's contactShadow).
 struct BakedOcclusionUniform {
     contact: vec4<f32>,
-    // x: meters from the camera within which what the contact ray meets is not an occluder (render.rs).
+    // x: meters from the camera within which what the contact ray meets is not an occluder (render.rs); y and z:
+    // specular anti-aliasing's variance (0: off) and threshold.
     near: vec4<f32>,
     // Three per lamp a texel's slots name (render.rs `lamp_entry`): position and softness, intensity and reach
     // (negative while its live shadow stands in for the bake's), axis and cone (-2: omni).
@@ -284,6 +285,24 @@ fn moon_still_lit(map: texture_2d<f32>, corner: vec4<f32>, across: vec4<f32>, do
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr_input = pbr_input_from_standard_material(in, is_front);
     pbr_input.material.base_color = alpha_discard(pbr_input.material.flags, pbr_input.material.alpha_cutoff, pbr_input.material.base_color);
+    // Specular anti-aliasing (Tokuyoshi and Kaplanyan, as Filament's normalFiltering): where the normal turns faster
+    // than a pixel shows, the surface is drawn rougher, so a lamp's highlight on a curved shiny edge covers whole
+    // pixels instead of landing on one pixel in one frame and its neighbour in the next.
+    @if(!PREPASS_PIPELINE) {
+        let du = dpdx(pbr_input.N);
+        let dv = dpdy(pbr_input.N);
+        @if(BINDLESS)
+        let aa_slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+        @if(BINDLESS)
+        let specular_aa = occlusion_array[occlusion_indices[aa_slot].material].near.yz;
+        @else
+        let specular_aa = occlusion_uniform.near.yz;
+        let widen = min(2.0 * specular_aa.x * (dot(du, du) + dot(dv, dv)), specular_aa.y);
+        let r = pbr_input.material.perceptual_roughness * pbr_input.material.perceptual_roughness;
+        pbr_input.material.perceptual_roughness = sqrt(sqrt(saturate(r * r + widen)));
+        let c = pbr_input.material.clearcoat_perceptual_roughness * pbr_input.material.clearcoat_perceptual_roughness;
+        pbr_input.material.clearcoat_perceptual_roughness = sqrt(sqrt(saturate(c * c + widen)));
+    }
     // A baked instance's second uv set is its lightmap's (its occlusion is in the bake).
     @if(!PREPASS_PIPELINE)
     let tag = get_tag(in.instance_index);

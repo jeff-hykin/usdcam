@@ -114,6 +114,8 @@ pub struct Options {
     pub focus: Option<crate::look::Focus>,
     /// Meters from the camera within which the contact ray takes nothing as an occluder (`Look::contact_near`).
     pub contact_near: f32,
+    /// Specular anti-aliasing's variance and threshold (`Look::specular_aa_variance`, `Look::specular_aa_threshold`).
+    pub specular_aa: [f32; 2],
     /// Reflections of the stage in shiny surfaces (`look::Reflections`); the first camera's are the engine's.
     pub reflections: Option<crate::look::Reflections>,
     /// A large map streamed by its cells (`crate::partition`): how, and its cells (the scene drawn is its base); the
@@ -158,12 +160,14 @@ impl MaterialHandle {
     /// `lightmap`: the bake's atlas (`bake::Baked::pages`, its slots laid out alike, its pages across, a page's texels on a side).
     /// `still`: on a mesh that never moves in a baked stage, kept out of the depth prepass (see `StillOcclusion`).
     /// `contact_near`: meters from the camera within which nothing occludes for `contact` (`Look::contact_near`).
-    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32, contact_near: f32, lightmap: Option<&Lightmap>, still: bool) -> MaterialHandle {
-        if baked || contact > 0.0 || lightmap.is_some() {
+    /// `specular_aa`: specular anti-aliasing's variance (0: off) and threshold (`Look::specular_aa_variance`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(world: &mut World, material: StandardMaterial, baked: bool, contact: f32, contact_near: f32, specular_aa: [f32; 2], lightmap: Option<&Lightmap>, still: bool) -> MaterialHandle {
+        if baked || contact > 0.0 || lightmap.is_some() || specular_aa[0] > 0.0 {
             let (across, page) = lightmap.map_or((0.0, 0.0), |l| (l.across as f32, l.page as f32));
             let extension = BakedOcclusion {
                 contact: bevy::math::Vec4::new(contact, lightmap.map_or(0.0, |l| l.shadow_range), across, page),
-                near: bevy::math::Vec4::new(contact_near, 0.0, 0.0, 0.0),
+                near: bevy::math::Vec4::new(contact_near, specular_aa[0], specular_aa[1], 0.0),
                 lightmap: lightmap.map(|l| l.atlas.clone()),
                 slots: lightmap.map(|l| l.slots.clone()),
                 more_slots: lightmap.map(|l| l.more_slots.clone()),
@@ -343,7 +347,8 @@ pub(crate) const BAKED_TAG: u32 = 1 << 31;
 #[derive(Clone, bevy::render::render_resource::ShaderType)]
 pub(crate) struct BakedOcclusionUniform {
     contact: bevy::math::Vec4,
-    /// x: meters from the camera within which what the contact ray meets is not an occluder (`Look::contact_near`).
+    /// x: meters from the camera within which what the contact ray meets is not an occluder (`Look::contact_near`);
+    /// y and z: specular anti-aliasing's variance and threshold (`Look::specular_aa_variance`).
     near: bevy::math::Vec4,
     lamps: [bevy::math::Vec4; LAMP_TABLE],
 }
@@ -1101,21 +1106,22 @@ impl Engine {
             camera.insert(crate::depth_out::DepthTarget { view, near: options.near });
         }
         let occlusion = options.grade.occlusion;
-        if occlusion.on() {
+        // Baked surfaces hold their occlusion (the sky they see): screen-space ambient occlusion would darken only what
+        // is lit live, at the cost of a pass over every pixel.
+        let ssao = occlusion.on() && occlusion.strength > 0.0 && !self.built.baked;
+        // Bevy's screen-space ambient occlusion takes one sample a pixel, so with it SMAA smooths the edges (in each
+        // frame alone: thin bright edges still flicker as the camera moves); else the look's multisamples.
+        if ssao {
             camera.insert((Msaa::Off, Smaa::default()));
-            // Baked surfaces hold their occlusion (the sky they see): screen-space ambient occlusion would darken
-            // only what is lit live, at the cost of a pass over every pixel.
-            if occlusion.strength > 0.0 && !self.built.baked {
-                camera.insert(ScreenSpaceAmbientOcclusion { radius: occlusion.radius.max(1e-3), ..default() });
-            }
-            if occlusion.contact > 0.0 {
-                // The contact ray (straight up, `shaders/baked_ao.wesl`) reaches contactDistance. The depth buffer has
-                // no backs: what it passes behind counts as solid as deep as aoRadius, the reach the look gives occluders.
-                let length = occlusion.contact_distance.max(1e-3);
-                camera.insert(ContactShadows { length, thickness: occlusion.radius.max(1e-3), linear_steps: occlusion.contact_steps.max(1), ..default() });
-            }
+            camera.insert(ScreenSpaceAmbientOcclusion { radius: occlusion.radius.max(1e-3), ..default() });
         } else {
             camera.insert(if options.samples > 1 { Msaa::Sample4 } else { Msaa::Off });
+        }
+        if occlusion.on() && occlusion.contact > 0.0 {
+            // The contact ray (straight up, `shaders/baked_ao.wesl`) reaches contactDistance. The depth buffer has no
+            // backs: what it passes behind counts as solid as deep as aoRadius, the reach the look gives occluders.
+            let length = occlusion.contact_distance.max(1e-3);
+            camera.insert(ContactShadows { length, thickness: occlusion.radius.max(1e-3), linear_steps: occlusion.contact_steps.max(1), ..default() });
         }
         let night = options.grade.night;
         if night.fog_density > 0.0 {
