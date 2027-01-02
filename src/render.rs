@@ -93,6 +93,8 @@ pub struct Options {
     pub caster_cell: f32,
     /// The lod level of the sun's merged still casters (`Look::sun_caster_level`).
     pub sun_caster_level: u8,
+    /// How many of the sun's nearest cascades the moving bodies cast their shadow in (`Look::body_sun_cascades`).
+    pub body_sun_cascades: u8,
     /// Draws built on the GPU (Bevy's indirect draws) rather than batched on the CPU (`Look::indirect_drawing`).
     pub indirect_drawing: bool,
     /// Bevy's systems in parallel on its pool threads, not all on the drawing thread (`Look::parallel_systems`).
@@ -634,6 +636,10 @@ pub(crate) struct Engine {
     /// The cells wanted next (nearest a camera first), and the cube being drawn.
     probe_queue: Vec<((i32, i32, i32), glam::Vec3)>,
     capture: Option<Capture>,
+    /// Cubes whose faces are all drawn, being read back and made into levels.
+    reading: Vec<Capture>,
+    /// The face camera every cube's faces are drawn with, one a frame (kept, so Bevy keeps its view's state), and its target.
+    probe_camera: Option<(Entity, ManualTextureViewHandle)>,
     /// What the cubes kept on disk are kept under (the bake's key and how they are drawn; None: not kept), and the
     /// cells' cubes being read back from there.
     probe_key: Option<u64>,
@@ -986,6 +992,13 @@ fn headless(memory: &crate::look::Memory, parallel_systems: bool, indirect_drawi
             render.add_systems(bevy::render::Render, cpu_batched_lamp_shadows.in_set(bevy::render::RenderSystems::ExtractCommands));
         }
     }
+    // Moving bodies in the sun's nearest cascades alone (`Look::body_sun_cascades`), and reflection cube faces
+    // without the sun's shadows (`look::Reflections::sun_shadows`).
+    app.add_systems(PostUpdate, bodies_in_near_cascades.after(bevy::light::SimulationLightSystems::CheckLightVisibility));
+    app.add_systems(
+        PostUpdate,
+        unshadowed_face_cascades.after(bevy::light::SimulationLightSystems::UpdateLightFrusta).before(bevy::light::SimulationLightSystems::CheckLightVisibility),
+    );
     // A lamp's kept picture of the still casters written into its shadow map before Bevy's shadow pass (`lamp_depth`).
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(
@@ -1038,6 +1051,12 @@ impl Engine {
         }
         let world = apps.main.world_mut();
         let mut built = crate::world::build(world, scene, moving, hidden, options);
+        for c in &built.carried {
+            if let Ok(mut e) = world.get_entity_mut(c.entity) {
+                e.insert(MovingPart);
+            }
+        }
+        world.insert_resource(BodySunCascades(options.body_sun_cascades as usize));
         let still = built.still.take().map(|(casters, image)| crate::still_shadow::StillShadows::new(&device, &queue, casters, image));
         // A stage lit by the headlight alone (none of its own lights) shows its splats as captured.
         let (ambient, lamps_on, as_captured) = (built.ambient, options.lamps && !scene.lamps.is_empty(), built.headlight.is_some());
@@ -1048,7 +1067,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamp_fade: options.lamp_fade, lamp_levels: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamp_fade: options.lamp_fade, lamp_levels: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, reading: Vec::new(), probe_camera: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
         // The merged still casters go to the render world, for the lamps' kept pictures of them (`lamp_depth`).
         if let (Some(cells), (_, Some(render))) = (engine.built.caster_cells.take(), engine.apps.worlds()) {
             render.insert_resource(crate::lamp_depth::LampDepth::new(cells));
@@ -2200,6 +2219,50 @@ const CUBE_FACES: [[[f32; 3]; 3]; 6] = [
     [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
 ];
 
+/// A reflection cube's face camera whose faces take no shadow of the sun (`look::Reflections::sun_shadows` off).
+#[derive(Component)]
+pub(crate) struct UnshadowedFace;
+
+/// A moving body's part (`Built::carried`).
+#[derive(Component)]
+pub(crate) struct MovingPart;
+
+/// How many of the sun's nearest cascades the moving bodies cast their shadow in (`Look::body_sun_cascades`; 0: all).
+#[derive(Resource)]
+pub(crate) struct BodySunCascades(pub usize);
+
+/// The moving parts left out of the sun's cascades past `BodySunCascades`: each cascade draws every body in it, and
+/// past the nearest few a body's shadow is a few texels.
+fn bodies_in_near_cascades(n: Option<Res<BodySunCascades>>, bodies: Query<(), With<MovingPart>>, mut lights: Query<&mut bevy::camera::visibility::CascadesVisibleEntities>) {
+    let Some(n) = n.map(|n| n.0).filter(|&n| n > 0) else { return };
+    for mut visible in &mut lights {
+        for cascades in visible.entities.values_mut() {
+            for c in cascades.iter_mut().skip(n) {
+                c.entities.retain(|e| !bodies.contains(*e));
+            }
+        }
+    }
+}
+
+/// A cube face camera's sun cascades see nothing (`UnshadowedFace`): Bevy gives every active camera cascades of its
+/// own, each drawing the sun's casters and every body again, for a face drawn at 256 texels.
+fn unshadowed_face_cascades(faces: Query<Entity, With<UnshadowedFace>>, mut lights: Query<&mut bevy::camera::primitives::CascadesFrusta>) {
+    if faces.is_empty() {
+        return;
+    }
+    // Everything is behind this plane.
+    let nothing = bevy::shape::HalfSpace::new(bevy::math::Vec4::new(0.0, 0.0, 1.0, -1.0e30));
+    for mut frusta in &mut lights {
+        for face in &faces {
+            if let Some(list) = frusta.frusta.get_mut(&face) {
+                for f in list.iter_mut() {
+                    f.0.half_spaces = [nothing; 6];
+                }
+            }
+        }
+    }
+}
+
 /// A reflection cube being drawn a face a frame, as games time-slice their live reflection probes
 /// (`Engine::step_capture`): no frame waits on it.
 struct Capture {
@@ -2219,6 +2282,10 @@ struct Capture {
     environment: Option<EnvironmentMapLight>,
     /// A large map's cell near it joined or left the world while it was drawn (`Engine::outdate_probes`).
     outdated: bool,
+    /// Its faces' views, drawn one a frame by the shared face camera (`Engine::probe_camera`); empty with cameras of its own.
+    views: Vec<wgpu::TextureView>,
+    /// Steps left before its last face's frame is surely submitted and it can be read back.
+    wait: u32,
 }
 
 /// Meters between the heights cubes are drawn at: a camera's cube is drawn at its own height, to this.
@@ -2236,7 +2303,7 @@ fn probe_key(built: &crate::world::Built, r: &crate::look::Reflections, options:
     use std::hash::{Hash, Hasher};
     let bake = built.bake_key?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (env!("CARGO_PKG_VERSION"), CUBE_FORMAT, bake, r.size.max(4).next_power_of_two(), r.spacing.to_bits(), format!("{:?}", options.grade), options.lamps, options.near.to_bits()).hash(&mut h);
+    (env!("CARGO_PKG_VERSION"), CUBE_FORMAT, bake, r.size.max(4).next_power_of_two(), r.spacing.to_bits(), r.sun_shadows, r.bodies, format!("{:?}", options.grade), options.lamps, options.near.to_bits()).hash(&mut h);
     Some(h.finish())
 }
 
@@ -2344,7 +2411,7 @@ impl Engine {
             }
         }
         self.probe_misses.extend(missing);
-        let drawing = self.capture.as_ref().map(|c| c.key);
+        let drawing: Vec<(i32, i32, i32)> = self.capture.iter().chain(self.reading.iter()).map(|c| c.key).collect();
         let around = cells(r.ahead.max(1) as i32);
         let near: std::collections::HashSet<(i32, i32, i32)> = around.iter().map(|w| w.0).collect();
         // An out-of-date cube no camera wants now goes (drawn again when one comes back near).
@@ -2357,7 +2424,7 @@ impl Engine {
         }
         let mut wanted: Vec<((i32, i32, i32), glam::Vec3, f32)> = around
             .into_iter()
-            .filter(|w| (!self.probes.contains_key(&w.0) || self.stale_probes.contains(&w.0)) && Some(w.0) != drawing && !self.probe_reads.iter().any(|p| p.0 == w.0))
+            .filter(|w| (!self.probes.contains_key(&w.0) || self.stale_probes.contains(&w.0)) && !drawing.contains(&w.0) && !self.probe_reads.iter().any(|p| p.0 == w.0))
             .collect();
         wanted.sort_by(|a, b| a.2.total_cmp(&b.2));
         // Each cell's cube read from disk when it is kept there (on a worker thread), else drawn.
@@ -2397,79 +2464,56 @@ impl Engine {
                 self.stale_probes.insert(*key);
             }
         }
-        if let Some(c) = self.capture.as_mut().filter(|c| near(c.center)) {
+        for c in self.capture.iter_mut().chain(self.reading.iter_mut()).filter(|c| near(c.center)) {
             c.outdated = true;
         }
     }
 
-    /// The next step of the cube being drawn, before this frame's update: one face drawn with the frame, then (once
-    /// all six are) a read back nothing waits on, its levels made on a worker thread, and the probe placed. A new cube
-    /// is begun for the nearest cell wanted when none is being drawn.
+    /// The next step of the cubes being drawn, before this frame's update: the shared face camera draws the next
+    /// face of the cube being drawn with the frame (a new cube begun for the nearest cell wanted once the last is
+    /// drawn, so it draws a face every frame while any is wanted), and the cubes drawn move on in their read back
+    /// (`step_reads`).
     fn step_capture(&mut self) {
         let Some(r) = self.reflections else { return };
+        self.step_reads(r);
+        if self.capture.as_ref().is_some_and(|c| c.drawn >= 6) {
+            let Some(mut c) = self.capture.take() else { return };
+            // Its last face is drawn with the frame begun last step, submitted once this step's update joins it.
+            c.wait = 1;
+            self.reading.push(c);
+        }
         if self.capture.is_none() {
             if self.probe_queue.is_empty() {
+                // Idle, so it draws nothing (Bevy then lets its view go).
+                if let Some(mut camera) = self.probe_camera.and_then(|(camera, _)| self.apps.main.world_mut().get_mut::<Camera>(camera)) {
+                    if camera.is_active {
+                        camera.is_active = false;
+                    }
+                }
                 return;
             }
             let (key, center) = self.probe_queue.remove(0);
-            let capture = self.begin_capture(key, center, r);
+            let capture = self.begin_shared_capture(key, center, r);
             self.capture = Some(capture);
         }
-        let Some(c) = self.capture.as_mut() else { return };
-        if c.drawn < 6 {
-            let world = self.apps.main.world_mut();
-            for (k, (e, _)) in c.faces.iter().enumerate() {
-                if let Some(mut camera) = world.get_mut::<Camera>(*e) {
-                    camera.is_active = k == c.drawn;
-                }
-            }
-            c.drawn += 1;
-            return;
+        let (Some(c), Some((camera, handle))) = (self.capture.as_mut(), self.probe_camera) else { return };
+        let world = self.apps.main.world_mut();
+        let [right, down, forward] = CUBE_FACES[c.drawn];
+        world.resource_mut::<ManualTextureViews>().insert(handle, ManualTextureView { texture_view: c.views[c.drawn].clone().into(), size: UVec2::splat(c.size), view_format: crate::output::LIGHT });
+        let optical = Mat3::from_cols(Vec3::from_array(right), Vec3::from_array(down), Vec3::from_array(forward));
+        if let Some(mut t) = world.get_mut::<Transform>(camera) {
+            *t = camera_transform(c.center, optical);
         }
-        if c.read.is_none() && c.levels.is_none() {
-            let world = self.apps.main.world_mut();
-            for (e, _) in &c.faces {
-                if let Some(mut camera) = world.get_mut::<Camera>(*e) {
-                    camera.is_active = false;
-                }
+        if let Some(mut camera) = world.get_mut::<Camera>(camera) {
+            if !camera.is_active {
+                camera.is_active = true;
             }
-            // The last face's frame submitted first (it may be drawing behind).
-            self.apps.join();
-            let (buffer, row) = read_cube(&self.device, &self.queue, &c.texture, c.size);
-            let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let flag = mapped.clone();
-            buffer.slice(..).map_async(wgpu::MapMode::Read, move |done| flag.store(done.is_ok(), std::sync::atomic::Ordering::Release));
-            c.read = Some((buffer, row, mapped));
-            return;
         }
-        if let Some((buffer, row, mapped)) = &c.read {
-            let _ = self.device.poll(wgpu::PollType::Poll);
-            if !mapped.load(std::sync::atomic::Ordering::Acquire) {
-                return;
-            }
-            let data = match buffer.slice(..).get_mapped_range() {
-                Ok(view) => view.to_vec(),
-                Err(_) => return,
-            };
-            buffer.unmap();
-            let (row, size) = (*row, c.size);
-            let file = cube_file(self.probe_key, c.key, c.center);
-            let (send, receive) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let levels = cube_levels(&data, row, size);
-                keep_cube(file, &levels);
-                let _ = send.send(levels);
-            });
-            c.read = None;
-            c.levels = Some(receive);
-            return;
-        }
-        let ready = match c.levels.as_ref().map(|l| l.try_recv()) {
-            Some(Ok(bytes)) => Some(bytes),
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
-            _ => None,
-        };
-        let Some(c) = self.capture.take() else { return };
+        c.drawn += 1;
+    }
+
+    /// A drawn cube's levels (`ready`, None: it failed) placed as its cell's probe, and its capture let go.
+    fn finish_capture(&mut self, c: Capture, ready: Option<Vec<u8>>, r: crate::look::Reflections) {
         let (key, center, outdated) = (c.key, c.center, c.outdated);
         match ready {
             Some(bytes) => {
@@ -2485,6 +2529,120 @@ impl Engine {
             }
             None => self.end_capture(c),
         }
+    }
+
+    /// The drawn cubes' read backs moved on a step each: the copy asked for once its last face is submitted, the
+    /// levels made on a worker thread once mapped, and the probe placed once they are made.
+    fn step_reads(&mut self, r: crate::look::Reflections) {
+        if self.reading.iter().any(|c| c.read.is_some()) {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
+        let mut i = 0;
+        while i < self.reading.len() {
+            let c = &mut self.reading[i];
+            if c.wait > 0 {
+                c.wait -= 1;
+                if c.wait == 0 {
+                    let (buffer, row) = read_cube(&self.device, &self.queue, &c.texture, c.size);
+                    let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let flag = mapped.clone();
+                    buffer.slice(..).map_async(wgpu::MapMode::Read, move |done| flag.store(done.is_ok(), std::sync::atomic::Ordering::Release));
+                    c.read = Some((buffer, row, mapped));
+                }
+                i += 1;
+                continue;
+            }
+            if let Some((buffer, row, mapped)) = &c.read {
+                if mapped.load(std::sync::atomic::Ordering::Acquire) {
+                    let data = buffer.slice(..).get_mapped_range().ok().map(|v| v.to_vec());
+                    buffer.unmap();
+                    let (row, size) = (*row, c.size);
+                    let file = cube_file(self.probe_key, c.key, c.center);
+                    let (send, receive) = std::sync::mpsc::channel();
+                    if let Some(data) = data {
+                        std::thread::spawn(move || {
+                            let levels = cube_levels(&data, row, size);
+                            keep_cube(file, &levels);
+                            let _ = send.send(levels);
+                        });
+                    }
+                    c.read = None;
+                    c.levels = Some(receive);
+                }
+                i += 1;
+                continue;
+            }
+            let ready = match c.levels.as_ref().map(|l| l.try_recv()) {
+                Some(Ok(bytes)) => Some(bytes),
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                    i += 1;
+                    continue;
+                }
+                _ => None,
+            };
+            let c = self.reading.remove(i);
+            self.finish_capture(c, ready, r);
+        }
+    }
+
+    /// A cube's texture and its faces' views, drawn by the shared face camera (made the first time).
+    fn begin_shared_capture(&mut self, key: (i32, i32, i32), center: glam::Vec3, r: crate::look::Reflections) -> Capture {
+        let size = r.size.max(4).next_power_of_two();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reflection cube"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: crate::output::LIGHT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let views: Vec<wgpu::TextureView> = (0..6)
+            .map(|k| texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: k, array_layer_count: Some(1), ..Default::default() }))
+            .collect();
+        let lens = crate::lens::Pinhole { width: size, height: size, fx: size as f32 / 2.0, fy: size as f32 / 2.0, cx: (size as f32 - 1.0) / 2.0, cy: (size as f32 - 1.0) / 2.0 };
+        let (near, clear) = (self.near, self.built.clear);
+        let sky = self.built.sky.as_ref().map(|s| s.sky.clone());
+        let world = self.apps.main.world_mut();
+        let environment = match &self.base_environment {
+            Some(base) => base.clone(),
+            None => self.cameras.first().and_then(|&e| world.get::<EnvironmentMapLight>(e).cloned()),
+        };
+        let camera = match self.probe_camera {
+            Some((camera, _)) => camera,
+            None => {
+                let handle = ManualTextureViewHandle(PROBE_TARGET - 6);
+                world.resource_mut::<ManualTextureViews>().insert(handle, ManualTextureView { texture_view: views[0].clone().into(), size: UVec2::splat(size), view_format: crate::output::LIGHT });
+                let mut face = world.spawn((
+                    Camera3d::default(),
+                    RenderTarget::TextureView(handle),
+                    if r.bodies { RenderLayers::from_layers(&[0, crate::world::STILL_LAYER]) } else { RenderLayers::layer(crate::world::STILL_LAYER) },
+                    Projection::custom(PinholeProjection { lens, near }),
+                    Hdr,
+                    Tonemapping::None,
+                    DebandDither::Disabled,
+                    Exposure { ev100: -(1.2f32.log2()) },
+                    Camera { order: -1, is_active: false, clear_color: ClearColorConfig::Custom(Color::linear_rgb(clear.x, clear.y, clear.z)), ..default() },
+                    Msaa::Off,
+                    bevy::render::view::NoIndirectDrawing,
+                    Transform::IDENTITY,
+                ));
+                if let Some(sky) = &sky {
+                    face.insert(Skybox { image: Some(sky.clone()), brightness: 1.0, ..default() });
+                }
+                if !r.sun_shadows {
+                    face.insert(UnshadowedFace);
+                }
+                let id = face.id();
+                self.probe_camera = Some((id, handle));
+                id
+            }
+        };
+        if let Some(light) = &environment {
+            world.entity_mut(camera).insert(light.clone());
+        }
+        Capture { key, center, size, texture, faces: Vec::new(), drawn: 0, read: None, levels: None, environment, outdated: false, views, wait: 0 }
     }
 
     /// A cube's texture, and its six face cameras idle (`Capture`).
@@ -2522,7 +2680,7 @@ impl Engine {
             let mut face = world.spawn((
                 Camera3d::default(),
                 RenderTarget::TextureView(handle),
-                RenderLayers::from_layers(&[0, crate::world::STILL_LAYER]),
+                if r.bodies { RenderLayers::from_layers(&[0, crate::world::STILL_LAYER]) } else { RenderLayers::layer(crate::world::STILL_LAYER) },
                 Projection::custom(PinholeProjection { lens, near }),
                 Hdr,
                 Tonemapping::None,
@@ -2533,6 +2691,9 @@ impl Engine {
                 bevy::render::view::NoIndirectDrawing,
                 camera_transform(center, optical),
             ));
+            if !r.sun_shadows {
+                face.insert(UnshadowedFace);
+            }
             if let Some(sky) = &sky {
                 face.insert(Skybox { image: Some(sky.clone()), brightness: 1.0, ..default() });
             }
@@ -2541,7 +2702,7 @@ impl Engine {
             }
             faces.push((face.id(), handle));
         }
-        Capture { key, center, size, texture, faces, drawn: 0, read: None, levels: None, environment, outdated: false }
+        Capture { key, center, size, texture, faces, drawn: 0, read: None, levels: None, environment, outdated: false, views: Vec::new(), wait: 0 }
     }
 
     /// A capture's face cameras and targets let go.

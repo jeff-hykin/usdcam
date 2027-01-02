@@ -94,6 +94,9 @@ pub struct Look {
     /// The lod level the sun's merged still casters are drawn at (0 the finest; a group with fewer takes its coarsest).
     /// They are drawn into every cascade each frame, so a coarser level costs less; lamps keep the finest (drawn once).
     pub sun_caster_level: u8,
+    /// The moving bodies cast the sun's shadow in only this many of its nearest cascades (0: all of them). Each
+    /// cascade draws every body in it; past the nearest two (~23 m of a 500 m stage) a body's shadow is a few texels.
+    pub body_sun_cascades: u8,
     /// Draws built on the GPU (Bevy's indirect draws, with GPU culling) rather than batched on the CPU. Off: building
     /// them remade ~1500 GPU buffers a frame (NVIDIA on Linux: 56 -> 67 fps a camera with it off; M5 Max 131 -> 145).
     pub indirect_drawing: bool,
@@ -164,6 +167,7 @@ impl Default for Look {
             cell_size: 64.0,
             caster_cell: 16.0,
             sun_caster_level: 0,
+            body_sun_cascades: 2,
             indirect_drawing: false,
             parallel_systems: false,
             pipelined_rendering: true,
@@ -304,11 +308,16 @@ pub struct Reflections {
     /// of a cube's center has the cube drawn again (time-sliced as any other), so what it reflects follows what is in
     /// the world; 0: never.
     pub recapture_distance: f32,
+    /// The sun's shadows in the cubes. Off, a cube's faces take none: Bevy draws a camera's own sun cascades (the
+    /// sun's casters and every body again) for each face drawn.
+    pub sun_shadows: bool,
+    /// The moving bodies in the cubes (as they were when it was drawn).
+    pub bodies: bool,
 }
 
 impl Default for Reflections {
     fn default() -> Self {
-        Reflections { spacing: 12.0, size: 256, most: 60, ahead: 2, blend: false, recapture_distance: 36.0 }
+        Reflections { spacing: 12.0, size: 256, most: 60, ahead: 2, blend: false, recapture_distance: 36.0, sun_shadows: false, bodies: true }
     }
 }
 
@@ -428,6 +437,7 @@ impl Look {
             cell_size: self.cell_size.max(1.0),
             caster_cell: self.caster_cell.max(1.0),
             sun_caster_level: self.sun_caster_level,
+            body_sun_cascades: self.body_sun_cascades,
             indirect_drawing: self.indirect_drawing,
             parallel_systems: self.parallel_systems,
             pipelined_rendering: self.pipelined_rendering,
