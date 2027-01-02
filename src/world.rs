@@ -2188,7 +2188,7 @@ pub(crate) fn build(
             }
             let color = Color::linear_rgb(l.intensity.x / peak, l.intensity.y / peak, l.intensity.z / peak);
             let lumens = 4.0 * pi * pi * peak;
-            let range = lamp_reach(peak);
+            let range = if options.lamp_range > 0.0 { lamp_reach(peak).min(options.lamp_range) } else { lamp_reach(peak) };
             let axis = vec3(l.axis).normalize_or(Vec3::NEG_Z);
             let at = Transform::from_translation(vec3(l.position)).looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z });
             // Every camera's (layer 0), and its own: its shadow casters are what moves and the still meshes it reaches.

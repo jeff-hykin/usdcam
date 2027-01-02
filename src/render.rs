@@ -86,6 +86,8 @@ pub struct Options {
     pub lamp_distance: f32,
     /// Lamps fade in over this many meters inside `lamp_distance` (`Look::lamp_fade`).
     pub lamp_fade: f32,
+    /// The most meters a lamp lights from it (`Look::lamp_range`); 0: its reach.
+    pub lamp_range: f32,
     /// Still geometry farther than this from every camera is not drawn, by cells `cell_size` on a side (`Look`).
     pub draw_distance: f32,
     pub cell_size: f32,
@@ -996,6 +998,7 @@ fn headless(memory: &crate::look::Memory, parallel_systems: bool, indirect_drawi
     }
     // Moving bodies in the sun's nearest cascades alone (`Look::body_sun_cascades`), and reflection cube faces
     // without the sun's shadows (`look::Reflections::sun_shadows`).
+    app.add_systems(bevy::app::First, sharp_lamp_falloff);
     app.add_systems(PostUpdate, bodies_in_near_cascades.after(bevy::light::SimulationLightSystems::CheckLightVisibility));
     app.add_systems(
         PostUpdate,
@@ -1099,6 +1102,11 @@ impl Engine {
             }
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
+        {
+            let mut reach: Vec<f32> = built.lamps.iter().map(|l| crate::world::lamp_reach(l.peak)).collect();
+            reach.sort_by(f32::total_cmp);
+            tracing::debug!(lamps = reach.len(), reach_min = reach.first().copied(), reach_median = reach.get(reach.len() / 2).copied(), reach_max = reach.last().copied(), "lamp reaches");
+        }
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
         let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamp_fade: options.lamp_fade, lamp_levels: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, reading: Vec::new(), standalone: false, probe_camera: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
         // The merged still casters go to the render world, for the lamps' kept pictures of them (`lamp_depth`).
@@ -2266,6 +2274,31 @@ const CUBE_FACES: [[[f32; 3]; 3]; 6] = [
 /// A reflection cube's face camera whose faces take no shadow of the sun (`look::Reflections::sun_shadows` off).
 #[derive(Component)]
 pub(crate) struct UnshadowedFace;
+
+/// Bevy's range falloff of a point or spot light, `(1 - (d/r)^4)^2`, dims a lamp's light well inside its range (to
+/// 88% at half of it, 53% at 0.72): the falloff is made 1 to 85% of the range and smooth to nothing at it, so a lamp
+/// lights as its inverse square (as Cycles lights, with no range) out to near its range, and a shorter range
+/// (`Look::lamp_range`) leaves out only its far light instead of dimming its near light too.
+const BEVY_RANGE_FALLOFF: &str = "    let smoothFactor = saturate(1.0 - factor * factor);\n    return smoothFactor * smoothFactor;";
+const SHARP_RANGE_FALLOFF: &str = "    let fade = saturate((1.0 - factor) / (1.0 - 0.85 * 0.85));\n    return fade * fade * (3.0 - 2.0 * fade);";
+
+/// `BEVY_RANGE_FALLOFF` swapped for `SHARP_RANGE_FALLOFF` in Bevy's lighting shader once it is loaded (before the
+/// first frame's pipelines are made, as usdcam waits for them).
+fn sharp_lamp_falloff(mut shaders: ResMut<Assets<bevy::shader::Shader>>, mut done: Local<bool>) {
+    if *done {
+        return;
+    }
+    let found = shaders.iter().find(|(_, s)| s.path.ends_with("pbr_lighting.wesl")).map(|(id, _)| id);
+    let Some(id) = found else { return };
+    *done = true;
+    let Some(mut shader) = shaders.get_mut(id) else { return };
+    let source = shader.source.as_str().replace(BEVY_RANGE_FALLOFF, SHARP_RANGE_FALLOFF);
+    if source == shader.source.as_str() {
+        tracing::warn!("Bevy's light range falloff not found in its lighting shader: lamps keep Bevy's falloff");
+        return;
+    }
+    shader.source = bevy::shader::Source::Wesl(source.into());
+}
 
 /// A moving body's part (`Built::carried`).
 #[derive(Component)]

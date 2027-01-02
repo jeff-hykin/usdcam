@@ -82,6 +82,11 @@ pub struct Look {
     /// Lamps fade in over this many meters inside `lamp_distance` (none at it, full light this far inside it), so a
     /// lamp comes on gradually as a camera nears instead of all at once; 0: at once.
     pub lamp_fade: f32,
+    /// A lamp lights at most this many meters from it (its range, where Bevy's falloff takes its light to nothing),
+    /// as games cap a light's radius: each pixel shades only the lamps this near it, and a lamp's shadow views draw
+    /// only what lies this near; 0: as far as its light shows (`lamp_reach`: a bright lamp's light reaches hundreds of
+    /// meters, far past `lamp_distance`).
+    pub lamp_range: f32,
     /// A draw distance: still geometry farther than this many meters from every camera is not drawn, judged by
     /// square cells of the ground `cell_size` meters on a side, so a frame's work follows what is near the cameras,
     /// not the size of the map; 0: everything is drawn.
@@ -164,6 +169,7 @@ impl Default for Look {
             bloom_size: 512,
             lamp_distance: 25.0,
             lamp_fade: 10.0,
+            lamp_range: 0.0,
             draw_distance: 0.0,
             cell_size: 64.0,
             caster_cell: 16.0,
@@ -434,6 +440,7 @@ impl Look {
             bloom_size: self.bloom_size.max(1),
             lamp_distance: self.lamp_distance.max(0.0),
             lamp_fade: self.lamp_fade.max(0.0),
+            lamp_range: self.lamp_range.max(0.0),
             draw_distance: self.draw_distance.max(0.0),
             cell_size: self.cell_size.max(1.0),
             caster_cell: self.caster_cell.max(1.0),
