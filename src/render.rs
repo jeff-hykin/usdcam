@@ -638,6 +638,8 @@ pub(crate) struct Engine {
     capture: Option<Capture>,
     /// Cubes whose faces are all drawn, being read back and made into levels.
     reading: Vec<Capture>,
+    /// The frame being drawn stands alone (`Renderer::submit`): the cubes next to its cameras are drawn before it.
+    standalone: bool,
     /// The face camera every cube's faces are drawn with, one a frame (kept, so Bevy keeps its view's state), and its target.
     probe_camera: Option<(Entity, ManualTextureViewHandle)>,
     /// What the cubes kept on disk are kept under (the bake's key and how they are drawn; None: not kept), and the
@@ -1067,7 +1069,7 @@ impl Engine {
             crate::world::light_at(scene, glam::Vec3::from_array(ambient.to_array()), lamps_on, p)
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
-        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamp_fade: options.lamp_fade, lamp_levels: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, reading: Vec::new(), probe_camera: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
+        let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamp_fade: options.lamp_fade, lamp_levels: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, reading: Vec::new(), standalone: false, probe_camera: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
         // The merged still casters go to the render world, for the lamps' kept pictures of them (`lamp_depth`).
         if let (Some(cells), (_, Some(render))) = (engine.built.caster_cells.take(), engine.apps.worlds()) {
             render.insert_resource(crate::lamp_depth::LampDepth::new(cells));
@@ -2359,9 +2361,9 @@ impl Engine {
             }
             out
         };
-        if self.probes.is_empty() && self.capture.is_none() {
+        if (self.probes.is_empty() && self.capture.is_none()) || self.standalone {
             let started = std::time::Instant::now();
-            let first = cells(1);
+            let first: Vec<((i32, i32, i32), glam::Vec3, f32)> = cells(1).into_iter().filter(|w| !self.probes.contains_key(&w.0)).collect();
             let mut read = 0;
             for &(key, center, _) in &first {
                 let size = r.size.max(4).next_power_of_two();
@@ -2382,7 +2384,9 @@ impl Engine {
                     }
                 }
             }
-            tracing::info!(drawn = first.len() - read, read_from_disk = read, seconds = started.elapsed().as_secs_f64(), "reflections for the first frame");
+            if !first.is_empty() {
+                tracing::info!(drawn = first.len() - read, read_from_disk = read, seconds = started.elapsed().as_secs_f64(), "reflections for the frame");
+            }
         }
         // The cubes read back from disk, placed as they arrive (streaming, one a frame, nearest first: each is a texture
         // to make and fill on the GPU); one not there (or not whole) is drawn instead.
@@ -3083,7 +3087,7 @@ impl Renderer {
 
     /// `render_all_into`, the frame drawn behind only when `behind`.
     fn stream(renderers: &mut [&mut Renderer], views: &[(Vec3, Mat3)], poses: &HashMap<usize, Mat4>, images: &mut [Vec<u8>], behind: bool) -> Result<bool, String> {
-        let (at, drawn_behind) = Renderer::submit_behind(renderers, views, poses, behind)?;
+        let (at, drawn_behind) = Renderer::submit_behind(renderers, views, poses, behind, false)?;
         let mut ready = true;
         for ((renderer, at), image) in renderers.iter_mut().zip(at).zip(images.iter_mut()) {
             renderer.pending.push_back(at);
@@ -3109,13 +3113,16 @@ impl Renderer {
     }
 
     /// Draw `renderers` (all on one engine) from `views` in one Bevy update and one submit of their outputs; each one's readback buffer index.
+    /// A frame on its own (not one of a stream): the streamed textures are read as fine as these views want first,
+    /// as for the first frame, so a camera moved far since the last frame is not drawn with the coarser levels it had.
     pub(crate) fn submit(renderers: &mut [&mut Renderer], views: &[(Vec3, Mat3)], poses: &HashMap<usize, Mat4>) -> Result<Vec<usize>, String> {
-        Ok(Renderer::submit_behind(renderers, views, poses, false)?.0)
+        Ok(Renderer::submit_behind(renderers, views, poses, false, true)?.0)
     }
 
     /// `submit`, and with `behind` the render app's update maybe on its thread (`Engine::update`), each output's
     /// readback copy submitted there once the frame is: whether it was.
-    fn submit_behind(renderers: &mut [&mut Renderer], views: &[(Vec3, Mat3)], poses: &HashMap<usize, Mat4>, behind: bool) -> Result<(Vec<usize>, bool), String> {
+    /// With `settle`, the streamed textures are read for `views` before the frame (`submit`).
+    fn submit_behind(renderers: &mut [&mut Renderer], views: &[(Vec3, Mat3)], poses: &HashMap<usize, Mat4>, behind: bool, settle: bool) -> Result<(Vec<usize>, bool), String> {
         let Some(first) = renderers.first() else {
             return Ok((Vec::new(), false));
         };
@@ -3131,6 +3138,10 @@ impl Renderer {
             t.images = Default::default();
         });
         let mut e = locked(&engine);
+        if settle {
+            e.textures_settled = false;
+        }
+        e.standalone = settle;
         let cameras: Vec<(usize, Vec3, Mat3)> = renderers.iter().zip(views).flat_map(|(r, &(eye, optical))| r.cameras.iter().map(move |&(camera, rotation)| (camera, eye, optical * rotation))).collect();
         let started = std::time::Instant::now();
         let (device, queue) = (e.device.clone(), e.queue.clone());

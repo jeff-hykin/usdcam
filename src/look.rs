@@ -93,6 +93,7 @@ pub struct Look {
     pub caster_cell: f32,
     /// The lod level the sun's merged still casters are drawn at (0 the finest; a group with fewer takes its coarsest).
     /// They are drawn into every cascade each frame, so a coarser level costs less; lamps keep the finest (drawn once).
+    /// 2 by default: the shadows match the finest level's (Pim's upgraded AIC: under 0.03% of pixels differ by over 2).
     pub sun_caster_level: u8,
     /// The moving bodies cast the sun's shadow in only this many of its nearest cascades (0: all of them). Each
     /// cascade draws every body in it; past the nearest two (~23 m of a 500 m stage) a body's shadow is a few texels.
@@ -166,7 +167,7 @@ impl Default for Look {
             draw_distance: 0.0,
             cell_size: 64.0,
             caster_cell: 16.0,
-            sun_caster_level: 0,
+            sun_caster_level: 2,
             body_sun_cascades: 2,
             indirect_drawing: false,
             parallel_systems: false,
