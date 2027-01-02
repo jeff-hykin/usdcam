@@ -64,7 +64,7 @@ pub(crate) struct Built {
     /// The bake's key (`bake::key`: all its light was made from), what the reflections kept on disk are kept under.
     pub bake_key: Option<u64>,
     /// The merged still shadow casters by cell (`merged_casters`), for the lamps' kept pictures (`lamp_depth`).
-    pub caster_cells: Option<crate::lamp_depth::Cells>,
+    pub caster_cells: Option<(crate::lamp_depth::Cells, crate::lamp_depth::AlphaCells)>,
     /// The still geometry casting the kept lamp shadows, and their picture (`still_shadow`).
     pub still: Option<(crate::still_shadow::StillCasters, Handle<Image>)>,
     /// Images too large to hand Bevy whole (the bake's): made empty, their texels written in pieces once on the GPU.
@@ -1386,6 +1386,10 @@ impl Spawn<'_> {
             return None;
         }
         let mut layers = RenderLayers::layer(STILL_LAYER);
+        // With merged casters every still caster's lamp shadow is in the lamps' kept pictures (`lamp_depth`).
+        if self.merge_casters {
+            return Some(layers);
+        }
         // Baked, a lamp's live shadow reaches lampShadowRange from it (the bake's shadow beyond): only what lies
         // within casts it.
         let range = if self.baked.is_some() { self.options.grade.night.lamp_shadow_range } else { f32::INFINITY };
@@ -1585,6 +1589,62 @@ fn caster_cells(spawn: &Spawn, level: u8) -> Vec<(Vec3, Vec3, Vec<[f32; 3]>)> {
             (Vec3::from_array(low.to_array()), Vec3::from_array(high.to_array()), positions)
         })
         .collect()
+}
+
+/// The still casters that are not opaque (the ones merged casters leave out), by material, each cell's triangles
+/// at the finest lod level with their texture coordinates, for the lamps' kept pictures (`lamp_depth::AlphaCells`).
+fn alpha_caster_cells(spawn: &Spawn, standards: &[StandardMaterial]) -> crate::lamp_depth::AlphaCells {
+    let scene = spawn.scene;
+    let size = spawn.options.caster_cell.max(1.0);
+    let cell_of = |c: glam::Vec3| ((c.x / size).floor() as i32, (c.y / size).floor() as i32);
+    let at_level = |lod: Option<(u32, u8)>| lod.is_none_or(|(_, l)| l == 0);
+    let casts = |material: usize| !spawn.merged(material) && scene.materials.get(material).is_some_and(|m| m.opacity > 0.0);
+    let mut groups: HashMap<usize, HashMap<(i32, i32), Vec<[f32; 5]>>> = HashMap::new();
+    let mut add = |material: usize, vertices: &mut dyn Iterator<Item = (glam::Vec3, [f32; 2])>, center: glam::Vec3| {
+        groups.entry(spawn.material(material)).or_default().entry(cell_of(center)).or_default().extend(vertices.map(|(p, uv)| [p.x, p.y, p.z, uv[0], 1.0 - uv[1]]));
+    };
+    for part in &scene.parts {
+        if !spawn.drawn(part.body) || spawn.carried_by(part.body).is_some() || part.vertices.is_empty() || !casts(part.material) || !at_level(part.lod) {
+            continue;
+        }
+        let shadowed: Vec<bool> = part.prims.iter().flat_map(|(path, n)| std::iter::repeat_n(!scene.shadowless.contains(path), *n as usize / 3)).collect();
+        let kept: Vec<(glam::Vec3, [f32; 2])> = part.vertices.chunks_exact(3).enumerate().filter(|(t, _)| shadowed.get(*t).copied().unwrap_or(true)).flat_map(|(_, tri)| tri.iter().map(|v| (glam::Vec3::from_array(v.position), v.uv))).collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let (low, high) = bounds_of(kept.iter().map(|v| v.0.to_array()));
+        add(part.material, &mut kept.into_iter(), (low + high) / 2.0);
+    }
+    for p in &scene.placements {
+        if !spawn.drawn(p.body) || spawn.carried_by(p.body).is_some() || !casts(p.material) || scene.shadowless.contains(&p.prim) || !at_level(p.lod) {
+            continue;
+        }
+        let mesh = &scene.meshes[p.mesh];
+        if mesh.vertices.is_empty() {
+            continue;
+        }
+        let (center, _) = sphere_of_box(bounds_of(corners_of(&mesh.vertices)), p.transform);
+        add(p.material, &mut mesh.vertices.iter().map(|v| (p.transform.transform_point3(glam::Vec3::from_array(v.position)), v.uv)), center);
+    }
+    let (mut materials, mut triangles) = (0, 0);
+    let groups = groups
+        .into_iter()
+        .filter_map(|(material, cells)| {
+            let standard = standards.get(material)?;
+            materials += 1;
+            let cells = cells
+                .into_values()
+                .map(|vertices| {
+                    triangles += vertices.len() / 3;
+                    let (low, high) = bounds_of(vertices.iter().map(|v| [v[0], v[1], v[2]]));
+                    (Vec3::from_array(low.to_array()), Vec3::from_array(high.to_array()), vertices)
+                })
+                .collect();
+            Some((caster_look(standard), cells))
+        })
+        .collect();
+    tracing::debug!(materials, triangles, "still shadow casters that are not opaque kept for the lamps");
+    crate::lamp_depth::AlphaCells(groups)
 }
 
 /// A mesh's vertices and indices hashed (every attribute's bytes), to find meshes that are the same; None for one
@@ -2088,7 +2148,7 @@ pub(crate) fn build(
             .unzip()
     };
     spawn_placements(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned, &shared, &shared_lit);
-    let caster_cells = merge_casters.then(|| merged_casters(world, &spawn));
+    let caster_cells = merge_casters.then(|| (merged_casters(world, &spawn), alpha_caster_cells(&spawn, &materials.standards)));
     let Spawned { carried, casters, still_meshes, still_spheres, .. } = spawned;
 
     // Lights.

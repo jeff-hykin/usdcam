@@ -1110,8 +1110,8 @@ impl Engine {
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
         let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamp_fade: options.lamp_fade, lamp_levels: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, reading: Vec::new(), standalone: false, probe_camera: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
         // The merged still casters go to the render world, for the lamps' kept pictures of them (`lamp_depth`).
-        if let (Some(cells), (_, Some(render))) = (engine.built.caster_cells.take(), engine.apps.worlds()) {
-            render.insert_resource(crate::lamp_depth::LampDepth::new(cells, bodies));
+        if let (Some((cells, alpha)), (_, Some(render))) = (engine.built.caster_cells.take(), engine.apps.worlds()) {
+            render.insert_resource(crate::lamp_depth::LampDepth::new(cells, alpha, bodies));
             engine.apps.main.world_mut().insert_resource(crate::lamp_depth::BodyPoses::default());
         }
         engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
