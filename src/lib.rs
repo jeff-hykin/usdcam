@@ -50,6 +50,7 @@ mod gpu_bake;
 mod depth_out;
 mod geometry_stream;
 mod still_shadow;
+mod lamp_depth;
 pub mod splat;
 mod world;
 

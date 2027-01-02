@@ -91,6 +91,9 @@ pub struct Look {
     /// on a side (unbaked stages): each shadow view draws a few meshes instead of an entity each. Smaller cells let a
     /// lamp's shadow faces leave out more of what is past them (fewer triangles), larger ones draw fewer meshes.
     pub caster_cell: f32,
+    /// The lod level the sun's merged still casters are drawn at (0 the finest; a group with fewer takes its coarsest).
+    /// They are drawn into every cascade each frame, so a coarser level costs less; lamps keep the finest (drawn once).
+    pub sun_caster_level: u8,
     /// Draws built on the GPU (Bevy's indirect draws, with GPU culling) rather than batched on the CPU. Off: building
     /// them remade ~1500 GPU buffers a frame (NVIDIA on Linux: 56 -> 67 fps a camera with it off; M5 Max 131 -> 145).
     pub indirect_drawing: bool,
@@ -160,6 +163,7 @@ impl Default for Look {
             draw_distance: 0.0,
             cell_size: 64.0,
             caster_cell: 16.0,
+            sun_caster_level: 0,
             indirect_drawing: false,
             parallel_systems: false,
             pipelined_rendering: true,
@@ -417,6 +421,7 @@ impl Look {
             draw_distance: self.draw_distance.max(0.0),
             cell_size: self.cell_size.max(1.0),
             caster_cell: self.caster_cell.max(1.0),
+            sun_caster_level: self.sun_caster_level,
             indirect_drawing: self.indirect_drawing,
             parallel_systems: self.parallel_systems,
             pipelined_rendering: self.pipelined_rendering,

@@ -91,6 +91,8 @@ pub struct Options {
     pub cell_size: f32,
     /// The merged still shadow casters' cells, meters on a side (`Look::caster_cell`).
     pub caster_cell: f32,
+    /// The lod level of the sun's merged still casters (`Look::sun_caster_level`).
+    pub sun_caster_level: u8,
     /// Draws built on the GPU (Bevy's indirect draws) rather than batched on the CPU (`Look::indirect_drawing`).
     pub indirect_drawing: bool,
     /// Bevy's systems in parallel on its pool threads, not all on the drawing thread (`Look::parallel_systems`).
@@ -984,6 +986,13 @@ fn headless(memory: &crate::look::Memory, parallel_systems: bool, indirect_drawi
             render.add_systems(bevy::render::Render, cpu_batched_lamp_shadows.in_set(bevy::render::RenderSystems::ExtractCommands));
         }
     }
+    // A lamp's kept picture of the still casters written into its shadow map before Bevy's shadow pass (`lamp_depth`).
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.add_systems(
+            bevy::core_pipeline::schedule::Core3d,
+            crate::lamp_depth::kept_lamp_depth.before(bevy::pbr::shared_shadow_pass::<{ bevy::pbr::EARLY_SHADOW_PASS }>),
+        );
+    }
     // Every schedule on the drawing thread (`Look::parallel_systems` off): no wait on a pool thread for each system.
     if !parallel_systems {
         fn on_this_thread(world: &mut bevy::ecs::world::World) {
@@ -1040,6 +1049,10 @@ impl Engine {
         });
         tracing::info!(adapter = %adapter.name, backend = ?adapter.backend, parts = scene.parts.len(), placed = scene.placements.len(), lamps = scene.lamps.len(), "camera renderer ready");
         let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamp_fade: options.lamp_fade, lamp_levels: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
+        // The merged still casters go to the render world, for the lamps' kept pictures of them (`lamp_depth`).
+        if let (Some(cells), (_, Some(render))) = (engine.built.caster_cells.take(), engine.apps.worlds()) {
+            render.insert_resource(crate::lamp_depth::LampDepth::new(cells));
+        }
         engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
         if let (Some(partition), Some((settings, _))) = (engine.partition.as_mut(), options.partition.as_ref()) {
             if settings.proxies {

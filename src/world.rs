@@ -61,6 +61,8 @@ pub(crate) struct Built {
     pub baked: bool,
     /// The bake's key (`bake::key`: all its light was made from), what the reflections kept on disk are kept under.
     pub bake_key: Option<u64>,
+    /// The merged still shadow casters by cell (`merged_casters`), for the lamps' kept pictures (`lamp_depth`).
+    pub caster_cells: Option<crate::lamp_depth::Cells>,
     /// The still geometry casting the kept lamp shadows, and their picture (`still_shadow`).
     pub still: Option<(crate::still_shadow::StillCasters, Handle<Image>)>,
     /// Images too large to hand Bevy whole (the bake's): made empty, their texels written in pieces once on the GPU.
@@ -1502,20 +1504,40 @@ fn part_meshes(spawn: &Spawn, casters: &mut Vec<crate::still_shadow::Caster>) ->
 /// own groups), hidden until its level is chosen.
 /// Still opaque geometry's shadow casters (`Spawn::merged`) merged into one mesh per cell of the ground
 /// (`Look::caster_cell`), its finest level of detail, triangles of gprims that cast no shadow left out. Each is on
-/// `CASTER_LAYER` (the sun's shadow) and the layers of every lamp reaching one of its pieces; no camera sees them.
-fn merged_casters(world: &mut World, spawn: &Spawn) {
+/// `CASTER_LAYER`: the sun's shadow draws them, no camera does. Lamps take them from their kept pictures
+/// (`lamp_depth`), drawn once from the cells returned.
+fn merged_casters(world: &mut World, spawn: &Spawn) -> crate::lamp_depth::Cells {
+    let lamps = caster_cells(spawn, 0);
+    // The sun's casters (drawn into every cascade each frame) may take a coarser level (`Look::sun_caster_level`).
+    let sun_level = spawn.options.sun_caster_level;
+    let sun = if sun_level == 0 { None } else { Some(caster_cells(spawn, sun_level)) };
+    let material = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial { unlit: true, double_sided: true, cull_mode: None, ..default() });
+    let (mut meshes, mut triangles) = (0, 0);
+    for (_, _, positions) in sun.as_ref().unwrap_or(&lamps) {
+        triangles += positions.len() / 3;
+        meshes += 1;
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
+        let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        world.spawn((Mesh3d(handle), MeshMaterial3d(material.clone()), Transform::IDENTITY, Visibility::Visible, RenderLayers::layer(CASTER_LAYER)));
+    }
+    tracing::debug!(meshes, triangles, lamp_triangles = lamps.iter().map(|c| c.2.len() / 3).sum::<usize>(), "still shadow casters merged");
+    crate::lamp_depth::Cells(lamps)
+}
+
+/// The merged still casters by cell: each cell's bounds and triangles, each lod group at `level` (its coarsest when
+/// it has fewer).
+fn caster_cells(spawn: &Spawn, level: u8) -> Vec<(Vec3, Vec3, Vec<[f32; 3]>)> {
     let scene = spawn.scene;
     let size = spawn.options.caster_cell.max(1.0);
     let cell_of = |c: glam::Vec3| ((c.x / size).floor() as i32, (c.y / size).floor() as i32);
-    let mut cells: HashMap<(i32, i32), (Vec<[f32; 3]>, RenderLayers)> = HashMap::new();
+    let at_level = |lod: Option<(u32, u8)>| lod.is_none_or(|(g, l)| l == level.min(scene.lods.get(g as usize).map_or(1, |g| g.levels).saturating_sub(1)));
+    let mut cells: HashMap<(i32, i32), Vec<[f32; 3]>> = HashMap::new();
     let mut add = |positions: &mut dyn Iterator<Item = glam::Vec3>, sphere: (glam::Vec3, f32)| {
-        let layers = spawn.still_layers(sphere).map_or(RenderLayers::layer(CASTER_LAYER), |l| l.without(STILL_LAYER).with(CASTER_LAYER));
-        let cell = cells.entry(cell_of(sphere.0)).or_insert_with(|| (Vec::new(), RenderLayers::layer(CASTER_LAYER)));
-        cell.0.extend(positions.map(|p| p.to_array()));
-        cell.1 = cell.1.union(&layers);
+        cells.entry(cell_of(sphere.0)).or_default().extend(positions.map(|p| p.to_array()));
     };
     for part in &scene.parts {
-        if !spawn.drawn(part.body) || spawn.carried_by(part.body).is_some() || part.vertices.is_empty() || !spawn.merged(part.material) || part.lod.is_some_and(|(_, l)| l != 0) {
+        if !spawn.drawn(part.body) || spawn.carried_by(part.body).is_some() || part.vertices.is_empty() || !spawn.merged(part.material) || !at_level(part.lod) {
             continue;
         }
         // Per triangle, whether its gprim casts a shadow.
@@ -1528,7 +1550,7 @@ fn merged_casters(world: &mut World, spawn: &Spawn) {
         add(&mut kept.iter().copied(), ((low + high) / 2.0, (high - low).length() / 2.0));
     }
     for p in &scene.placements {
-        if !spawn.drawn(p.body) || spawn.carried_by(p.body).is_some() || !spawn.merged(p.material) || scene.shadowless.contains(&p.prim) || p.lod.is_some_and(|(_, l)| l != 0) {
+        if !spawn.drawn(p.body) || spawn.carried_by(p.body).is_some() || !spawn.merged(p.material) || scene.shadowless.contains(&p.prim) || !at_level(p.lod) {
             continue;
         }
         let mesh = &scene.meshes[p.mesh];
@@ -1538,17 +1560,13 @@ fn merged_casters(world: &mut World, spawn: &Spawn) {
         let sphere = sphere_of_box(bounds_of(corners_of(&mesh.vertices)), p.transform);
         add(&mut mesh.vertices.iter().map(|v| p.transform.transform_point3(glam::Vec3::from_array(v.position))), sphere);
     }
-    let material = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial { unlit: true, double_sided: true, cull_mode: None, ..default() });
-    let (mut meshes, mut triangles) = (0, 0);
-    for (_, (positions, layers)) in cells {
-        triangles += positions.len() / 3;
-        meshes += 1;
-        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-        let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
-        world.spawn((Mesh3d(handle), MeshMaterial3d(material.clone()), Transform::IDENTITY, Visibility::Visible, layers));
-    }
-    tracing::debug!(meshes, triangles, "still shadow casters merged");
+    cells
+        .into_values()
+        .map(|positions| {
+            let (low, high) = bounds_of(positions.iter().copied());
+            (Vec3::from_array(low.to_array()), Vec3::from_array(high.to_array()), positions)
+        })
+        .collect()
 }
 
 /// A mesh's vertices and indices hashed (every attribute's bytes), to find meshes that are the same; None for one
@@ -2043,9 +2061,7 @@ pub(crate) fn build(
             .unzip()
     };
     spawn_placements(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned, &shared, &shared_lit);
-    if merge_casters {
-        merged_casters(world, &spawn);
-    }
+    let caster_cells = merge_casters.then(|| merged_casters(world, &spawn));
     let Spawned { carried, casters, still_meshes, still_spheres, .. } = spawned;
 
     // Lights.
@@ -2262,7 +2278,7 @@ pub(crate) fn build(
         free_lods: Vec::new(),
         cells: HashMap::new(),
     };
-    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), bake_key, still, uploads, staged, stream, geometry, cells, pages: page_streamer, live, cell_casters: Vec::new() }
+    Built { carried, lods, ambient, lamps, clear: if sky.is_some() { Vec3::ZERO } else { dome }, sky, headlight, baked: baked.is_some(), bake_key, caster_cells, still, uploads, staged, stream, geometry, cells, pages: page_streamer, live, cell_casters: Vec::new() }
 }
 
 /// How a material lets a lamp's light through, as the kept still shadows draw it.
