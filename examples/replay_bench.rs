@@ -228,6 +228,7 @@ fn main() -> Result<(), String> {
     let mut times = Vec::with_capacity(timed);
     // Frames drawn again before they were handed back (and why), which also keeps them from drawing behind.
     let (mut redrawn, mut why) = (0usize, std::collections::BTreeMap::new());
+    let mut part_sums: std::collections::BTreeMap<String, f64> = Default::default();
     let started = Instant::now();
     {
         let mut all: Vec<&mut Renderer> = renderers.iter_mut().collect();
@@ -236,7 +237,8 @@ fn main() -> Result<(), String> {
             let begun = Instant::now();
             Renderer::render_all_into(&mut all, &views_at(&frames[k % frames.len()]), bodies_at(k), &mut images)?;
             times.push(begun.elapsed().as_secs_f64());
-            let (_, redraws, unsteady, _) = usdcam::render::last_frame();
+            let (parts, redraws, unsteady, _) = usdcam::render::last_frame();
+            for (name, ms) in parts { *part_sums.entry(name.to_string()).or_insert(0.0) += ms; }
             redrawn += redraws as usize;
             for u in unsteady {
                 *why.entry(u).or_insert(0usize) += 1;
@@ -258,6 +260,9 @@ fn main() -> Result<(), String> {
         percentile(&fps, 0.9),
         timed as f64 / wall
     );
+    let slowest = &fps[..(fps.len() / 20).max(1)];
+    println!("slowest 5% of frames: p5 {:.1} fps, their mean {:.1} fps", percentile(&fps, 0.05), slowest.len() as f64 / slowest.iter().map(|f| 1.0 / f).sum::<f64>());
+    println!("parts ms/frame: {}", part_sums.iter().map(|(k, v)| format!("{k} {:.2}", v / timed as f64)).collect::<Vec<_>>().join(", "));
     println!("redraws {redrawn} over {timed} frames; unsteady by cause {why:?}");
     println!("look {}", serde_json::to_string(&look).unwrap_or_default());
     println!("grade {}", serde_json::to_string(&scene.grade).unwrap_or_default());

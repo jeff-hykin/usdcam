@@ -1007,6 +1007,7 @@ fn headless(memory: &crate::look::Memory, parallel_systems: bool, indirect_drawi
             bevy::core_pipeline::schedule::Core3d,
             crate::lamp_depth::kept_lamp_depth.before(bevy::pbr::shared_shadow_pass::<{ bevy::pbr::EARLY_SHADOW_PASS }>),
         );
+        render.add_systems(bevy::render::ExtractSchedule, crate::lamp_depth::extract_body_poses);
     }
     // Every schedule on the drawing thread (`Look::parallel_systems` off): no wait on a pool thread for each system.
     if !parallel_systems {
@@ -1058,6 +1059,36 @@ impl Engine {
                 e.insert(MovingPart);
             }
         }
+        // The moving parts the lamps' shadow views draw themselves (`lamp_depth`): their meshes, each once, read now
+        // (Bevy drops a mesh's data from this world once it is on the GPU).
+        let bodies = {
+            let mut bodies = crate::lamp_depth::Bodies::default();
+            let mut seen: HashMap<bevy::asset::AssetId<Mesh>, usize> = HashMap::new();
+            let assets = world.resource::<Assets<Mesh>>();
+            for c in built.carried.iter().filter(|c| c.lamp_depth) {
+                let Some(handle) = world.get::<Mesh3d>(c.entity) else { continue };
+                let id = handle.id();
+                let mesh = match seen.get(&id) {
+                    Some(&m) => m,
+                    None => {
+                        let Some(mesh) = assets.get(id) else { continue };
+                        let Some(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()) else { continue };
+                        let triangles: Vec<u32> = match mesh.indices() {
+                            Some(indices) => indices.iter().map(|i| i as u32).collect(),
+                            None => (0..positions.len() as u32).collect(),
+                        };
+                        let (low, high) = positions.iter().fold((glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN)), |(l, h), p| (l.min(glam::Vec3::from(*p)), h.max(glam::Vec3::from(*p))));
+                        let center = (low + high) / 2.0;
+                        let radius = positions.iter().map(|p| glam::Vec3::from(*p).distance(center)).fold(0.0, f32::max);
+                        bodies.meshes.push((positions.to_vec(), triangles, bevy::math::Vec3::from_array(center.to_array()), radius));
+                        seen.insert(id, bodies.meshes.len() - 1);
+                        bodies.meshes.len() - 1
+                    }
+                };
+                bodies.parts.push(mesh);
+            }
+            bodies
+        };
         world.insert_resource(BodySunCascades(options.body_sun_cascades as usize));
         let still = built.still.take().map(|(casters, image)| crate::still_shadow::StillShadows::new(&device, &queue, casters, image));
         // A stage lit by the headlight alone (none of its own lights) shows its splats as captured.
@@ -1072,7 +1103,8 @@ impl Engine {
         let mut engine = Engine { apps, device, queue, adapter, built, cameras: Vec::new(), splats, depth: None, lod: (options.lens.fy, options.lod_pixels, options.lod_hysteresis), near: options.near, textures_settled: false, memory_logged: false, eyes: Vec::new(), memory: options.memory, lamp_distance: options.lamp_distance, lamp_fade: options.lamp_fade, lamp_levels: Vec::new(), frames: 0, memory_log_at: 0, environment: Environment::Generating, directional_sky: options.grade.directional_sky, lamp_shadows: options.grade.night.lamp_shadows as usize, live_lamps: Vec::new(), still, splats_ready: false, splats_settled: false, stall_warned: false, stalled_at: None, reflections: options.reflections, probes: HashMap::new(), cubes_missing: false, base_environment: None, probe_queue: Vec::new(), capture: None, reading: Vec::new(), standalone: false, probe_camera: None, probe_key: None, probe_reads: Vec::new(), probe_misses: Default::default(), stale_probes: Default::default(), cubes_drawn: 0, partition: None, sources: Vec::new(), settling_pages: false, pipelined: options.pipelined_rendering, steady: false };
         // The merged still casters go to the render world, for the lamps' kept pictures of them (`lamp_depth`).
         if let (Some(cells), (_, Some(render))) = (engine.built.caster_cells.take(), engine.apps.worlds()) {
-            render.insert_resource(crate::lamp_depth::LampDepth::new(cells));
+            render.insert_resource(crate::lamp_depth::LampDepth::new(cells, bodies));
+            engine.apps.main.world_mut().insert_resource(crate::lamp_depth::BodyPoses::default());
         }
         engine.partition = options.partition.as_ref().map(|(_, index)| crate::partition::Partition::new(Arc::clone(index), engine.built.live.context().clone()));
         if let (Some(partition), Some((settings, _))) = (engine.partition.as_mut(), options.partition.as_ref()) {
@@ -1121,7 +1153,7 @@ impl Engine {
         let mut camera = world.spawn((
             camera3d,
             RenderTarget::TextureView(handle),
-            RenderLayers::from_layers(&[0, crate::world::STILL_LAYER]),
+            RenderLayers::from_layers(&[0, crate::world::STILL_LAYER, crate::world::LIT_LAYER]),
             Projection::custom(PinholeProjection { lens: options.lens, near: options.near }),
             Hdr,
             // usdcam's own tone curves and grade follow (output.rs) on Bevy's linear light; Bevy's own curves when the look names one.
@@ -1339,14 +1371,24 @@ impl Engine {
                 }
             }
         }
+        let lamp_depth_bodies = world.contains_resource::<crate::lamp_depth::BodyPoses>();
+        let mut body_poses = Vec::new();
         for c in &self.built.carried {
             let pose = poses.get(&c.body).copied().unwrap_or(Mat4::IDENTITY);
+            let matrix = crate::world::mat4(pose) * c.local;
             if let Some(mut t) = world.get_mut::<Transform>(c.entity) {
-                let placed = Transform::from_matrix(crate::world::mat4(pose) * c.local);
+                let placed = Transform::from_matrix(matrix);
                 if *t != placed {
                     *t = placed;
                 }
             }
+            if lamp_depth_bodies && c.lamp_depth {
+                let shown = world.get::<Visibility>(c.entity).is_none_or(|v| *v != Visibility::Hidden);
+                body_poses.push(shown.then_some(bevy::math::Mat4::from_cols_array(&matrix.to_cols_array())));
+            }
+        }
+        if lamp_depth_bodies {
+            world.insert_resource(crate::lamp_depth::BodyPoses(Arc::new(body_poses)));
         }
         if let Some(cells) = self.built.cells.as_mut() {
             cells.update(world, &eyes);
@@ -2621,7 +2663,7 @@ impl Engine {
                 let mut face = world.spawn((
                     Camera3d::default(),
                     RenderTarget::TextureView(handle),
-                    if r.bodies { RenderLayers::from_layers(&[0, crate::world::STILL_LAYER]) } else { RenderLayers::layer(crate::world::STILL_LAYER) },
+                    if r.bodies { RenderLayers::from_layers(&[0, crate::world::STILL_LAYER, crate::world::LIT_LAYER]) } else { RenderLayers::layer(crate::world::STILL_LAYER) },
                     Projection::custom(PinholeProjection { lens, near }),
                     Hdr,
                     Tonemapping::None,
@@ -2684,7 +2726,7 @@ impl Engine {
             let mut face = world.spawn((
                 Camera3d::default(),
                 RenderTarget::TextureView(handle),
-                if r.bodies { RenderLayers::from_layers(&[0, crate::world::STILL_LAYER]) } else { RenderLayers::layer(crate::world::STILL_LAYER) },
+                if r.bodies { RenderLayers::from_layers(&[0, crate::world::STILL_LAYER, crate::world::LIT_LAYER]) } else { RenderLayers::layer(crate::world::STILL_LAYER) },
                 Projection::custom(PinholeProjection { lens, near }),
                 Hdr,
                 Tonemapping::None,

@@ -44,6 +44,8 @@ pub(crate) struct Carried {
     pub body: usize,
     pub entity: Entity,
     pub local: Mat4,
+    /// Whether the lamps' shadow views draw it themselves (`lamp_depth`, an opaque part), not Bevy's shadow pass.
+    pub lamp_depth: bool,
 }
 
 /// What a scene put in the world: the entities moving bodies carry, the sky image (a cubemap, also the environment light) and the headlight.
@@ -200,6 +202,9 @@ pub(crate) const STILL_LAYER: usize = 2;
 /// The render layer of the merged still shadow casters (`merged_casters`): the sun's and lamps' shadows draw it, no
 /// camera does.
 const CASTER_LAYER: usize = 3;
+/// The render layer the cameras and the lamps share and no mesh is on, so the lamps light every camera when their
+/// shadows take nothing from layer 0 (the moving bodies, drawn into the lamps' shadow views by `lamp_depth`).
+pub(crate) const LIT_LAYER: usize = 4;
 /// Lamp `i` of the stage's (its index in `Scene.lamps`) has render layer `LAMP_LAYERS + i`.
 const LAMP_LAYERS: usize = 16;
 
@@ -1331,6 +1336,19 @@ impl Spawn<'_> {
         self.merge_casters && self.scene.materials.get(material).is_some_and(|m| m.opacity >= 1.0 && !m.opacity_from_texture)
     }
 
+    /// With merged casters the lamps' shadow views draw an opaque moving part themselves (`lamp_depth`): true. Any
+    /// other moving part is put on every lamp's layer, so Bevy's shadow pass still draws it (the lamps leave layer 0).
+    fn body_lamp_depth(&self, e: &mut EntityWorldMut, material: usize) -> bool {
+        if !self.merge_casters || !self.lamps_on {
+            return false;
+        }
+        if self.merged(material) {
+            return true;
+        }
+        e.insert(RenderLayers::layer(0).union(&RenderLayers::from_layers(&(0..self.lamps.len()).map(|i| LAMP_LAYERS + i).collect::<Vec<_>>())));
+        false
+    }
+
     fn drawn(&self, body: Option<usize>) -> bool {
         body.is_none_or(|b| !self.hidden.contains(&b))
     }
@@ -1624,7 +1642,8 @@ fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut 
             part_lods.push((lod, e.id()));
         }
         if let Some(b) = spawn.carried_by(body) {
-            spawned.carried.push(Carried { body: b, entity: e.id(), local: Mat4::IDENTITY });
+            let lamp_depth = spawn.body_lamp_depth(&mut e, material);
+            spawned.carried.push(Carried { body: b, entity: e.id(), local: Mat4::IDENTITY, lamp_depth });
         } else {
             // Sized by its own triangles (a baked tile's ~32 m), not its whole part's, which can span the street.
             if let Some(layers) = spawn.still_layers(sphere) {
@@ -1725,7 +1744,8 @@ fn spawn_placements(
         }
         handle.insert(&mut e);
         if let Some(b) = spawn.carried_by(p.body) {
-            spawned.carried.push(Carried { body: b, entity: e.id(), local });
+            let lamp_depth = spawn.body_lamp_depth(&mut e, p.material);
+            spawned.carried.push(Carried { body: b, entity: e.id(), local, lamp_depth });
         } else {
             if let Some(layers) = still_sphere.and_then(|sphere| spawn.still_layers(sphere)) {
                 e.insert(layers);
@@ -2172,7 +2192,9 @@ pub(crate) fn build(
             let axis = vec3(l.axis).normalize_or(Vec3::NEG_Z);
             let at = Transform::from_translation(vec3(l.position)).looking_to(axis, if axis.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z });
             // Every camera's (layer 0), and its own: its shadow casters are what moves and the still meshes it reaches.
-            let layers = RenderLayers::from_layers(&[0, LAMP_LAYERS + index]);
+            // With merged casters the moving bodies' shadows are drawn by `lamp_depth`: the lamp leaves layer 0 and
+            // lights the cameras through `LIT_LAYER`.
+            let layers = RenderLayers::from_layers(&[if merge_casters { LIT_LAYER } else { 0 }, LAMP_LAYERS + index]);
             // A kept lamp's still meshes stay off its layer (their shadow is in the still picture); its haze needs a shadow map.
             let casts = layer_0_casts || !spawn.kept(index) || options.grade.night.volumetric > 0.0;
             // A lamp whose cone opens under SPOT_WIDEST is a spot light through the same mask: its shadow is one view,

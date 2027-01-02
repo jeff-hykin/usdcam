@@ -17,21 +17,61 @@
 //! depth picture of the merged still casters (`world::merged_casters`) drawn from exactly that view the first frame
 //! it is drawn; every frame after, the picture is written into Bevy's shadow map for the view before Bevy's own
 //! shadow pass, which then keeps it (its first use of the map clears it, this one does) and draws only what is on
-//! the lamp's layers: what moves, and still casters that are not opaque. The still casters are on no lamp layer.
+//! the lamp's layers: still casters that are not opaque (and moving parts that are not). The still casters are on no
+//! lamp layer.
+//!
+//! The opaque moving parts are drawn into each view here too, over the kept picture, one draw per mesh for all its
+//! parts in the view (their poses in a buffer, the parts in the view listed for it), instead of by Bevy's shadow pass,
+//! which encoded a draw per part per view (~3k parts of a crowd in 12 lamp faces: ~6 ms of the drawing thread a frame).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bevy::ecs::system::Res;
 use bevy::math::{Mat4, Vec3, Vec4};
 use bevy::pbr::{ExtractedPointLight, LightEntity, ShadowView};
 use bevy::prelude::*;
-use bevy::render::renderer::{RenderContext, ViewQuery};
+use bevy::render::renderer::{RenderContext, RenderQueue, ViewQuery};
+use bevy::render::Extract;
 use bevy::render::sync_world::MainEntity;
 use bevy::render::view::ExtractedView;
 
 /// The merged still casters: each cell's bounds and triangles (world positions, three a triangle).
 pub(crate) struct Cells(pub Vec<(Vec3, Vec3, Vec<[f32; 3]>)>);
+
+/// The opaque moving parts' meshes (positions and triangles, in the part's frame, with their bounding sphere there)
+/// and which mesh each part draws, in `BodyPoses`' order.
+#[derive(Default)]
+pub(crate) struct Bodies {
+    pub meshes: Vec<(Vec<[f32; 3]>, Vec<u32>, Vec3, f32)>,
+    pub parts: Vec<usize>,
+}
+
+/// Each opaque moving part's world from part this frame (`Bodies::parts`' order), None while it is hidden (main world,
+/// extracted for `kept_lamp_depth`).
+#[derive(Resource, Default)]
+pub(crate) struct BodyPoses(pub Arc<Vec<Option<Mat4>>>);
+
+/// The moving parts on the GPU: every mesh in one vertex and index buffer, the parts in mesh order with their first
+/// index, index count and base vertex, and the per frame buffers (poses, each view's listed parts and clip from world).
+struct BodyGpu {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    /// Each mesh's first index, index count, base vertex and bounding sphere.
+    meshes: Vec<(u32, u32, i32, Vec3, f32)>,
+    /// Part numbers sorted by mesh.
+    order: Vec<u32>,
+    parts: Vec<usize>,
+    poses: wgpu::Buffer,
+    listed: wgpu::Buffer,
+    clips: wgpu::Buffer,
+    /// How many views' slots `listed` and `clips` hold.
+    slots: u32,
+    bind: Option<wgpu::BindGroup>,
+}
+
+/// A view's clip from world slot in `BodyGpu::clips` (a uniform read at a dynamic offset).
+const CLIP_SLOT: u64 = 256;
 
 /// A shadow view's kept picture of the still casters.
 struct Kept {
@@ -57,6 +97,13 @@ struct State {
     copy: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     kept: HashMap<(Entity, usize), Kept>,
     frame: u64,
+    bodies: Option<Bodies>,
+    body_gpu: Option<BodyGpu>,
+    body_draw: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    /// This frame's poses (a new Arc each frame), whether they are on the GPU yet, and the views' slots used so far.
+    poses: Arc<Vec<Option<Mat4>>>,
+    poses_uploaded: bool,
+    slot: u32,
 }
 
 /// Pictures kept at most: a point lamp's six faces for a few more lamps than draw live shadows at once, so a lamp
@@ -83,9 +130,132 @@ const SHADER: &str = r#"
 "#;
 
 impl LampDepth {
-    pub(crate) fn new(cells: Cells) -> LampDepth {
-        LampDepth(Mutex::new(State { cells: Vec::new(), pending: Some(cells), draw: None, copy: None, kept: HashMap::new(), frame: 0 }))
+    pub(crate) fn new(cells: Cells, bodies: Bodies) -> LampDepth {
+        LampDepth(Mutex::new(State {
+            cells: Vec::new(),
+            pending: Some(cells),
+            draw: None,
+            copy: None,
+            kept: HashMap::new(),
+            frame: 0,
+            bodies: (!bodies.parts.is_empty()).then_some(bodies),
+            body_gpu: None,
+            body_draw: None,
+            poses: Arc::default(),
+            poses_uploaded: true,
+            slot: 0,
+        }))
     }
+}
+
+/// The moving parts' poses of the frame into the render world.
+pub(crate) fn extract_body_poses(poses: Extract<Option<Res<BodyPoses>>>, depth: Option<Res<LampDepth>>) {
+    let (Some(poses), Some(depth)) = (poses.as_ref(), depth) else { return };
+    let mut state = depth.0.lock().unwrap_or_else(|p| p.into_inner());
+    state.poses = Arc::clone(&poses.0);
+    state.poses_uploaded = false;
+    state.slot = 0;
+}
+
+const BODY_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> clip_from_world: mat4x4<f32>;
+@group(0) @binding(1) var<storage, read> poses: array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read> listed: array<u32>;
+@vertex fn body_vs(@location(0) p: vec3<f32>, @builtin(instance_index) i: u32) -> @builtin(position) vec4<f32> {
+    return clip_from_world * (poses[listed[i]] * vec4<f32>(p, 1.0));
+}
+"#;
+
+fn body_pipeline(device: &wgpu::Device) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lamp depth bodies"), source: wgpu::ShaderSource::Wgsl(BODY_SHADER.into()) });
+    let storage = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    };
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("lamp depth bodies"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(64) },
+                count: None,
+            },
+            storage(1),
+            storage(2),
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("lamp depth bodies"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lamp depth bodies"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("body_vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] })],
+        },
+        fragment: None,
+        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    (pipeline, layout)
+}
+
+impl BodyGpu {
+    fn new(device: &wgpu::Device, bodies: Bodies) -> BodyGpu {
+        use wgpu::util::DeviceExt;
+        let (mut vertices, mut indices, mut meshes) = (Vec::new(), Vec::new(), Vec::new());
+        for (positions, triangles, center, radius) in &bodies.meshes {
+            meshes.push((indices.len() as u32, triangles.len() as u32, vertices.len() as i32, *center, *radius));
+            vertices.extend_from_slice(positions);
+            indices.extend_from_slice(triangles);
+        }
+        tracing::info!(meshes = bodies.meshes.len(), parts = bodies.parts.len(), "moving parts drawn into the lamps' shadow views");
+        let mut order: Vec<u32> = (0..bodies.parts.len() as u32).collect();
+        order.sort_by_key(|&p| bodies.parts[p as usize]);
+        let buffer = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let poses = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lamp depth body poses"),
+            size: (bodies.parts.len().max(1) * 64) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (listed, clips) = slot_buffers(device, bodies.parts.len(), 0);
+        BodyGpu {
+            vertices: buffer("lamp depth body vertices", bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX),
+            indices: buffer("lamp depth body indices", bytemuck::cast_slice(&indices), wgpu::BufferUsages::INDEX),
+            meshes,
+            order,
+            parts: bodies.parts,
+            poses,
+            listed,
+            clips,
+            slots: 0,
+            bind: None,
+        }
+    }
+}
+
+/// Buffers for `slots` views' listed parts (each `parts` long) and clips from world.
+fn slot_buffers(device: &wgpu::Device, parts: usize, slots: u32) -> (wgpu::Buffer, wgpu::Buffer) {
+    let usage = |u| u | wgpu::BufferUsages::COPY_DST;
+    let listed = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lamp depth listed parts"), size: (parts.max(1) * 4 * slots.max(1) as usize) as u64, usage: usage(wgpu::BufferUsages::STORAGE), mapped_at_creation: false });
+    let clips = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lamp depth view clips"), size: CLIP_SLOT * slots.max(1) as u64, usage: usage(wgpu::BufferUsages::UNIFORM), mapped_at_creation: false });
+    (listed, clips)
+}
+
+/// Whether a sphere is wholly outside a view's sides or behind its near plane (reverse z).
+fn sphere_outside(clip: &Mat4, center: Vec3, radius: f32) -> bool {
+    let rows = [clip.row(0), clip.row(1), clip.row(2), clip.row(3)];
+    let planes = [rows[3] + rows[0], rows[3] - rows[0], rows[3] + rows[1], rows[3] - rows[1], rows[3] - rows[2]];
+    let p = center.extend(1.0);
+    planes.iter().any(|plane| plane.dot(p) < -radius * plane.truncate().length())
 }
 
 /// Bevy's clip from world for a view, as its view uniform has it.
@@ -141,6 +311,7 @@ pub(crate) fn kept_lamp_depth(
     view: ViewQuery<(&ShadowView, &LightEntity, &ExtractedView)>,
     lights: Query<(&MainEntity, &ExtractedPointLight)>,
     depth: Option<Res<LampDepth>>,
+    queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
     let Some(depth) = depth else { return };
@@ -222,6 +393,70 @@ pub(crate) fn kept_lamp_depth(
         tracing::debug!(lamp = ?key.0, face, kept = state.kept.len(), "a lamp's still casters drawn into its kept picture");
         state.kept.insert(key, Kept { clip_from_world: clip, size, view: texture_view, copy: copy_bind, used: frame });
     }
+    // The opaque moving parts in this view: their poses on the GPU once a frame, then the ones in reach and in view
+    // listed in this view's slot, a draw per mesh.
+    let mut body_draws: Vec<(u32, u32, i32, u32, u32)> = Vec::new();
+    let mut body_slot = 0u32;
+    if let Some(bodies) = state.bodies.take() {
+        state.body_gpu = Some(BodyGpu::new(&device, bodies));
+        state.body_draw = Some(body_pipeline(&device));
+    }
+    if let (Some(gpu), Some((_, layout))) = (state.body_gpu.as_mut(), state.body_draw.as_ref()) {
+        if !state.poses_uploaded && state.poses.len() == gpu.parts.len() {
+            let flat: Vec<[f32; 16]> = state.poses.iter().map(|p| p.unwrap_or(Mat4::ZERO).to_cols_array()).collect();
+            queue.write_buffer(&gpu.poses, 0, bytemuck::cast_slice(&flat));
+            state.poses_uploaded = true;
+        }
+        if state.poses_uploaded && state.poses.len() == gpu.parts.len() {
+            let mut listed: Vec<u32> = Vec::new();
+            for &p in &gpu.order {
+                let Some(pose) = state.poses[p as usize] else { continue };
+                let mesh = gpu.parts[p as usize];
+                let (first, count, base, center, radius) = gpu.meshes[mesh];
+                let scale = pose.x_axis.truncate().length().max(pose.y_axis.truncate().length()).max(pose.z_axis.truncate().length());
+                let (c, r) = (pose.transform_point3(center), radius * scale);
+                if c.distance(origin) - r > range || sphere_outside(&clip, c, r) {
+                    continue;
+                }
+                let at = listed.len() as u32;
+                listed.push(p);
+                match body_draws.last_mut() {
+                    Some(d) if d.0 == first && d.2 == base && d.4 == at => d.4 = at + 1,
+                    _ => body_draws.push((first, count, base, at, at + 1)),
+                }
+            }
+            if !listed.is_empty() {
+                if state.slot >= gpu.slots {
+                    gpu.slots = (state.slot + 1).max(gpu.slots * 2).max(16);
+                    (gpu.listed, gpu.clips) = slot_buffers(&device, gpu.parts.len(), gpu.slots);
+                    gpu.bind = None;
+                }
+                if gpu.bind.is_none() {
+                    gpu.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("lamp depth bodies"),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &gpu.clips, offset: 0, size: wgpu::BufferSize::new(64) }) },
+                            wgpu::BindGroupEntry { binding: 1, resource: gpu.poses.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: gpu.listed.as_entire_binding() },
+                        ],
+                    }));
+                }
+                tracing::debug!(face, parts = listed.len(), draws = body_draws.len(), "moving parts in a lamp's shadow view");
+                body_slot = state.slot;
+                state.slot += 1;
+                let base_instance = body_slot * gpu.parts.len() as u32;
+                for d in &mut body_draws {
+                    d.3 += base_instance;
+                    d.4 += base_instance;
+                }
+                queue.write_buffer(&gpu.listed, (base_instance as u64) * 4, bytemuck::cast_slice(&listed));
+                queue.write_buffer(&gpu.clips, body_slot as u64 * CLIP_SLOT, bytemuck::cast_slice(&clip.to_cols_array()));
+            } else {
+                body_draws.clear();
+            }
+        }
+    }
     let Some(kept) = state.kept.get_mut(&key) else { return };
     kept.used = frame;
     let _ = &kept.view;
@@ -240,4 +475,14 @@ pub(crate) fn kept_lamp_depth(
     pass.set_pipeline(copy);
     pass.set_bind_group(0, &kept.copy, &[]);
     pass.draw(0..3, 0..1);
+    if let (false, Some(gpu), Some((pipeline, _))) = (body_draws.is_empty(), state.body_gpu.as_ref(), state.body_draw.as_ref()) {
+        let Some(bind) = gpu.bind.as_ref() else { return };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[(body_slot as u64 * CLIP_SLOT) as u32]);
+        pass.set_vertex_buffer(0, gpu.vertices.slice(..));
+        pass.set_index_buffer(gpu.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for &(first, count, base, start, end) in &body_draws {
+            pass.draw_indexed(first..first + count, base, start..end);
+        }
+    }
 }
