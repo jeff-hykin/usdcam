@@ -89,6 +89,8 @@ pub struct Options {
     /// Still geometry farther than this from every camera is not drawn, by cells `cell_size` on a side (`Look`).
     pub draw_distance: f32,
     pub cell_size: f32,
+    /// The merged still shadow casters' cells, meters on a side (`Look::caster_cell`).
+    pub caster_cell: f32,
     /// Draws built on the GPU (Bevy's indirect draws) rather than batched on the CPU (`Look::indirect_drawing`).
     pub indirect_drawing: bool,
     /// Bevy's systems in parallel on its pool threads, not all on the drawing thread (`Look::parallel_systems`).

@@ -87,6 +87,10 @@ pub struct Look {
     /// not the size of the map; 0: everything is drawn.
     pub draw_distance: f32,
     pub cell_size: f32,
+    /// Still opaque geometry casts its shadows as merged meshes, one per square cell of the ground this many meters
+    /// on a side (unbaked stages): each shadow view draws a few meshes instead of an entity each. Smaller cells let a
+    /// lamp's shadow faces leave out more of what is past them (fewer triangles), larger ones draw fewer meshes.
+    pub caster_cell: f32,
     /// Draws built on the GPU (Bevy's indirect draws, with GPU culling) rather than batched on the CPU. Off: building
     /// them remade ~1500 GPU buffers a frame (NVIDIA on Linux: 56 -> 67 fps a camera with it off; M5 Max 131 -> 145).
     pub indirect_drawing: bool,
@@ -155,6 +159,7 @@ impl Default for Look {
             lamp_fade: 10.0,
             draw_distance: 0.0,
             cell_size: 64.0,
+            caster_cell: 16.0,
             indirect_drawing: false,
             parallel_systems: false,
             pipelined_rendering: true,
@@ -411,6 +416,7 @@ impl Look {
             lamp_fade: self.lamp_fade.max(0.0),
             draw_distance: self.draw_distance.max(0.0),
             cell_size: self.cell_size.max(1.0),
+            caster_cell: self.caster_cell.max(1.0),
             indirect_drawing: self.indirect_drawing,
             parallel_systems: self.parallel_systems,
             pipelined_rendering: self.pipelined_rendering,

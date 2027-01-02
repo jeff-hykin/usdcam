@@ -195,6 +195,9 @@ pub(crate) fn light_at(scene: &Scene, ambient: glam::Vec3, lamps_on: bool, p: gl
 /// geometry is on it rather than on 0, so a lamp (its layers 0 and its own) lights every camera but takes as
 /// shadow casters only what moves (layer 0) and the still meshes its light reaches (its own layer).
 pub(crate) const STILL_LAYER: usize = 2;
+/// The render layer of the merged still shadow casters (`merged_casters`): the sun's and lamps' shadows draw it, no
+/// camera does.
+const CASTER_LAYER: usize = 3;
 /// Lamp `i` of the stage's (its index in `Scene.lamps`) has render layer `LAMP_LAYERS + i`.
 const LAMP_LAYERS: usize = 16;
 
@@ -1310,6 +1313,8 @@ struct Spawn<'a> {
     keep_still: bool,
     /// Whether any light still geometry could shadow draws a shadow.
     still_casts: bool,
+    /// Whether still opaque geometry's shadow is drawn by merged casters (`merged_casters`) instead of by its own entities.
+    merge_casters: bool,
     /// How far each lamp reaches (`lamp_reach`).
     reaches: Vec<f32>,
     /// The page streamer's number of each of the bake's pages (`page_stream::PageStreamer::add`); empty when not streamed.
@@ -1319,6 +1324,11 @@ struct Spawn<'a> {
 }
 
 impl Spawn<'_> {
+    /// Whether merged casters draw the shadow of still geometry with the scene's material `material` (an opaque one).
+    fn merged(&self, material: usize) -> bool {
+        self.merge_casters && self.scene.materials.get(material).is_some_and(|m| m.opacity >= 1.0 && !m.opacity_from_texture)
+    }
+
     fn drawn(&self, body: Option<usize>) -> bool {
         body.is_none_or(|b| !self.hidden.contains(&b))
     }
@@ -1490,11 +1500,92 @@ fn part_meshes(spawn: &Spawn, casters: &mut Vec<crate::still_shadow::Caster>) ->
 
 /// Spawns a scene's part meshes (`part_meshes`). A part with a level of detail joins its group in `lods` (the scene's
 /// own groups), hidden until its level is chosen.
+/// Still opaque geometry's shadow casters (`Spawn::merged`) merged into one mesh per cell of the ground
+/// (`Look::caster_cell`), its finest level of detail, triangles of gprims that cast no shadow left out. Each is on
+/// `CASTER_LAYER` (the sun's shadow) and the layers of every lamp reaching one of its pieces; no camera sees them.
+fn merged_casters(world: &mut World, spawn: &Spawn) {
+    let scene = spawn.scene;
+    let size = spawn.options.caster_cell.max(1.0);
+    let cell_of = |c: glam::Vec3| ((c.x / size).floor() as i32, (c.y / size).floor() as i32);
+    let mut cells: HashMap<(i32, i32), (Vec<[f32; 3]>, RenderLayers)> = HashMap::new();
+    let mut add = |positions: &mut dyn Iterator<Item = glam::Vec3>, sphere: (glam::Vec3, f32)| {
+        let layers = spawn.still_layers(sphere).map_or(RenderLayers::layer(CASTER_LAYER), |l| l.without(STILL_LAYER).with(CASTER_LAYER));
+        let cell = cells.entry(cell_of(sphere.0)).or_insert_with(|| (Vec::new(), RenderLayers::layer(CASTER_LAYER)));
+        cell.0.extend(positions.map(|p| p.to_array()));
+        cell.1 = cell.1.union(&layers);
+    };
+    for part in &scene.parts {
+        if !spawn.drawn(part.body) || spawn.carried_by(part.body).is_some() || part.vertices.is_empty() || !spawn.merged(part.material) || part.lod.is_some_and(|(_, l)| l != 0) {
+            continue;
+        }
+        // Per triangle, whether its gprim casts a shadow.
+        let casts: Vec<bool> = part.prims.iter().flat_map(|(path, n)| std::iter::repeat_n(!scene.shadowless.contains(path), *n as usize / 3)).collect();
+        let kept: Vec<glam::Vec3> = part.vertices.chunks_exact(3).enumerate().filter(|(t, _)| casts.get(*t).copied().unwrap_or(true)).flat_map(|(_, tri)| tri.iter().map(|v| glam::Vec3::from_array(v.position))).collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let (low, high) = bounds_of(kept.iter().map(|v| v.to_array()));
+        add(&mut kept.iter().copied(), ((low + high) / 2.0, (high - low).length() / 2.0));
+    }
+    for p in &scene.placements {
+        if !spawn.drawn(p.body) || spawn.carried_by(p.body).is_some() || !spawn.merged(p.material) || scene.shadowless.contains(&p.prim) || p.lod.is_some_and(|(_, l)| l != 0) {
+            continue;
+        }
+        let mesh = &scene.meshes[p.mesh];
+        if mesh.vertices.is_empty() {
+            continue;
+        }
+        let sphere = sphere_of_box(bounds_of(corners_of(&mesh.vertices)), p.transform);
+        add(&mut mesh.vertices.iter().map(|v| p.transform.transform_point3(glam::Vec3::from_array(v.position))), sphere);
+    }
+    let material = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial { unlit: true, double_sided: true, cull_mode: None, ..default() });
+    let (mut meshes, mut triangles) = (0, 0);
+    for (_, (positions, layers)) in cells {
+        triangles += positions.len() / 3;
+        meshes += 1;
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        world.spawn((Mesh3d(handle), MeshMaterial3d(material.clone()), Transform::IDENTITY, Visibility::Visible, layers));
+    }
+    tracing::debug!(meshes, triangles, "still shadow casters merged");
+}
+
+/// A mesh's vertices and indices hashed (every attribute's bytes), to find meshes that are the same; None for one
+/// without triangles.
+fn mesh_digest(mesh: &Mesh) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut vertices = 0;
+    for (attribute, values) in mesh.attributes() {
+        attribute.id.hash(&mut h);
+        values.get_bytes().hash(&mut h);
+        vertices = vertices.max(values.len());
+    }
+    match mesh.indices() {
+        Some(Indices::U16(i)) => i.hash(&mut h),
+        Some(Indices::U32(i)) => i.hash(&mut h),
+        None => 0u8.hash(&mut h),
+    }
+    (vertices > 0).then(|| h.finish())
+}
+
 fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut streamer: Option<&mut crate::page_stream::PageStreamer>, lods: &mut [Lod], spawned: &mut Spawned, mut meshes: Vec<PartMesh>) {
-    // Every mesh handed to Bevy first, then an entity each.
+    // Every mesh handed to Bevy first, then an entity each. Parts whose meshes are the same (a crowd's people, each
+    // part in its own body's frame) share one, so Bevy draws them as instances of it, one draw for all of them.
     let handles: Vec<Handle<Mesh>> = {
+        let mut same: HashMap<u64, Handle<Mesh>> = HashMap::new();
         let mut assets = world.resource_mut::<Assets<Mesh>>();
-        meshes.iter_mut().map(|m| assets.add(std::mem::replace(&mut m.mesh, Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)))).collect()
+        meshes
+            .iter_mut()
+            .map(|m| {
+                let mesh = std::mem::replace(&mut m.mesh, Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD));
+                match mesh_digest(&mesh) {
+                    Some(key) => same.entry(key).or_insert_with(|| assets.add(mesh)).clone(),
+                    None => assets.add(mesh),
+                }
+            })
+            .collect()
     };
     let mut part_lods: Vec<((u32, u8), Entity)> = Vec::new();
     for (mesh_handle, PartMesh { material, body, ao, sphere, slot, casts, lod, .. }) in handles.into_iter().zip(meshes) {
@@ -1521,9 +1612,10 @@ fn spawn_parts(world: &mut World, spawn: &Spawn, materials: &mut Materials, mut 
             if let Some(layers) = spawn.still_layers(sphere) {
                 e.insert(layers);
             }
-            if !spawn.still_casts || !casts {
-                // Nothing it would shadow draws a shadow, or it casts none: not a caster, and culled to the cameras on
-                // the GPU (Bevy's GPU preprocessing), instead of tested on the CPU against every view each frame.
+            if !spawn.still_casts || !casts || spawn.merged(material) {
+                // Nothing it would shadow draws a shadow, or it casts none, or merged casters draw its shadow: not a
+                // caster, and culled to the cameras on the GPU (Bevy's GPU preprocessing), instead of tested on the CPU
+                // against every view each frame.
                 e.insert((NotShadowCaster, NoCpuCulling));
             }
             if let (Some(slot), true) = (&slot, spawn.baked.is_some()) {
@@ -1625,9 +1717,10 @@ fn spawn_placements(
                 let (center, radius) = sphere_of_box(boxes[p.mesh], p.transform);
                 spawned.casters.push(crate::still_shadow::Caster { material: p.material, center, radius, corners: crate::still_shadow::Corners::Placed { mesh: p.mesh, transform: p.transform } });
             }
-            if !spawn.still_casts || scene.shadowless.contains(&p.prim) {
-                // Nothing it would shadow draws a shadow, or it casts none: not a caster, and culled to the cameras on
-                // the GPU (Bevy's GPU preprocessing), instead of tested on the CPU against every view each frame.
+            if !spawn.still_casts || scene.shadowless.contains(&p.prim) || spawn.merged(p.material) {
+                // Nothing it would shadow draws a shadow, or it casts none, or merged casters draw its shadow: not a
+                // caster, and culled to the cameras on the GPU (Bevy's GPU preprocessing), instead of tested on the CPU
+                // against every view each frame.
                 e.insert((NotShadowCaster, NoCpuCulling));
             }
             if let (Some(slot), Some(_)) = (slot, &shared_lit[p.mesh]) {
@@ -1926,7 +2019,11 @@ pub(crate) fn build(
     // Bevy's lamp shadow views then skip it, instead of testing every still mesh against every face each frame.
     let still_casts = (options.shadows && scene.sun.as_ref().is_some_and(|s| s.shadows)) || (lamps_on && options.grade.night.lamp_shadows > 0);
     let base_pages = page_streamer.as_ref().map_or_else(Vec::new, |p| p.numbers(None));
-    let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, reaches: reaches.clone(), pages: &base_pages, kept: None };
+    // Unbaked, still opaque geometry casts its shadows as a few merged meshes, one per cell of the ground, instead of
+    // an entity each: each shadow view (the sun's cascades, a lamp's six faces) then draws tens of meshes, not
+    // thousands (the draws, not the triangles, are what a frame's CPU spends its time on). Its finest level casts.
+    let merge_casters = still_casts && baked.is_none() && options.partition.is_none() && options.draw_distance <= 0.0 && options.memory.stream_distance <= 0.0;
+    let spawn = Spawn { scene, moving, hidden, options, baked: baked.as_ref(), lamps: &scene.lamps, lamps_on, material_at: None, keep_still, still_casts, merge_casters, reaches: reaches.clone(), pages: &base_pages, kept: None };
     let mut spawned = Spawned::default();
     let mut lods = lod_groups(scene);
     let MadeMeshes { parts, casters: part_casters, shared: made_shared } = MadeMeshes::cached(&spawn, bake_key, &digests_of).bounded();
@@ -1946,6 +2043,9 @@ pub(crate) fn build(
             .unzip()
     };
     spawn_placements(world, &spawn, &mut materials, page_streamer.as_mut(), &mut lods, &mut spawned, &shared, &shared_lit);
+    if merge_casters {
+        merged_casters(world, &spawn);
+    }
     let Spawned { carried, casters, still_meshes, still_spheres, .. } = spawned;
 
     // Lights.
@@ -1994,7 +2094,7 @@ pub(crate) fn build(
             } else {
                 CascadeShadowConfigBuilder { maximum_distance: (high - low).length().max(1.0), ..default() }.build()
             },
-            if moon_live { RenderLayers::layer(0) } else { RenderLayers::from_layers(&[0, STILL_LAYER]) },
+            if moon_live { RenderLayers::layer(0) } else { RenderLayers::from_layers(&[0, STILL_LAYER, CASTER_LAYER]) },
             Transform::IDENTITY.looking_to(d, if d.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z }),
         ));
     }
@@ -2347,6 +2447,7 @@ pub(crate) fn prepare_cell(mut scene: Scene, context: &CellContext, index: &crat
         material_at: None,
         keep_still: context.keep_still,
         still_casts: context.still_casts,
+            merge_casters: false,
         reaches: context.reaches.clone(),
         pages: &[],
         kept: Some(&scene),
@@ -2495,6 +2596,7 @@ impl Built {
             material_at: Some(&material_at),
             keep_still: context.keep_still,
             still_casts: context.still_casts,
+            merge_casters: false,
             reaches: context.reaches.clone(),
             pages: &numbers,
             kept: Some(&scene),
