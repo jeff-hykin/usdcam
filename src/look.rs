@@ -202,6 +202,11 @@ pub struct Memory {
     /// textures as fine as the nearest camera sees them, not always at full size
     /// (`USDCAM_TEXTURE_STREAMING=0` turns it off too).
     pub texture_streaming: bool,
+    /// Textures stream only when all of them at full size would take more GPU memory than this (megabytes); below
+    /// it every texture is kept at full size from the start. Streaming swaps a texture's level for a camera on the
+    /// move, and each swap has Bevy prepare the materials reading it, and their meshes, again (CudaLaptop, a street
+    /// of 641 MB of textures driven through: 90 -> 103 fps without). 0: whenever `texture_streaming` is on.
+    pub stream_textures_above_megabytes: f32,
     /// GPU memory streamed textures may take, the nearest kept finest; 0: no
     /// limit (`USDCAM_TEXTURE_BUDGET_MB` overrides it).
     pub texture_budget_megabytes: f32,
@@ -234,6 +239,7 @@ impl Default for Memory {
             upload_batch_megabytes: 256.0,
             upload_piece_megabytes: 64.0,
             texture_streaming: true,
+            stream_textures_above_megabytes: 1024.0,
             texture_budget_megabytes: 0.0,
             texture_densest: 0.05,
             texture_cell: 8.0,

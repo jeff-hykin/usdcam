@@ -1772,7 +1772,14 @@ pub(crate) fn build(
     // Handed to Bevy a batch at a time before the first frame (`render::Engine::stage`), not all at once: each goes up
     // from a staging copy as large as itself.
     // Streamed (`stream`), a texture goes up at its coarsest level and the first frame reads the levels it sees.
-    let streaming = options.memory.texture_streaming && std::env::var("USDCAM_TEXTURE_STREAMING").map_or(true, |v| v != "0");
+    // Streamed only when every streamable texture at full size would take more than the look allows unstreamed.
+    let full_bytes: usize = decoded.iter().flatten().filter_map(|(_, file)| file.as_ref().map(|f| f.bytes_from(0))).sum();
+    let streaming = options.memory.texture_streaming
+        && std::env::var("USDCAM_TEXTURE_STREAMING").map_or(true, |v| v != "0")
+        && full_bytes > crate::look::Memory::bytes(options.memory.stream_textures_above_megabytes);
+    if options.memory.texture_streaming && !streaming {
+        tracing::info!(megabytes = full_bytes >> 20, "every texture kept at full size (under the look's streaming threshold)");
+    }
     let mut images: HashMap<Wanted, Handle<Image>> = HashMap::new();
     let mut staged: Vec<(Handle<Image>, Image)> = Vec::new();
     let mut streamed: Vec<(Wanted, Handle<Image>, crate::stream::File)> = Vec::new();
